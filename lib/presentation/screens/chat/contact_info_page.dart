@@ -1,9 +1,11 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../../../core/model/message.dart';
 import '../../../core/providers/chat_provider.dart';
+import '../../../core/services/signalr_service.dart';
 import 'edit_contact_page.dart';
 import 'conversation_history_page.dart';
 import '../../widgets/tag_selection_dialog.dart';
@@ -15,6 +17,7 @@ import '../../../core/model/api_response.dart';
 import '../../widgets/searchable_dropdown.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../../widgets/authenticated_avatar.dart';
+import '../media/image_viewer_screen.dart';
 
 // =====================================================================
 // FITUR: Halaman Detail Kontak (Info)
@@ -42,6 +45,7 @@ class _ContactInfoPageState extends State<ContactInfoPage> {
   late String _currentFunnel;
   late List<String> _currentTags;
   late String _currentNotes;
+  List<Map<String, dynamic>> _currentNotesList = [];
   late String _currentCampaign;
   late String _currentPipeline;
   late String _currentStage;
@@ -55,10 +59,14 @@ class _ContactInfoPageState extends State<ContactInfoPage> {
   String _contactCity = '';
   String _currentContactName = '';
   String? _currentAvatarUrl;
+  String _currentIdExt = '';
+  String get currentIdExt => _currentIdExt;
 
   // Cached data from DetailRoom
   List<Map<String, dynamic>> _availableTagsFromServer = [];
   List<Map<String, dynamic>> _availableFunnelsFromServer = [];
+
+  StreamSubscription? _subSpvSubscription;
 
   // Funnel inline dropdown state
   bool _isFunnelExpanded = false;
@@ -79,6 +87,11 @@ class _ContactInfoPageState extends State<ContactInfoPage> {
     _currentFunnel = widget.chat.funnel;
     _currentTags = List.from(widget.chat.tags);
     _currentNotes = widget.chat.notes;
+    if (_currentNotes.isNotEmpty) {
+      _currentNotesList = [
+        {'Cnt': _currentNotes, 'Content': _currentNotes, 'Id': ''}
+      ];
+    }
     // For now these are just local state, easily migratable to ChatModel if needed
     _currentCampaign = '';
     _currentPipeline = '';
@@ -92,13 +105,30 @@ class _ContactInfoPageState extends State<ContactInfoPage> {
           listen: false,
         ).getSavedAgentName(widget.chat.id) ??
         widget.chat.agentName;
-    _currentAvatarUrl = widget.chat.avatarUrl;
+    final cp = Provider.of<ChatProvider>(
+      context,
+      listen: false,
+    );
+    _currentAvatarUrl = cp.getSavedAvatarUrl(widget.chat) ?? widget.chat.avatarUrl;
     _currentContactName =
-        Provider.of<ChatProvider>(
-          context,
-          listen: false,
-        ).getSavedContactName(widget.chat) ??
+        cp.getSavedContactName(widget.chat) ??
         widget.chat.sender;
+    _currentIdExt = cp.resolveEffectiveContactIdExt(widget.chat);
+
+    // Prioritaskan notes list dari cache ChatProvider jika ada
+    final savedNotesList = cp.getSavedContactNotesList(widget.chat.id);
+    if (savedNotesList != null && savedNotesList.isNotEmpty) {
+      _currentNotesList = List.from(savedNotesList);
+      _currentNotes = _currentNotesList.last['Cnt']?.toString() ??
+          _currentNotesList.last['Content']?.toString() ??
+          _currentNotes;
+    }
+
+    // Prioritaskan tags dari cache ChatProvider jika ada
+    final savedTags = cp.getSavedContactTags(widget.chat.id);
+    if (savedTags != null && savedTags.isNotEmpty) {
+      _currentTags = List.from(savedTags);
+    }
 
     // TAMBAHKAN: Langsung load negara, provinsi, dan kota dari cache lokal
     // agar langsung muncul instan tanpa menunggu server.
@@ -112,12 +142,56 @@ class _ContactInfoPageState extends State<ContactInfoPage> {
       _contactCity = localLocation['City'] ?? '';
     }
 
+    // Berlangganan event SignalR TerimaSubSpv untuk pembaruan realtime dari web/server
+    _subSpvSubscription = SignalRService().onTerimaSubSpv.listen((data) {
+      if (!mounted) return;
+      final roomData = data['room'] as Map<String, dynamic>? ?? {};
+      final roomId = roomData['Id']?.toString() ?? '';
+      if (roomId == widget.chat.id ||
+          roomId == widget.chat.contactId ||
+          roomId == widget.chat.ctRealId) {
+        final rawTags = roomData['TagsIds'] ?? roomData['tags_ids'] ?? roomData['tagsIds'];
+        if (rawTags != null) {
+          final idList = rawTags
+              .toString()
+              .replaceAll('[', '')
+              .replaceAll(']', '')
+              .split(',')
+              .map((e) => e.trim())
+              .where((e) => e.isNotEmpty && e != 'null' && e != '0')
+              .toSet();
+          final resolved = _availableTagsFromServer
+              .where((t) =>
+                  idList.contains(t['Id']?.toString()) ||
+                  idList.contains(t['id']?.toString()))
+              .map((t) => t['Name']?.toString() ?? t['Nm']?.toString() ?? '')
+              .where((n) => n.isNotEmpty)
+              .toList();
+          if (mounted) {
+            setState(() {
+              if (resolved.isNotEmpty) {
+                _currentTags = resolved;
+              } else if (idList.isNotEmpty &&
+                  idList.any((e) => int.tryParse(e) == null)) {
+                _currentTags = idList.toList();
+              } else if (rawTags.toString().isEmpty ||
+                  rawTags.toString() == 'null' ||
+                  rawTags.toString() == '0') {
+                _currentTags = [];
+              }
+            });
+          }
+        }
+      }
+    });
+
     // Fetch latest data from server
     _loadDetailRoom();
   }
 
   @override
   void dispose() {
+    _subSpvSubscription?.cancel();
     _funnelSearchController.dispose();
     super.dispose();
   }
@@ -194,14 +268,42 @@ class _ContactInfoPageState extends State<ContactInfoPage> {
 
       // Pull variables outside so they are accessible across multiple setState blocks
       final room = roomData is Map ? (roomData['Room'] ?? {}) : {};
+      final contactReal = roomData is Map ? (roomData['ContactReal'] ?? {}) : {};
+      final contactLink = roomData is Map ? (roomData['Contact'] ?? {}) : {};
+
+      // Ekstrak IDEXT murni dari data Link (bukan Contact)
+      final linkIdExt = chatProvider.extractIdExtFromLink(contactLink);
+      if (linkIdExt.isNotEmpty) {
+        chatProvider.saveCachedContactIdExt(widget.chat.id, linkIdExt);
+        _currentIdExt = linkIdExt;
+      }
 
       setState(() {
-        // Update nama kontak reaktif dari saved name lokal / server (CtRealNm)
-        final savedLocalName = chatProvider.getSavedContactName(widget.chat);
-        final serverName =
-            room['CtRealNm']?.toString() ?? room['CtTmp']?.toString();
-        if (savedLocalName != null && savedLocalName.isNotEmpty) {
-          _currentContactName = savedLocalName;
+        // Update nama kontak reaktif dengan memprioritaskan ContactReal (tabel Kontak utama)
+        String? serverName;
+        final candidates = <String?>[
+          contactReal is Map ? contactReal['Name']?.toString() : null,
+          contactReal is Map ? contactReal['Nm']?.toString() : null,
+          room['CtRealNm']?.toString(),
+          contactLink is Map ? contactLink['Name']?.toString() : null,
+          room['CtTmp']?.toString(),
+        ];
+        for (final cand in candidates) {
+          final trimmed = cand?.trim() ?? '';
+          if (trimmed.isNotEmpty && trimmed != 'null') {
+            serverName ??= trimmed;
+            if (!RegExp(r'^\+?[0-9\s\-()]+$').hasMatch(trimmed)) {
+              serverName = trimmed;
+              break;
+            }
+          }
+        }
+        final resolvedName = chatProvider.resolveEffectiveContactName(
+          widget.chat,
+          incomingServerName: serverName,
+        );
+        if (resolvedName.isNotEmpty) {
+          _currentContactName = resolvedName;
         } else if (serverName != null && serverName.isNotEmpty) {
           _currentContactName = serverName;
         }
@@ -210,18 +312,38 @@ class _ContactInfoPageState extends State<ContactInfoPage> {
         final fnName = room['Fn']?.toString() ?? room['FnNm']?.toString() ?? '';
         if (fnName.isNotEmpty) _currentFunnel = fnName;
 
-        // Notes: dari Data → Notes (bisa list)
+        // Notes: dari Data → Notes (bisa list untuk CRUD)
         final notesData = roomData is Map ? roomData['Notes'] : null;
         if (notesData is List && notesData.isNotEmpty) {
-          // Ambil note terakhir
-
-          final lastNote = notesData.last;
+          _currentNotesList = notesData.map<Map<String, dynamic>>((n) {
+            if (n is Map<String, dynamic>) return Map<String, dynamic>.from(n);
+            if (n is Map) return Map<String, dynamic>.from(n);
+            return {'Cnt': n.toString(), 'Content': n.toString(), 'Id': ''};
+          }).toList();
+          final lastNote = _currentNotesList.last;
           _currentNotes =
               lastNote['Cnt']?.toString() ??
               lastNote['Content']?.toString() ??
               _currentNotes;
         } else if (notesData is String && notesData.isNotEmpty) {
           _currentNotes = notesData;
+          _currentNotesList = [{'Cnt': notesData, 'Content': notesData, 'Id': ''}];
+        } else if (_currentNotesList.isEmpty) {
+          try {
+            SharedPreferences.getInstance().then((prefs) {
+              final savedNotesListJson = prefs.getString('saved_contact_notes_list_${widget.chat.id}');
+              if (savedNotesListJson != null && savedNotesListJson.isNotEmpty) {
+                final list = List<dynamic>.from(jsonDecode(savedNotesListJson));
+                if (list.isNotEmpty && mounted) {
+                  setState(() {
+                    _currentNotesList = list.map((item) => Map<String, dynamic>.from(item as Map)).toList();
+                    _currentNotes = _currentNotesList.last['Cnt']?.toString() ??
+                        _currentNotesList.last['Content']?.toString() ?? '';
+                  });
+                }
+              }
+            });
+          } catch (_) {}
         }
 
         // Campaign: dari Data → Campaign atau Room
@@ -439,6 +561,7 @@ class _ContactInfoPageState extends State<ContactInfoPage> {
           final assignedIds = roomTagsIds
               .split(',')
               .map((t) => t.trim())
+              .where((t) => t.isNotEmpty && t != 'null' && t != '0')
               .toSet();
           _currentTags = _availableTagsFromServer
               .where(
@@ -449,6 +572,45 @@ class _ContactInfoPageState extends State<ContactInfoPage> {
               .map((t) => t['Name']?.toString() ?? t['Nm']?.toString() ?? '')
               .where((t) => t.isNotEmpty)
               .toList();
+          if (_currentTags.isNotEmpty) {
+            final resolvedCopy = List<String>.from(_currentTags);
+            final idCopy = assignedIds.toList();
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              if (!mounted) return;
+              Provider.of<ChatProvider>(context, listen: false)
+                  .updateLocalContactTags(widget.chat.id, idCopy, resolvedCopy);
+            });
+          }
+          final knownIds = _availableTagsFromServer
+              .map((t) => t['Id']?.toString() ?? t['id']?.toString() ?? '')
+              .toSet();
+          if (assignedIds.any((id) => !knownIds.contains(id))) {
+            chatProvider.getTags(forceRefresh: true).then((freshTags) {
+              if (!mounted || freshTags == null) return;
+              final refreshedNames = freshTags
+                  .where(
+                    (t) =>
+                        assignedIds.contains(t['Id']?.toString()) ||
+                        assignedIds.contains(t['id']?.toString()),
+                  )
+                  .map(
+                    (t) => t['Name']?.toString() ?? t['Nm']?.toString() ?? '',
+                  )
+                  .where((t) => t.isNotEmpty)
+                  .toList();
+              if (refreshedNames.isNotEmpty) {
+                setState(() {
+                  _availableTagsFromServer = freshTags;
+                  _currentTags = refreshedNames;
+                });
+                chatProvider.updateLocalContactTags(
+                  widget.chat.id,
+                  assignedIds.toList(),
+                  refreshedNames,
+                );
+              }
+            });
+          }
         } else if (_currentTags.isNotEmpty) {
           // Pertahankan data lokal jika server mengembalikan kosong
           // (jangan timpa dengan array kosong)
@@ -570,22 +732,59 @@ class _ContactInfoPageState extends State<ContactInfoPage> {
 
           // Photo extraction (multi-source)
           {
-            final photoContact = contactNode is Map
-                ? contactNode['Photo']?.toString()
-                : null;
-            final photoRoom = roomNode is Map
-                ? (roomNode['CtImg']?.toString() ??
-                      roomNode['LinkImg']?.toString())
-                : null;
-            final photo = photoContact ?? photoRoom ?? '';
+            final photoCandidates = <String?>[
+              contactNode is Map ? contactNode['Photo']?.toString() : null,
+              contactNode is Map ? contactNode['photo']?.toString() : null,
+              contactNode is Map ? contactNode['CtImg']?.toString() : null,
+              contactNode is Map ? contactNode['Img']?.toString() : null,
+              contactNode is Map ? contactNode['AvatarUrl']?.toString() : null,
+              contactNode is Map ? contactNode['avatar_url']?.toString() : null,
+              contactNode is Map ? contactNode['Picture']?.toString() : null,
+              contactNode is Map ? contactNode['UserImage']?.toString() : null,
+              roomNode is Map ? roomNode['CtImg']?.toString() : null,
+              roomNode is Map ? roomNode['Photo']?.toString() : null,
+              roomNode is Map ? roomNode['photo']?.toString() : null,
+              roomNode is Map ? roomNode['LinkImg']?.toString() : null,
+              roomNode is Map ? roomNode['GrpImg']?.toString() : null,
+              roomNode is Map ? roomNode['GroupImg']?.toString() : null,
+              roomNode is Map ? roomNode['GroupPhoto']?.toString() : null,
+              data['Data'] is Map && (data['Data']['ContactReal'] is Map)
+                  ? data['Data']['ContactReal']['Photo']?.toString()
+                  : null,
+              data['Data'] is Map && (data['Data']['ContactReal'] is Map)
+                  ? data['Data']['ContactReal']['CtImg']?.toString()
+                  : null,
+              data['Data'] is Map && (data['Data']['ContactLink'] is Map)
+                  ? data['Data']['ContactLink']['Photo']?.toString()
+                  : null,
+              data['Data'] is Map && (data['Data']['ContactLink'] is Map)
+                  ? data['Data']['ContactLink']['CtImg']?.toString()
+                  : null,
+              data['Data'] is Map && (data['Data']['Link'] is Map)
+                  ? data['Data']['Link']['Photo']?.toString()
+                  : null,
+            ];
+            final photo = photoCandidates.firstWhere(
+                  (v) =>
+                      v != null &&
+                      v.trim().isNotEmpty &&
+                      v.trim().toLowerCase() != 'null',
+                  orElse: () => null,
+                )?.trim() ??
+                '';
             if (photo.isNotEmpty) {
-              String resolvedPhoto = photo;
-              if (!photo.startsWith('http')) {
-                resolvedPhoto =
-                    'https://id.nobox.ai/upload/${photo.replaceAll('\\', '/')}';
+              final String resolvedPhoto =
+                  AuthenticatedAvatar.formatAvatarUrl(photo);
+              if (resolvedPhoto.isNotEmpty) {
+                if (!chatProvider.isAvatarRecentlyEdited(widget.chat)) {
+                  _currentAvatarUrl = resolvedPhoto;
+                  chatProvider.saveCachedAvatarUrl(widget.chat, resolvedPhoto);
+                } else {
+                  _currentAvatarUrl =
+                      chatProvider.getSavedAvatarUrl(widget.chat) ??
+                      resolvedPhoto;
+                }
               }
-              _currentAvatarUrl = resolvedPhoto;
-              chatProvider.saveCachedAvatarUrl(widget.chat.id, resolvedPhoto);
             }
           }
 
@@ -783,15 +982,21 @@ class _ContactInfoPageState extends State<ContactInfoPage> {
             if (mounted) {
               setState(() {
                 _currentFunnel = funnelName;
+                if (!_cachedFunnelItems.any((f) => f['id'] == funnelId || f['name'] == funnelName)) {
+                  _cachedFunnelItems.add({'id': funnelId, 'name': funnelName});
+                }
               });
-              Provider.of<ChatProvider>(
+              final provider = Provider.of<ChatProvider>(
                 context,
                 listen: false,
-              ).updateContactFunnel(
+              );
+              provider.registerNewFunnel(id: funnelId, name: funnelName);
+              provider.updateContactFunnel(
                 widget.chat.id,
                 funnelId,
                 funnelName: funnelName,
               );
+              provider.getFunnels(forceRefresh: true);
             }
           },
         );
@@ -815,26 +1020,74 @@ class _ContactInfoPageState extends State<ContactInfoPage> {
       }
     });
 
-    if (_cachedFunnelItems.isEmpty) {
-      final chatProvider = Provider.of<ChatProvider>(context, listen: false);
-      final funnelData = await chatProvider.getFunnels();
-      if (!mounted) return;
-      if (funnelData != null) {
-        _cachedFunnelItems = funnelData
-            .map((f) {
-              final name = f['Name']?.toString() ?? f['Nm']?.toString() ?? '';
-              final id = f['Id']?.toString() ?? '';
-              return {'name': name, 'id': id};
-            })
-            .where((f) => f['name']!.isNotEmpty)
-            .toList();
+    final chatProvider = Provider.of<ChatProvider>(context, listen: false);
+    final funnelData = await chatProvider.getFunnels(
+      forceRefresh: _cachedFunnelItems.isEmpty,
+    );
+    if (!mounted) return;
+    if (funnelData != null) {
+      final updatedList = funnelData
+          .map((f) {
+            final name = f['Name']?.toString() ?? f['Nm']?.toString() ?? f['name']?.toString() ?? '';
+            final id = f['Id']?.toString() ?? f['id']?.toString() ?? '';
+            return {'name': name, 'id': id};
+          })
+          .where((f) => f['name']!.isNotEmpty)
+          .toList();
+
+      for (final existing in _cachedFunnelItems) {
+        if (!updatedList.any((u) => u['id'] == existing['id'] || u['name'] == existing['name'])) {
+          updatedList.add(existing);
+        }
       }
+
+      if (_currentFunnel.isNotEmpty && !updatedList.any((u) => u['name'] == _currentFunnel)) {
+        updatedList.insert(0, {'name': _currentFunnel, 'id': ''});
+      }
+
+      setState(() {
+        _cachedFunnelItems = updatedList;
+        _isLoadingFunnels = false;
+      });
+    } else {
       if (mounted) {
         setState(() {
           _isLoadingFunnels = false;
         });
       }
     }
+  }
+
+  Future<void> _selectFunnel(String id, String name) async {
+    setState(() {
+      _currentFunnel = name;
+      _isFunnelExpanded = false;
+      _funnelSearchController.clear();
+    });
+
+    final provider = Provider.of<ChatProvider>(context, listen: false);
+    provider.registerNewFunnel(id: id, name: name);
+    await provider.updateContactFunnel(
+      widget.chat.id,
+      id,
+      funnelName: name,
+    );
+    provider.getFunnels(forceRefresh: true);
+  }
+
+  Future<void> _clearFunnel() async {
+    setState(() {
+      _currentFunnel = '';
+      _isFunnelExpanded = false;
+      _funnelSearchController.clear();
+    });
+
+    final provider = Provider.of<ChatProvider>(context, listen: false);
+    await provider.updateContactFunnel(
+      widget.chat.id,
+      "",
+      funnelName: "",
+    );
   }
 
   void _showFunnelOverlay() {
@@ -1037,24 +1290,28 @@ class _ContactInfoPageState extends State<ContactInfoPage> {
                       vertical: 12,
                     ),
                   ),
-                  onPressed: () async {
+                  onPressed: () {
                     Navigator.pop(context);
 
                     final newTagsList = List<String>.from(_currentTags)
                       ..remove(tag);
+                    setState(() => _currentTags = newTagsList);
+
                     final tagIdsList = _convertNamesToIds(newTagsList);
                     final chatProvider = Provider.of<ChatProvider>(
                       context,
                       listen: false,
                     );
-                    final success = await chatProvider.updateContactTags(
+                    chatProvider.updateLocalContactTags(
+                      widget.chat.id,
+                      tagIdsList,
+                      newTagsList,
+                    );
+                    chatProvider.updateContactTags(
                       widget.chat.id,
                       tagIdsList,
                       tagNames: newTagsList,
                     );
-                    if (success && mounted) {
-                      setState(() => _currentTags.remove(tag));
-                    }
                   },
                   child: const Text(
                     'Remove',
@@ -1157,31 +1414,41 @@ class _ContactInfoPageState extends State<ContactInfoPage> {
                       elevation: 0,
                       padding: const EdgeInsets.symmetric(vertical: 12),
                     ),
-                    onPressed: () async {
+                    onPressed: () {
                       final newTag = tagController.text.trim();
                       if (newTag.isNotEmpty && !_currentTags.contains(newTag)) {
                         final newTagsList = List<String>.from(_currentTags)
                           ..add(newTag);
+                        // 1. Update UI lokal seketika (realtime)
+                        setState(() {
+                          _currentTags = newTagsList;
+                          if (!_availableTagsFromServer.any((t) => (t['Name'] ?? t['Nm']) == newTag)) {
+                            _availableTagsFromServer.add({'Id': newTag, 'Name': newTag, 'Nm': newTag});
+                          }
+                        });
+                        Navigator.pop(context);
+
+                        // 2. Update Provider & SharedPreferences seketika
                         final tagIdsList = _convertNamesToIds(newTagsList);
                         final chatProvider = Provider.of<ChatProvider>(
                           context,
                           listen: false,
                         );
-                        final success = await chatProvider.updateContactTags(
+                        chatProvider.updateLocalContactTags(
+                          widget.chat.id,
+                          tagIdsList,
+                          newTagsList,
+                        );
+
+                        // 3. Sinkronkan ke server secara background
+                        chatProvider.updateContactTags(
                           widget.chat.id,
                           tagIdsList,
                           tagNames: newTagsList,
                         );
-                        if (success) {
-                          setState(() => _currentTags = newTagsList);
-                        } else {
-                          if (mounted)
-                            ScaffoldMessenger.of(context).showSnackBar(
-                              SnackBar(content: Text('Failed to add tag')),
-                            );
-                        }
+                      } else {
+                        Navigator.pop(context);
                       }
-                      if (mounted) Navigator.pop(context);
                     },
                     child: const Text(
                       'Add',
@@ -1206,28 +1473,33 @@ class _ContactInfoPageState extends State<ContactInfoPage> {
       builder: (context) => TagSelectionDialog(
         roomId: widget.chat.id,
         initialSelectedTags: _currentTags,
+        availableTags: _availableTagsFromServer,
         onSave: (List<String> updatedTags) {
           if (mounted) {
             setState(() {
               _currentTags = updatedTags;
+              for (final ut in updatedTags) {
+                if (!_availableTagsFromServer.any((t) => (t['Name'] ?? t['Nm']) == ut)) {
+                  _availableTagsFromServer.add({'Id': ut, 'Name': ut, 'Nm': ut});
+                }
+              }
             });
             final tagIdsList = _convertNamesToIds(updatedTags);
-            Provider.of<ChatProvider>(
+            final cp = Provider.of<ChatProvider>(
               context,
               listen: false,
-            ).updateLocalContactTags(widget.chat.id, tagIdsList, updatedTags);
+            );
+            cp.updateLocalContactTags(widget.chat.id, tagIdsList, updatedTags);
+            cp.updateContactTags(widget.chat.id, tagIdsList, tagNames: updatedTags);
           }
         },
       ),
     );
   }
 
-  void _showEditNoteDialog() {
-    final TextEditingController noteController = TextEditingController(
-      text: _currentNotes,
-    );
+  void _showAddNoteDialog() {
+    final TextEditingController noteController = TextEditingController();
     final isDark = Theme.of(context).brightness == Brightness.dark;
-    final hasExistingNote = _currentNotes.isNotEmpty;
 
     showDialog(
       context: context,
@@ -1243,9 +1515,174 @@ class _ContactInfoPageState extends State<ContactInfoPage> {
           title: Row(
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
-              Text(
-                hasExistingNote ? 'Edit Note' : 'Add Note',
-                style: const TextStyle(
+              const Text(
+                'Add Note',
+                style: TextStyle(
+                  color: Colors.blue,
+                  fontWeight: FontWeight.w600,
+                  fontSize: 18,
+                ),
+              ),
+              InkWell(
+                onTap: () => Navigator.pop(context),
+                child: const Icon(
+                  Icons.close,
+                  color: Colors.blue,
+                  size: 24,
+                ),
+              ),
+            ],
+          ),
+          content: TextField(
+            controller: noteController,
+            style: TextStyle(color: isDark ? Colors.white : Colors.black87),
+            maxLines: 5,
+            decoration: InputDecoration(
+              hintText: 'Enter your note...',
+              hintStyle: TextStyle(
+                color: isDark ? Colors.grey.shade500 : Colors.grey.shade400,
+              ),
+              enabledBorder: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(12),
+                borderSide: BorderSide(color: Colors.blue.shade400, width: 1.5),
+              ),
+              focusedBorder: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(12),
+                borderSide: BorderSide(color: Colors.blue.shade600, width: 2),
+              ),
+              contentPadding: const EdgeInsets.symmetric(
+                horizontal: 16,
+                vertical: 14,
+              ),
+            ),
+            autofocus: true,
+          ),
+          actions: [
+            Row(
+              children: [
+                Expanded(
+                  child: OutlinedButton(
+                    style: OutlinedButton.styleFrom(
+                      side: const BorderSide(color: Colors.blue),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(24),
+                      ),
+                      padding: const EdgeInsets.symmetric(vertical: 12),
+                    ),
+                    onPressed: () => Navigator.pop(context),
+                    child: const Text(
+                      'Cancel',
+                      style: TextStyle(
+                        color: Colors.blue,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 16),
+                Expanded(
+                  child: ElevatedButton(
+                    style: ElevatedButton.styleFrom(
+                      backgroundColor: Colors.blue,
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(24),
+                      ),
+                      elevation: 0,
+                      padding: const EdgeInsets.symmetric(vertical: 12),
+                    ),
+                    onPressed: () {
+                      final newNotes = noteController.text.trim();
+                      if (newNotes.isNotEmpty) {
+                        final newNoteItem = {
+                          'Id': '',
+                          'Cnt': newNotes,
+                          'Content': newNotes,
+                          'InsertDate': DateTime.now().toIso8601String(),
+                        };
+                        final updatedList =
+                            List<Map<String, dynamic>>.from(_currentNotesList)
+                              ..add(newNoteItem);
+                        setState(() {
+                          _currentNotesList = updatedList;
+                          _currentNotes = newNotes;
+                        });
+                        Navigator.pop(context);
+
+                        final cp = Provider.of<ChatProvider>(
+                          context,
+                          listen: false,
+                        );
+                        cp.updateLocalContactNotesList(widget.chat.id, updatedList);
+
+                        // Kirim ke backend di background
+                        ChatService()
+                            .createChatnote(widget.chat.id, newNotes)
+                            .then((res) {
+                          if (!res.isError &&
+                              res.data != null &&
+                              res.data!['EntityId'] != null) {
+                            newNoteItem['Id'] =
+                                res.data!['EntityId'].toString();
+                            cp.updateLocalContactNotesList(
+                              widget.chat.id,
+                              updatedList,
+                            );
+                          }
+                        });
+                      } else {
+                        Navigator.pop(context);
+                      }
+                    },
+                    child: const Text(
+                      'Save',
+                      style: TextStyle(
+                        color: Colors.white,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ],
+        );
+      },
+    );
+  }
+
+  void _showEditNoteDialog([int? index]) {
+    final idx = index ?? (_currentNotesList.isNotEmpty ? 0 : -1);
+    if (idx < 0 || idx >= _currentNotesList.length) {
+      _showAddNoteDialog();
+      return;
+    }
+    final note = _currentNotesList[idx];
+    final currentText =
+        note['Cnt']?.toString() ?? note['Content']?.toString() ?? '';
+    final noteId = note['Id']?.toString() ?? '';
+
+    final TextEditingController noteController = TextEditingController(
+      text: currentText,
+    );
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+
+    showDialog(
+      context: context,
+      builder: (context) {
+        return AlertDialog(
+          backgroundColor: isDark ? const Color(0xFF1F2C34) : Colors.white,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(16),
+          ),
+          titlePadding: const EdgeInsets.fromLTRB(24, 20, 24, 0),
+          contentPadding: const EdgeInsets.fromLTRB(24, 20, 24, 0),
+          actionsPadding: const EdgeInsets.fromLTRB(24, 20, 24, 20),
+          title: Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              const Text(
+                'Edit Note',
+                style: TextStyle(
                   color: Colors.blue,
                   fontWeight: FontWeight.w600,
                   fontSize: 18,
@@ -1254,18 +1691,17 @@ class _ContactInfoPageState extends State<ContactInfoPage> {
               Row(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  if (hasExistingNote)
-                    InkWell(
-                      onTap: () {
-                        Navigator.pop(context);
-                        _showDeleteNoteConfirmation();
-                      },
-                      child: const Icon(
-                        Icons.delete_outline,
-                        color: Colors.red,
-                        size: 24,
-                      ),
+                  InkWell(
+                    onTap: () {
+                      Navigator.pop(context);
+                      _showDeleteNoteConfirmation(idx);
+                    },
+                    child: const Icon(
+                      Icons.delete_outline,
+                      color: Colors.red,
+                      size: 24,
                     ),
+                  ),
                   const SizedBox(width: 12),
                   InkWell(
                     onTap: () => Navigator.pop(context),
@@ -1336,27 +1772,39 @@ class _ContactInfoPageState extends State<ContactInfoPage> {
                       elevation: 0,
                       padding: const EdgeInsets.symmetric(vertical: 12),
                     ),
-                    onPressed: () async {
-                      final newNotes = noteController.text.trim();
-                      final chatProvider = Provider.of<ChatProvider>(
-                        context,
-                        listen: false,
-                      );
-                      final success = await chatProvider.updateContactNotes(
-                        widget.chat.id,
-                        newNotes,
-                      );
-                      if (success) {
-                        setState(() => _currentNotes = newNotes);
+                    onPressed: () {
+                      final updatedNotes = noteController.text.trim();
+                      if (updatedNotes.isNotEmpty) {
+                        final updatedList =
+                            List<Map<String, dynamic>>.from(_currentNotesList);
+                        updatedList[idx] = {
+                          ...note,
+                          'Cnt': updatedNotes,
+                          'Content': updatedNotes,
+                        };
+                        setState(() {
+                          _currentNotesList = updatedList;
+                          _currentNotes = updatedList.last['Cnt']?.toString() ??
+                              updatedList.last['Content']?.toString() ??
+                              '';
+                        });
+                        Navigator.pop(context);
+
+                        final cp = Provider.of<ChatProvider>(
+                          context,
+                          listen: false,
+                        );
+                        cp.updateLocalContactNotesList(widget.chat.id, updatedList);
+
+                        // Kirim update ke server di background
+                        ChatService().updateChatnote(
+                          noteId,
+                          widget.chat.id,
+                          updatedNotes,
+                        );
                       } else {
-                        if (mounted)
-                          ScaffoldMessenger.of(context).showSnackBar(
-                            const SnackBar(
-                              content: Text('Failed to save notes'),
-                            ),
-                          );
+                        Navigator.pop(context);
                       }
-                      if (mounted) Navigator.pop(context);
                     },
                     child: const Text(
                       'Save',
@@ -1375,8 +1823,13 @@ class _ContactInfoPageState extends State<ContactInfoPage> {
     );
   }
 
-  void _showDeleteNoteConfirmation() {
+  void _showDeleteNoteConfirmation([int? index]) {
+    final idx = index ?? (_currentNotesList.isNotEmpty ? 0 : -1);
+    if (idx < 0 || idx >= _currentNotesList.length) return;
+    final note = _currentNotesList[idx];
+    final noteId = note['Id']?.toString() ?? '';
     final isDark = Theme.of(context).brightness == Brightness.dark;
+
     showDialog(
       context: context,
       builder: (dialogCtx) => AlertDialog(
@@ -1409,22 +1862,32 @@ class _ContactInfoPageState extends State<ContactInfoPage> {
               backgroundColor: Colors.red,
               foregroundColor: Colors.white,
             ),
-            onPressed: () async {
+            onPressed: () {
               Navigator.pop(dialogCtx);
-              final chatProvider = Provider.of<ChatProvider>(
+              final updatedList =
+                  List<Map<String, dynamic>>.from(_currentNotesList)
+                    ..removeAt(idx);
+              setState(() {
+                _currentNotesList = updatedList;
+                _currentNotes = updatedList.isNotEmpty
+                    ? (updatedList.last['Cnt']?.toString() ??
+                        updatedList.last['Content']?.toString() ??
+                        '')
+                    : '';
+              });
+
+              final cp = Provider.of<ChatProvider>(
                 context,
                 listen: false,
               );
-              final success = await chatProvider.updateContactNotes(
-                widget.chat.id,
-                '',
+              cp.updateLocalContactNotesList(widget.chat.id, updatedList);
+
+              // Background delete di server
+              ChatService().deleteChatnote(noteId, widget.chat.id);
+
+              ScaffoldMessenger.of(context).showSnackBar(
+                const SnackBar(content: Text('Note deleted successfully')),
               );
-              if (success && mounted) {
-                setState(() => _currentNotes = '');
-                ScaffoldMessenger.of(context).showSnackBar(
-                  const SnackBar(content: Text('Note deleted successfully')),
-                );
-              }
             },
             child: const Text('Delete'),
           ),
@@ -2568,10 +3031,41 @@ class _ContactInfoPageState extends State<ContactInfoPage> {
                 ),
                 child: Row(
                   children: [
-                    AuthenticatedAvatar(
-                      imageUrl: _currentAvatarUrl,
-                      size: 48,
-                      isGroup: widget.chat.isGroup,
+                    Consumer<ChatProvider>(
+                      builder: (context, cp, _) {
+                        final av = cp.getSavedAvatarUrl(widget.chat) ??
+                            _currentAvatarUrl;
+                        return GestureDetector(
+                          onTap: () {
+                            final formatted =
+                                AuthenticatedAvatar.formatAvatarUrl(av);
+                            if (formatted.isNotEmpty) {
+                              Navigator.push(
+                                context,
+                                MaterialPageRoute(
+                                  builder: (_) => ImageViewerScreen(
+                                    imageUrl: formatted,
+                                    title: contactName,
+                                    isProfilePhoto: true,
+                                  ),
+                                ),
+                              );
+                            } else {
+                              ScaffoldMessenger.of(context).showSnackBar(
+                                const SnackBar(
+                                  content: Text('Tidak ada foto profil'),
+                                  duration: Duration(seconds: 1),
+                                ),
+                              );
+                            }
+                          },
+                          child: AuthenticatedAvatar(
+                            imageUrl: av,
+                            size: 48,
+                            isGroup: widget.chat.isGroupChat,
+                          ),
+                        );
+                      },
                     ),
                     const SizedBox(width: 14),
                     Expanded(
@@ -2659,7 +3153,10 @@ class _ContactInfoPageState extends State<ContactInfoPage> {
                             context,
                             MaterialPageRoute(
                               builder: (context) => EditContactPage(
-                                chat: chat.copyWith(sender: contactName),
+                                chat: chat.copyWith(
+                                  sender: contactName,
+                                  avatarUrl: _currentAvatarUrl ?? chat.avatarUrl,
+                                ),
                               ),
                             ),
                           );
@@ -2693,8 +3190,8 @@ class _ContactInfoPageState extends State<ContactInfoPage> {
                               }
 
                               // 3. UPDATE AVATAR DARI CACHE LOKAL:
-                              final cachedAvatar = provider.getCachedAvatarUrl(
-                                widget.chat.id,
+                              final cachedAvatar = provider.getSavedAvatarUrl(
+                                widget.chat,
                               );
                               if (cachedAvatar != null &&
                                   cachedAvatar.isNotEmpty) {
@@ -2786,435 +3283,21 @@ class _ContactInfoPageState extends State<ContactInfoPage> {
               _buildSectionContainer(
                 isDark: isDark,
                 children: [
-                  InkWell(
-                    onTap: _toggleFunnelDropdown,
-                    child: _buildSectionHeader(
-                      isDark: isDark,
-                      title: 'Funnel',
-                      actions: [
-                        IconButton(
-                          icon: const Icon(
-                            Icons.add,
-                            size: 22,
-                            color: Colors.lightBlue,
-                          ),
-                          onPressed: _showAddFunnelDialog,
+                  _buildSectionHeader(
+                    isDark: isDark,
+                    title: 'Funnel',
+                    actions: [
+                      IconButton(
+                        icon: const Icon(
+                          Icons.add,
+                          size: 20,
+                          color: Color(0xFF1E88E5),
                         ),
-                      ],
-                    ),
-                  ),
-                  Padding(
-                    padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
-                    child: Container(
-                      decoration: BoxDecoration(
-                        color: isDark ? const Color(0xFF1F2C34) : Colors.white,
-                        borderRadius: BorderRadius.circular(8),
-                        border: Border.all(
-                          color: _isFunnelExpanded
-                              ? Colors.blue.shade300
-                              : (isDark
-                                    ? Colors.grey.shade700
-                                    : Colors.grey.shade300),
-                          width: 1,
-                        ),
+                        onPressed: _showAddFunnelDialog,
                       ),
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        children: [
-                          InkWell(
-                            onTap: _toggleFunnelDropdown,
-                            borderRadius: BorderRadius.circular(8),
-                            child: Padding(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 14,
-                                vertical: 12,
-                              ),
-                              child: Row(
-                                children: [
-                                  Expanded(
-                                    child: Text(
-                                      _currentFunnel.isNotEmpty
-                                          ? _currentFunnel
-                                          : 'No funnel assigned',
-                                      style: TextStyle(
-                                        fontSize: 14,
-                                        fontWeight: _currentFunnel.isNotEmpty
-                                            ? FontWeight.w500
-                                            : FontWeight.normal,
-                                        color: _currentFunnel.isNotEmpty
-                                            ? (isDark
-                                                  ? Colors.white
-                                                  : Colors.black87)
-                                            : Colors.grey.shade400,
-                                      ),
-                                    ),
-                                  ),
-                                  if (_currentFunnel.isNotEmpty)
-                                    GestureDetector(
-                                      onTap: _showRemoveFunnelConfirmation,
-                                      child: Padding(
-                                        padding: const EdgeInsets.all(2),
-                                        child: Icon(
-                                          Icons.close,
-                                          size: 18,
-                                          color: Colors.grey.shade600,
-                                        ),
-                                      ),
-                                    ),
-                                  const SizedBox(width: 8),
-                                  Icon(
-                                    _isFunnelExpanded
-                                        ? Icons.keyboard_arrow_up
-                                        : Icons.keyboard_arrow_down,
-                                    size: 22,
-                                    color: Colors.grey.shade600,
-                                  ),
-                                ],
-                              ),
-                            ),
-                          ),
-                          if (_isFunnelExpanded) ...[
-                            Divider(
-                              height: 1,
-                              thickness: 1,
-                              color: isDark
-                                  ? Colors.grey.shade700
-                                  : Colors.grey.shade300,
-                            ),
-                            Padding(
-                              padding: const EdgeInsets.fromLTRB(12, 10, 12, 6),
-                              child: SizedBox(
-                                height: 38,
-                                child: TextField(
-                                  controller: _funnelSearchController,
-                                  onChanged: (_) => setState(() {}),
-                                  style: TextStyle(
-                                    fontSize: 14,
-                                    color: isDark
-                                        ? Colors.white
-                                        : Colors.black87,
-                                  ),
-                                  decoration: InputDecoration(
-                                    contentPadding: const EdgeInsets.symmetric(
-                                      horizontal: 12,
-                                      vertical: 8,
-                                    ),
-                                    border: OutlineInputBorder(
-                                      borderRadius: BorderRadius.circular(6),
-                                      borderSide: BorderSide(
-                                        color: isDark
-                                            ? Colors.grey.shade600
-                                            : Colors.blue.shade200,
-                                        width: 1.5,
-                                      ),
-                                    ),
-                                    enabledBorder: OutlineInputBorder(
-                                      borderRadius: BorderRadius.circular(6),
-                                      borderSide: BorderSide(
-                                        color: isDark
-                                            ? Colors.grey.shade600
-                                            : Colors.blue.shade200,
-                                        width: 1.5,
-                                      ),
-                                    ),
-                                    focusedBorder: OutlineInputBorder(
-                                      borderRadius: BorderRadius.circular(6),
-                                      borderSide: const BorderSide(
-                                        color: Colors.blue,
-                                        width: 1.5,
-                                      ),
-                                    ),
-                                    hintText: 'Search...',
-                                    hintStyle: TextStyle(
-                                      fontSize: 13,
-                                      color: Colors.grey.shade400,
-                                    ),
-                                  ),
-                                ),
-                              ),
-                            ),
-                            Container(
-                              constraints: const BoxConstraints(maxHeight: 220),
-                              child: _isLoadingFunnels
-                                  ? const Center(
-                                      child: Padding(
-                                        padding: EdgeInsets.all(16),
-                                        child: CircularProgressIndicator(
-                                          strokeWidth: 2,
-                                        ),
-                                      ),
-                                    )
-                                  : _cachedFunnelItems.isEmpty
-                                  ? const Center(
-                                      child: Padding(
-                                        padding: EdgeInsets.all(16),
-                                        child: Text(
-                                          'Tidak ada funnel',
-                                          style: TextStyle(color: Colors.grey),
-                                        ),
-                                      ),
-                                    )
-                                  : Builder(
-                                      builder: (context) {
-                                        final query = _funnelSearchController
-                                            .text
-                                            .toLowerCase();
-                                        final filtered = _cachedFunnelItems
-                                            .where((f) {
-                                              return f['name']!
-                                                  .toLowerCase()
-                                                  .contains(query);
-                                            })
-                                            .toList();
-
-                                        if (filtered.isEmpty) {
-                                          final query = _funnelSearchController
-                                              .text
-                                              .trim();
-                                          return Padding(
-                                            padding: const EdgeInsets.all(16),
-                                            child: Center(
-                                              child: Column(
-                                                mainAxisSize: MainAxisSize.min,
-                                                children: [
-                                                  Text(
-                                                    query.isEmpty
-                                                        ? 'Tidak ada funnel'
-                                                        : 'Funnel "$query" belum ada',
-                                                    style: const TextStyle(
-                                                      color: Colors.grey,
-                                                    ),
-                                                  ),
-                                                  if (query.isNotEmpty) ...[
-                                                    const SizedBox(height: 8),
-                                                    ElevatedButton.icon(
-                                                      onPressed: () async {
-                                                        final chatService =
-                                                            ChatService();
-                                                        final res =
-                                                            await chatService
-                                                                .createFunnel(
-                                                                  query,
-                                                                );
-                                                        if (res.isError ||
-                                                            res.data == null) {
-                                                          if (mounted) {
-                                                            ScaffoldMessenger.of(
-                                                              context,
-                                                            ).showSnackBar(
-                                                              SnackBar(
-                                                                content: Text(
-                                                                  res.error ??
-                                                                      'Gagal membuat funnel',
-                                                                ),
-                                                              ),
-                                                            );
-                                                          }
-                                                          return;
-                                                        }
-                                                        final newId = res
-                                                            .data!['id']!
-                                                            .toString();
-                                                        final newName = res
-                                                            .data!['name']!
-                                                            .toString();
-
-                                                        if (mounted) {
-                                                          setState(() {
-                                                            _cachedFunnelItems
-                                                                .add({
-                                                                  'id': newId,
-                                                                  'name':
-                                                                      newName,
-                                                                });
-                                                            _currentFunnel =
-                                                                newName;
-                                                            _isFunnelExpanded =
-                                                                false;
-                                                            _funnelSearchController
-                                                                .clear();
-                                                          });
-                                                          final provider =
-                                                              Provider.of<
-                                                                ChatProvider
-                                                              >(
-                                                                context,
-                                                                listen: false,
-                                                              );
-                                                          provider
-                                                              .registerNewFunnel(
-                                                                id: newId,
-                                                                name: newName,
-                                                              );
-                                                          provider
-                                                              .updateContactFunnel(
-                                                                widget.chat.id,
-                                                                newId,
-                                                                funnelName:
-                                                                    newName,
-                                                              );
-
-                                                          ScaffoldMessenger.of(
-                                                            context,
-                                                          ).hideCurrentSnackBar();
-                                                          ScaffoldMessenger.of(
-                                                            context,
-                                                          ).showSnackBar(
-                                                            const SnackBar(
-                                                              content: Row(
-                                                                children: [
-                                                                  Icon(
-                                                                    Icons
-                                                                        .check_circle,
-                                                                    color: Colors
-                                                                        .white,
-                                                                    size: 20,
-                                                                  ),
-                                                                  SizedBox(
-                                                                    width: 10,
-                                                                  ),
-                                                                  Text(
-                                                                    'Funnel successfully make it',
-                                                                    style: TextStyle(
-                                                                      color: Colors
-                                                                          .white,
-                                                                      fontWeight:
-                                                                          FontWeight
-                                                                              .w600,
-                                                                    ),
-                                                                  ),
-                                                                ],
-                                                              ),
-                                                              backgroundColor:
-                                                                  Color(
-                                                                    0xFF10B981,
-                                                                  ),
-                                                              behavior:
-                                                                  SnackBarBehavior
-                                                                      .floating,
-                                                            ),
-                                                          );
-                                                        }
-                                                      },
-                                                      icon: const Icon(
-                                                        Icons.add,
-                                                        size: 18,
-                                                      ),
-                                                      label: Text(
-                                                        'Buat funnel "$query"',
-                                                      ),
-                                                      style: ElevatedButton.styleFrom(
-                                                        backgroundColor:
-                                                            Colors.blue,
-                                                        foregroundColor:
-                                                            Colors.white,
-                                                        shape: RoundedRectangleBorder(
-                                                          borderRadius:
-                                                              BorderRadius.circular(
-                                                                8,
-                                                              ),
-                                                        ),
-                                                      ),
-                                                    ),
-                                                  ],
-                                                ],
-                                              ),
-                                            ),
-                                          );
-                                        }
-
-                                        return ListView.builder(
-                                          shrinkWrap: true,
-                                          padding: const EdgeInsets.symmetric(
-                                            horizontal: 8,
-                                            vertical: 4,
-                                          ),
-                                          itemCount: filtered.length,
-                                          itemBuilder: (context, index) {
-                                            final funnel = filtered[index];
-                                            final isSelected =
-                                                _currentFunnel ==
-                                                funnel['name'];
-                                            return InkWell(
-                                              onTap: () async {
-                                                setState(() {
-                                                  _isFunnelExpanded = false;
-                                                  _funnelSearchController
-                                                      .clear();
-                                                });
-                                                final chatProvider =
-                                                    Provider.of<ChatProvider>(
-                                                      context,
-                                                      listen: false,
-                                                    );
-                                                final success =
-                                                    await chatProvider
-                                                        .updateContactFunnel(
-                                                          widget.chat.id,
-                                                          funnel['id']!,
-                                                          funnelName:
-                                                              funnel['name']!,
-                                                        );
-                                                if (success && mounted) {
-                                                  setState(
-                                                    () => _currentFunnel =
-                                                        funnel['name']!,
-                                                  );
-                                                }
-                                              },
-                                              borderRadius:
-                                                  BorderRadius.circular(6),
-                                              child: Container(
-                                                padding:
-                                                    const EdgeInsets.symmetric(
-                                                      horizontal: 12,
-                                                      vertical: 10,
-                                                    ),
-                                                decoration: BoxDecoration(
-                                                  color: isSelected
-                                                      ? (isDark
-                                                            ? Colors
-                                                                  .blue
-                                                                  .shade900
-                                                                  .withOpacity(
-                                                                    0.3,
-                                                                  )
-                                                            : const Color(
-                                                                0xFFF0F3F6,
-                                                              ))
-                                                      : Colors.transparent,
-                                                  borderRadius:
-                                                      BorderRadius.circular(6),
-                                                ),
-                                                child: Text(
-                                                  funnel['name']!,
-                                                  style: TextStyle(
-                                                    fontSize: 14,
-                                                    color: isDark
-                                                        ? Colors.white
-                                                        : Colors.black87,
-                                                    fontWeight: isSelected
-                                                        ? FontWeight.w600
-                                                        : FontWeight.normal,
-                                                  ),
-                                                  maxLines: 1,
-                                                  overflow:
-                                                      TextOverflow.ellipsis,
-                                                ),
-                                              ),
-                                            );
-                                          },
-                                        );
-                                      },
-                                    ),
-                            ),
-                            const SizedBox(height: 6),
-                          ],
-                        ],
-                      ),
-                    ),
+                    ],
                   ),
+                  _buildFunnelSelect(isDark),
                 ],
               ),
 
@@ -3232,14 +3315,6 @@ class _ContactInfoPageState extends State<ContactInfoPage> {
                       actions: [
                         IconButton(
                           icon: const Icon(
-                            Icons.add_circle_outline,
-                            size: 22,
-                            color: Colors.lightBlue,
-                          ),
-                          onPressed: _showAddTagDialog,
-                        ),
-                        IconButton(
-                          icon: const Icon(
                             Icons.add,
                             size: 22,
                             color: Colors.lightBlue,
@@ -3249,40 +3324,45 @@ class _ContactInfoPageState extends State<ContactInfoPage> {
                       ],
                     ),
                   ),
-                  if (_currentTags.isNotEmpty)
-                    Padding(
-                      padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
-                      child: Wrap(
-                        spacing: 8,
-                        runSpacing: 8,
-                        children: _currentTags.map((tag) {
-                          return Chip(
-                            label: Text(
-                              tag,
-                              style: TextStyle(
-                                fontSize: 12,
-                                color: isDark ? Colors.white : Colors.black87,
-                              ),
-                            ),
-                            backgroundColor: isDark
-                                ? Colors.grey.shade800
-                                : Colors.blue.shade50,
-                            side: BorderSide.none,
-                            deleteIcon: const Icon(Icons.close, size: 16),
-                            onDeleted: () => _showRemoveTagConfirmation(tag),
-                          );
-                        }).toList(),
-                      ),
-                    )
-                  else
-                    InkWell(
-                      onTap: _showMessageTagsDialog,
-                      child: _buildPlaceholderRow(
-                        isDark: isDark,
-                        text: 'No tags added yet',
-                        showIcon: false,
-                      ),
-                    ),
+                  Builder(
+                    builder: (context) {
+                      final effectiveTags = chatProvider.getSavedContactTags(widget.chat.id) ?? _currentTags;
+                      if (effectiveTags.isNotEmpty) {
+                        return Padding(
+                          padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+                          child: Wrap(
+                            spacing: 8,
+                            runSpacing: 8,
+                            children: effectiveTags.map((tag) {
+                              return Chip(
+                                label: Text(
+                                  tag,
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    color: isDark ? Colors.white : Colors.black87,
+                                  ),
+                                ),
+                                backgroundColor: isDark
+                                    ? Colors.grey.shade800
+                                    : Colors.blue.shade50,
+                                side: BorderSide.none,
+                                deleteIcon: const Icon(Icons.close, size: 16),
+                                onDeleted: () => _showRemoveTagConfirmation(tag),
+                              );
+                            }).toList(),
+                          ),
+                        );
+                      }
+                      return InkWell(
+                        onTap: _showMessageTagsDialog,
+                        child: _buildPlaceholderRow(
+                          isDark: isDark,
+                          text: 'No tags added yet',
+                          showIcon: false,
+                        ),
+                      );
+                    },
+                  ),
                 ],
               ),
 
@@ -3293,7 +3373,7 @@ class _ContactInfoPageState extends State<ContactInfoPage> {
                 isDark: isDark,
                 children: [
                   InkWell(
-                    onTap: _showEditNoteDialog,
+                    onTap: _showAddNoteDialog,
                     child: _buildSectionHeader(
                       isDark: isDark,
                       title: 'Notes',
@@ -3304,59 +3384,85 @@ class _ContactInfoPageState extends State<ContactInfoPage> {
                             size: 22,
                             color: Colors.lightBlue,
                           ),
-                          onPressed: _showEditNoteDialog,
+                          onPressed: _showAddNoteDialog,
                         ),
                       ],
                     ),
                   ),
-                  if (_currentNotes.isNotEmpty)
-                    Padding(
-                      padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
-                      child: Row(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Expanded(
-                            child: InkWell(
-                              onTap: _showEditNoteDialog,
-                              child: Text(
-                                _currentNotes,
-                                style: TextStyle(
-                                  fontSize: 14,
-                                  color: isDark ? Colors.white : Colors.black87,
+                  Builder(
+                    builder: (context) {
+                      final cp = context.watch<ChatProvider>();
+                      final cachedList = cp.getSavedContactNotesList(widget.chat.id);
+                      final displayList = (cachedList != null && cachedList.isNotEmpty)
+                          ? cachedList
+                          : (_currentNotesList.isNotEmpty
+                              ? _currentNotesList
+                              : (_currentNotes.isNotEmpty
+                                  ? [{'Cnt': _currentNotes, 'Content': _currentNotes, 'Id': ''}]
+                                  : <Map<String, dynamic>>[]));
+
+                      if (displayList.isNotEmpty) {
+                        return Padding(
+                          padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: List.generate(displayList.length, (index) {
+                              final noteItem = displayList[index];
+                              final noteText = noteItem['Cnt']?.toString() ??
+                                  noteItem['Content']?.toString() ??
+                                  '';
+                              return Padding(
+                                padding: EdgeInsets.only(top: index == 0 ? 0 : 8),
+                                child: Row(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Expanded(
+                                      child: InkWell(
+                                        onTap: () => _showEditNoteDialog(index),
+                                        child: Text(
+                                          noteText,
+                                          style: TextStyle(
+                                            fontSize: 14,
+                                            color: isDark ? Colors.white : Colors.black87,
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                    const SizedBox(width: 8),
+                                    InkWell(
+                                      onTap: () => _showEditNoteDialog(index),
+                                      child: const Icon(
+                                        Icons.edit_outlined,
+                                        size: 20,
+                                        color: Colors.blue,
+                                      ),
+                                    ),
+                                    const SizedBox(width: 12),
+                                    InkWell(
+                                      onTap: () => _showDeleteNoteConfirmation(index),
+                                      child: const Icon(
+                                        Icons.delete_outline,
+                                        size: 20,
+                                        color: Colors.red,
+                                      ),
+                                    ),
+                                  ],
                                 ),
-                              ),
-                            ),
+                              );
+                            }),
                           ),
-                          const SizedBox(width: 8),
-                          InkWell(
-                            onTap: _showEditNoteDialog,
-                            child: const Icon(
-                              Icons.edit_outlined,
-                              size: 20,
-                              color: Colors.blue,
-                            ),
-                          ),
-                          const SizedBox(width: 12),
-                          InkWell(
-                            onTap: _showDeleteNoteConfirmation,
-                            child: const Icon(
-                              Icons.delete_outline,
-                              size: 20,
-                              color: Colors.red,
-                            ),
-                          ),
-                        ],
-                      ),
-                    )
-                  else
-                    InkWell(
-                      onTap: _showEditNoteDialog,
-                      child: _buildPlaceholderRow(
-                        isDark: isDark,
-                        text: 'No notes added yet',
-                        showIcon: false,
-                      ),
-                    ),
+                        );
+                      }
+                      return InkWell(
+                        onTap: _showAddNoteDialog,
+                        child: _buildPlaceholderRow(
+                          isDark: isDark,
+                          text: 'No notes added yet',
+                          showIcon: false,
+                        ),
+                      );
+                    },
+                  ),
                 ],
               ),
 
@@ -3859,6 +3965,204 @@ class _ContactInfoPageState extends State<ContactInfoPage> {
         ),
         trailing: trailing,
         onTap: onTap,
+      ),
+    );
+  }
+
+  Widget _buildFunnelSelect(bool isDark) {
+    final query = _funnelSearchController.text.trim().toLowerCase();
+    final filtered = _cachedFunnelItems.where((f) {
+      return (f['name'] ?? '').toLowerCase().contains(query);
+    }).toList();
+
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 4, 16, 12),
+      child: Container(
+        decoration: BoxDecoration(
+          color: isDark ? const Color(0xFF263238) : Colors.white,
+          borderRadius: BorderRadius.circular(6),
+          border: Border.all(
+            color: isDark ? Colors.blue.shade700 : const Color(0xFF64B5F6),
+            width: 1.2,
+          ),
+        ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            // Baris Utama Select Box (Header)
+            InkWell(
+              onTap: _toggleFunnelDropdown,
+              borderRadius: BorderRadius.circular(6),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        _currentFunnel.isNotEmpty ? _currentFunnel : 'Select Funnel',
+                        style: TextStyle(
+                          fontSize: 14,
+                          color: _currentFunnel.isNotEmpty
+                              ? (isDark ? Colors.white : const Color(0xFF37474F))
+                              : (isDark ? Colors.grey.shade500 : Colors.grey.shade400),
+                        ),
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                    if (_currentFunnel.isNotEmpty) ...[
+                      InkWell(
+                        onTap: _clearFunnel,
+                        child: Padding(
+                          padding: const EdgeInsets.all(2),
+                          child: Icon(
+                            Icons.close,
+                            size: 15,
+                            color: isDark ? Colors.grey.shade400 : const Color(0xFF546E7A),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                    ],
+                    Icon(
+                      _isFunnelExpanded
+                          ? Icons.keyboard_arrow_up
+                          : Icons.keyboard_arrow_down,
+                      size: 18,
+                      color: isDark ? Colors.grey.shade400 : const Color(0xFF37474F),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+
+            // Dropdown Content saat dibuka (expanded)
+            if (_isFunnelExpanded) ...[
+              Container(
+                height: 1,
+                color: isDark ? Colors.grey.shade700 : const Color(0xFFE0E0E0),
+              ),
+              Padding(
+                padding: const EdgeInsets.all(8),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    // Kolom pencarian di dalam dropdown
+                    Container(
+                      height: 36,
+                      decoration: BoxDecoration(
+                        color: isDark ? const Color(0xFF1F2C34) : Colors.white,
+                        borderRadius: BorderRadius.circular(6),
+                        border: Border.all(
+                          color: isDark
+                              ? Colors.grey.shade700
+                              : const Color(0xFFCFD8DC),
+                          width: 1.2,
+                        ),
+                      ),
+                      padding: const EdgeInsets.symmetric(horizontal: 10),
+                      alignment: Alignment.centerLeft,
+                      child: TextField(
+                        controller: _funnelSearchController,
+                        autofocus: false,
+                        style: TextStyle(
+                          fontSize: 14,
+                          color: isDark ? Colors.white : Colors.black87,
+                        ),
+                        decoration: const InputDecoration(
+                          isDense: true,
+                          border: InputBorder.none,
+                          contentPadding: EdgeInsets.zero,
+                        ),
+                        onChanged: (val) {
+                          setState(() {});
+                        },
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+
+                    // Daftar pilihan Funnel
+                    if (_isLoadingFunnels)
+                      const Padding(
+                        padding: EdgeInsets.symmetric(vertical: 12),
+                        child: Center(
+                          child: SizedBox(
+                            width: 20,
+                            height: 20,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          ),
+                        ),
+                      )
+                    else if (filtered.isEmpty)
+                      Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 12),
+                        child: Center(
+                          child: Text(
+                            'No funnel stages found',
+                            style: TextStyle(
+                              color: isDark
+                                  ? Colors.grey.shade500
+                                  : Colors.grey.shade400,
+                              fontSize: 13,
+                            ),
+                          ),
+                        ),
+                      )
+                    else
+                      ConstrainedBox(
+                        constraints: const BoxConstraints(maxHeight: 200),
+                        child: ListView.builder(
+                          shrinkWrap: true,
+                          padding: EdgeInsets.zero,
+                          itemCount: filtered.length,
+                          itemBuilder: (context, index) {
+                            final item = filtered[index];
+                            final name = item['name'] ?? '';
+                            final id = item['id'] ?? '';
+                            final isSelected = name == _currentFunnel;
+
+                            return InkWell(
+                              onTap: () => _selectFunnel(id, name),
+                              borderRadius: BorderRadius.circular(4),
+                              child: Container(
+                                width: double.infinity,
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 10,
+                                  vertical: 8,
+                                ),
+                                margin: const EdgeInsets.symmetric(vertical: 2),
+                                decoration: BoxDecoration(
+                                  color: isSelected
+                                      ? (isDark
+                                          ? Colors.white.withOpacity(0.08)
+                                          : const Color(0xFFECEFF1))
+                                      : Colors.transparent,
+                                  borderRadius: BorderRadius.circular(4),
+                                ),
+                                child: Text(
+                                  name,
+                                  style: TextStyle(
+                                    fontSize: 14,
+                                    color: isDark
+                                        ? Colors.white
+                                        : const Color(0xFF263238),
+                                    fontWeight: isSelected
+                                        ? FontWeight.w500
+                                        : FontWeight.normal,
+                                  ),
+                                ),
+                              ),
+                            );
+                          },
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+            ],
+          ],
+        ),
       ),
     );
   }

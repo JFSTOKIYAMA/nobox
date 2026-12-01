@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import '../../../core/services/share_service.dart';
 
 class ImageGalleryItem {
   final String imageUrl;
@@ -55,6 +56,45 @@ class _ImageGalleryViewerScreenState extends State<ImageGalleryViewerScreen> {
         title: const Text('Gallery Viewer'),
         backgroundColor: Colors.black,
         foregroundColor: Colors.white,
+        actions: [
+          IconButton(
+            icon: const Icon(Icons.file_download_outlined, color: Colors.white),
+            tooltip: 'Simpan ke Galeri',
+            onPressed: () {
+              if (widget.images.isNotEmpty) {
+                final currentIndex = _pageController.page?.round() ?? widget.initialIndex;
+                if (currentIndex >= 0 && currentIndex < widget.images.length) {
+                  final currentItem = widget.images[currentIndex];
+                  ShareService.downloadMedia(
+                    context: context,
+                    mediaSource: currentItem.imageUrl,
+                    isImage: true,
+                  );
+                }
+              }
+            },
+          ),
+          IconButton(
+            icon: Transform.flip(
+              flipX: true,
+              child: const Icon(Icons.reply, color: Colors.white),
+            ),
+            tooltip: 'Bagikan Foto',
+            onPressed: () {
+              if (widget.images.isNotEmpty) {
+                final currentIndex = _pageController.page?.round() ?? widget.initialIndex;
+                if (currentIndex >= 0 && currentIndex < widget.images.length) {
+                  final currentItem = widget.images[currentIndex];
+                  ShareService.shareImage(
+                    context: context,
+                    imageSource: currentItem.imageUrl,
+                    caption: currentItem.caption,
+                  );
+                }
+              }
+            },
+          ),
+        ],
       ),
       body: PageView.builder(
         controller: _pageController,

@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import '../../core/model/api_response.dart';
 import '../../core/services/filter_api_service.dart';
 import '../../core/services/tag_service.dart';
 
@@ -11,12 +12,14 @@ import '../../core/services/tag_service.dart';
 class TagSelectionDialog extends StatefulWidget {
   final String roomId;
   final List<String> initialSelectedTags;
+  final List<Map<String, dynamic>>? availableTags;
   final Function(List<String>)? onSave;
 
   const TagSelectionDialog({
     super.key,
     required this.roomId,
     required this.initialSelectedTags,
+    this.availableTags,
     this.onSave,
   });
 
@@ -41,14 +44,34 @@ class _TagSelectionDialogState extends State<TagSelectionDialog> {
   void initState() {
     super.initState();
     _selectedTags = List.from(widget.initialSelectedTags);
+
+    if (widget.availableTags != null && widget.availableTags!.isNotEmpty) {
+      _allTags = List.from(widget.availableTags!);
+    }
+
+    // Pastikan semua tag terpilih ada di _allTags sehingga tidak pernah hilang atau "No tags found"
+    for (final tag in _selectedTags) {
+      if (!_allTags.any((t) => _getTagName(t).toLowerCase() == tag.toLowerCase())) {
+        _allTags.add({'Id': tag, 'Name': tag, 'Nm': tag});
+      }
+    }
+    _filteredTags = List.from(_allTags);
+    if (_allTags.isNotEmpty) {
+      _isLoading = false;
+    }
+
     _fetchTags();
 
     _searchController.addListener(() {
-      final query = _searchController.text.toLowerCase();
+      final query = _searchController.text.toLowerCase().trim();
       setState(() {
-        _filteredTags = _allTags
-            .where((tag) => _getTagName(tag).toLowerCase().contains(query))
-            .toList();
+        if (query.isEmpty) {
+          _filteredTags = List.from(_allTags);
+        } else {
+          _filteredTags = _allTags
+              .where((tag) => _getTagName(tag).toLowerCase().contains(query))
+              .toList();
+        }
       });
     });
   }
@@ -73,45 +96,83 @@ class _TagSelectionDialogState extends State<TagSelectionDialog> {
   }
 
   Future<void> _fetchTags() async {
-    setState(() {
-      _isLoading = true;
-      _errorMessage = null;
-    });
+    if (_allTags.isEmpty) {
+      setState(() {
+        _isLoading = true;
+        _errorMessage = null;
+      });
+    }
 
     try {
       final response = await _filterApiService.getTags();
       if (!mounted) return;
 
       if (!response.isError && response.data != null) {
+        final fetched = response.data!;
         setState(() {
-          _allTags = response.data!;
-          _filteredTags = _allTags;
+          for (final t in fetched) {
+            final id = _getTagId(t);
+            final name = _getTagName(t);
+            if (!_allTags.any((existing) =>
+                _getTagId(existing) == id ||
+                _getTagName(existing).toLowerCase() == name.toLowerCase())) {
+              _allTags.add(t);
+            }
+          }
+          final query = _searchController.text.toLowerCase().trim();
+          if (query.isEmpty) {
+            _filteredTags = List.from(_allTags);
+          } else {
+            _filteredTags = _allTags
+                .where((tag) => _getTagName(tag).toLowerCase().contains(query))
+                .toList();
+          }
+          _isLoading = false;
+        });
+      } else if (_allTags.isEmpty) {
+        setState(() {
+          _errorMessage = response.error ?? 'Failed to load tags';
           _isLoading = false;
         });
       } else {
         setState(() {
-          _errorMessage = response.error ?? 'Failed to load tags';
           _isLoading = false;
         });
       }
     } catch (e) {
       debugPrint('TagSelectionDialog: Error fetching tags: $e');
       if (!mounted) return;
-      setState(() {
-        _errorMessage = 'An error occurred while loading tags.';
-        _isLoading = false;
-      });
+      if (_allTags.isEmpty) {
+        setState(() {
+          _errorMessage = 'An error occurred while loading tags.';
+          _isLoading = false;
+        });
+      } else {
+        setState(() {
+          _isLoading = false;
+        });
+      }
     }
   }
 
-  // [ACTION: ADD_TAG_CONTACT] - Menyimpan tag yang dipilih ke server
+  // [ACTION: ADD_TAG_CONTACT] - Menyimpan tag yang dipilih secara real-time
   Future<void> _handleSave() async {
     setState(() {
       _isSaving = true;
     });
 
     try {
-      // Ensure we are passing Tag IDs to the API, even if initialSelectedTags contained names.
+      final List<String> tagNamesToSave = _selectedTags.map((selectedVal) {
+        final found = _allTags.firstWhere(
+          (tag) => _getTagId(tag) == selectedVal || _getTagName(tag) == selectedVal,
+          orElse: () => <String, dynamic>{},
+        );
+        if (found.isNotEmpty) {
+          return _getTagName(found);
+        }
+        return selectedVal;
+      }).toList();
+
       final List<String> tagIdsToSave = _selectedTags
           .map((selectedVal) {
             final foundByName = _allTags.firstWhere(
@@ -126,48 +187,25 @@ class _TagSelectionDialogState extends State<TagSelectionDialog> {
           .toSet()
           .toList();
 
-      final response = await _tagService.updateContactTags(
+      // REALTIME: Panggil onSave seketika agar ContactInfoPage langsung memperbarui tag seketika
+      if (widget.onSave != null) {
+        widget.onSave!(tagNamesToSave);
+      }
+      Navigator.pop(context, true);
+
+      // Sinkronkan ke server secara background
+      _tagService.updateContactTags(
         widget.roomId,
         tagIdsToSave,
-      );
-
-      if (!mounted) return;
-
-      if (!response.isError) {
-        if (widget.onSave != null) {
-          // FIX: Kembalikan NAMA tag, bukan ID, agar UI di ContactInfoPage menampilkan teks yang benar (bukan angka/ID)
-          final List<String> tagNamesToSave = tagIdsToSave.map((id) {
-            final foundById = _allTags.firstWhere(
-              (tag) => _getTagId(tag) == id,
-              orElse: () => <String, dynamic>{},
-            );
-            if (foundById.isNotEmpty) {
-              return _getTagName(foundById);
-            }
-            // Fallback, barangkali itu nama tag baru
-            return id;
-          }).toList();
-
-          widget.onSave!(tagNamesToSave);
-        }
-        Navigator.pop(context, true);
-      } else {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text(response.error ?? 'Failed to update tags')),
-        );
-        setState(() {
-          _isSaving = false;
-        });
-      }
+      ).catchError((e) {
+        debugPrint('TagSelectionDialog: Background save error: $e');
+        return ApiResponse<bool>.failure(e.toString(), 500);
+      });
     } catch (e) {
       debugPrint('TagSelectionDialog: Error saving tags: $e');
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('An error occurred while saving tags.')),
-      );
-      setState(() {
-        _isSaving = false;
-      });
+      if (mounted) {
+        Navigator.pop(context, false);
+      }
     }
   }
 
@@ -374,7 +412,11 @@ class _TagSelectionDialogState extends State<TagSelectionDialog> {
                     if (!_selectedTags.contains(query)) {
                       _selectedTags.add(query);
                     }
+                    if (!_allTags.any((t) => _getTagName(t).toLowerCase() == query.toLowerCase())) {
+                      _allTags.insert(0, {'Id': query, 'Name': query, 'Nm': query});
+                    }
                     _searchController.clear();
+                    _filteredTags = List.from(_allTags);
                   });
                 },
                 icon: const Icon(Icons.add, size: 18),

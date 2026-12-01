@@ -7,6 +7,7 @@ import 'package:provider/provider.dart';
 import 'package:cached_network_image/cached_network_image.dart';
 import '../../../core/providers/chat_provider.dart';
 import '../../../core/model/message.dart';
+import '../../widgets/authenticated_avatar.dart';
 
 // =====================================================================
 // FITUR: Halaman Edit Kontak
@@ -73,9 +74,8 @@ class _EditContactPageState extends State<EditContactPage> {
   void initState() {
     super.initState();
     _filteredCategories = _categories;
-    _currentAvatarUrl = widget.chat.avatarUrl;
-
     final chatProvider = Provider.of<ChatProvider>(context, listen: false);
+    _currentAvatarUrl = chatProvider.getSavedAvatarUrl(widget.chat) ?? widget.chat.avatarUrl;
     final savedName = chatProvider.getSavedContactName(widget.chat);
     _nameController = TextEditingController(
       text: savedName ?? widget.chat.sender,
@@ -251,20 +251,32 @@ class _EditContactPageState extends State<EditContactPage> {
             data['Data']?['ContactReal'] ?? data['Data']?['Contact'] ?? data;
 
         setState(() {
-          // Optimistic name check: prioritaskan nama yang sudah disimpan secara lokal.
-          final localName = chatProvider.getSavedContactName(widget.chat);
-          if (localName != null && localName.isNotEmpty) {
-            _nameController.text = localName;
-          } else {
-            // Pre-fill nama dari room
-            final serverName =
-                room['CtRealNm']?.toString() ??
-                room['CtTmp']?.toString() ??
-                contact['Name']?.toString() ??
-                contact['Nm']?.toString();
-            if (serverName != null && serverName.isNotEmpty) {
-              _nameController.text = serverName;
+          // Prioritaskan nama dari ContactReal (tabel Kontak utama) -> Room -> Cache lokal
+          String? serverName;
+          final candidates = <String?>[
+            contact is Map ? contact['Name']?.toString() : null,
+            contact is Map ? contact['Nm']?.toString() : null,
+            room is Map ? room['CtRealNm']?.toString() : null,
+            room is Map ? room['CtTmp']?.toString() : null,
+          ];
+          for (final cand in candidates) {
+            final trimmed = cand?.trim() ?? '';
+            if (trimmed.isNotEmpty && trimmed != 'null') {
+              serverName ??= trimmed;
+              if (!RegExp(r'^\+?[0-9\s\-()]+$').hasMatch(trimmed)) {
+                serverName = trimmed;
+                break;
+              }
             }
+          }
+          final resolvedName = chatProvider.resolveEffectiveContactName(
+            widget.chat,
+            incomingServerName: serverName,
+          );
+          if (resolvedName.isNotEmpty) {
+            _nameController.text = resolvedName;
+          } else if (serverName != null && serverName.isNotEmpty) {
+            _nameController.text = serverName;
           }
 
           // Pre-fill data lokasi multi-source (ContactReal → Room)
@@ -315,15 +327,51 @@ class _EditContactPageState extends State<EditContactPage> {
           final cityFinal = city ?? cityRoom ?? '';
           if (cityFinal.isNotEmpty) _selectedCityName = cityFinal;
 
-          final photo = contact is Map ? contact['Photo']?.toString() : null;
-          final photoRoom = room is Map
-              ? (room['CtImg']?.toString() ?? room['LinkImg']?.toString())
-              : null;
-          final photoFinal = photo ?? photoRoom ?? '';
+          final photoCandidates = <String?>[
+            contact is Map ? contact['Photo']?.toString() : null,
+            contact is Map ? contact['photo']?.toString() : null,
+            contact is Map ? contact['CtImg']?.toString() : null,
+            contact is Map ? contact['Img']?.toString() : null,
+            contact is Map ? contact['AvatarUrl']?.toString() : null,
+            contact is Map ? contact['avatar_url']?.toString() : null,
+            contact is Map ? contact['Picture']?.toString() : null,
+            contact is Map ? contact['UserImage']?.toString() : null,
+            room is Map ? room['CtImg']?.toString() : null,
+            room is Map ? room['Photo']?.toString() : null,
+            room is Map ? room['photo']?.toString() : null,
+            room is Map ? room['LinkImg']?.toString() : null,
+            room is Map ? room['GrpImg']?.toString() : null,
+            room is Map ? room['GroupImg']?.toString() : null,
+            data['Data'] is Map && (data['Data']['ContactReal'] is Map)
+                ? data['Data']['ContactReal']['Photo']?.toString()
+                : null,
+            data['Data'] is Map && (data['Data']['ContactReal'] is Map)
+                ? data['Data']['ContactReal']['CtImg']?.toString()
+                : null,
+            data['Data'] is Map && (data['Data']['ContactLink'] is Map)
+                ? data['Data']['ContactLink']['Photo']?.toString()
+                : null,
+            data['Data'] is Map && (data['Data']['ContactLink'] is Map)
+                ? data['Data']['ContactLink']['CtImg']?.toString()
+                : null,
+          ];
+          final photoFinal = photoCandidates.firstWhere(
+                (v) =>
+                    v != null &&
+                    v.trim().isNotEmpty &&
+                    v.trim().toLowerCase() != 'null',
+                orElse: () => null,
+              )?.trim() ??
+              '';
           if (photoFinal.isNotEmpty) {
-            _currentAvatarUrl = photoFinal.startsWith('http')
-                ? photoFinal
-                : 'https://id.nobox.ai/upload/$photoFinal';
+            final cp = Provider.of<ChatProvider>(context, listen: false);
+            if (!cp.isAvatarRecentlyEdited(widget.chat)) {
+              final formattedPhoto =
+                  AuthenticatedAvatar.formatAvatarUrl(photoFinal);
+              if (formattedPhoto.isNotEmpty) {
+                _currentAvatarUrl = formattedPhoto;
+              }
+            }
           }
 
           _isLoadingContact = false;
@@ -501,62 +549,57 @@ class _EditContactPageState extends State<EditContactPage> {
                   listen: false,
                 );
 
-                // Jika ada upload foto profil, proses upload terlebih dahulu
-                // karena URL foto diperlukan sebelum sinkronisasi server.
-                if (_profileImage != null) {
-                  final imageUrl = await chatProvider.uploadImage(
-                    _profileImage!,
+                // 1. SIMPAN OPTIMIS INSTAN (0ms): Perbarui foto lokal seketika jika dipilih
+                final pickedImage = _profileImage;
+                if (pickedImage != null) {
+                  chatProvider.saveCachedAvatarUrl(
+                    widget.chat,
+                    pickedImage.path,
+                    isUserEdit: true,
                   );
-                  if (imageUrl != null && imageUrl.isNotEmpty) {
-                    contactData["Photo"] = imageUrl;
-                    contactData["CtImg"] = imageUrl;
-                    await chatProvider.saveCachedAvatarUrl(
-                      widget.chat.id,
-                      imageUrl,
-                    );
-                  } else {
-                    if (mounted) {
-                      ScaffoldMessenger.of(context).showSnackBar(
-                        SnackBar(
-                          content: Text(
-                            'Failed to upload image: ${chatProvider.error ?? "Unknown error"}',
-                          ),
-                          backgroundColor: Colors.red,
-                        ),
-                      );
-                    }
-                    return;
-                  }
                 }
 
-                // Tampilkan loading dialog sementara menyimpan data.
-                // GUNAKAN await agar data lokasi tersimpan ke memori &
-                // SharedPreferences SEBELUM halaman detail me-refresh.
-                showDialog(
-                  context: context,
-                  barrierDismissible: false,
-                  builder: (_) => const Center(
-                    child: CircularProgressIndicator(color: Colors.blue),
-                  ),
-                );
-
-                await chatProvider.updateContactInfo(
+                // 2. SIMPAN OPTIMIS INSTAN (0ms): Perbarui nama dan lokasi di memori & disk
+                await chatProvider.saveOptimisticContactData(
                   widget.chat.id,
                   contactData,
                 );
 
-                // data lokasi SUDAH tersimpan ke cache lokal — sekarang aman pop
+                // 3. TAMPILKAN NOTIFIKASI REALTIME & TUTUP HALAMAN SEKETIKA (0ms)
                 if (mounted) {
-                  Navigator.pop(context); // tutup loading dialog
-                  Navigator.pop(context, true); // kembali ke ContactInfoPage
-                  ScaffoldMessenger.of(context).showSnackBar(
+                  final messenger = ScaffoldMessenger.of(context);
+                  messenger.hideCurrentSnackBar();
+                  messenger.showSnackBar(
                     const SnackBar(
                       content: Text('Contact saved successfully!'),
                       backgroundColor: Colors.green,
                       duration: Duration(seconds: 2),
                     ),
                   );
+                  Navigator.pop(context, true); // kembali ke ContactInfoPage seketika
                 }
+
+                // 4. SINKRONISASI SERVER DI BACKGROUND TANPA MENAHAN PENGGUNA
+                final targetChatId = widget.chat.id;
+                unawaited(() async {
+                  try {
+                    if (pickedImage != null) {
+                      final imageUrl = await chatProvider.uploadImage(
+                        pickedImage,
+                      );
+                      if (imageUrl != null && imageUrl.isNotEmpty) {
+                        contactData["Photo"] = imageUrl;
+                        contactData["CtImg"] = imageUrl;
+                      }
+                    }
+                    await chatProvider.updateContactInfo(
+                      targetChatId,
+                      contactData,
+                    );
+                  } catch (e) {
+                    debugPrint('EditContactPage: background sync error: $e');
+                  }
+                }());
               },
               icon: const Icon(Icons.check, color: Colors.white, size: 20),
               label: const Text(
@@ -572,88 +615,10 @@ class _EditContactPageState extends State<EditContactPage> {
               padding: const EdgeInsets.all(16.0),
               child: Column(
                 children: [
-                  // ── Avatar Section ──
+                  // ── Single Unified Card for Contact Info & Details ──
                   Container(
                     width: double.infinity,
-                    padding: const EdgeInsets.symmetric(vertical: 24),
-                    decoration: BoxDecoration(
-                      color: isDark ? const Color(0xFF1F2C34) : Colors.white,
-                      borderRadius: BorderRadius.circular(16),
-                    ),
-                    child: Column(
-                      children: [
-                        GestureDetector(
-                          onTap: () => _showChangePhotoBottomSheet(isDark),
-                          child: Stack(
-                            children: [
-                              CircleAvatar(
-                                radius: 48,
-                                backgroundColor: Colors.blue.shade400,
-                                backgroundImage: _profileImage != null
-                                    ? FileImage(_profileImage!) as ImageProvider
-                                    : (_currentAvatarUrl != null &&
-                                              _currentAvatarUrl!.isNotEmpty
-                                          ? CachedNetworkImageProvider(
-                                                  _currentAvatarUrl!,
-                                                )
-                                                as ImageProvider
-                                          : null),
-                                child:
-                                    _profileImage == null &&
-                                        (_currentAvatarUrl == null ||
-                                            _currentAvatarUrl!.isEmpty)
-                                    ? Text(
-                                        initial,
-                                        style: const TextStyle(
-                                          fontSize: 36,
-                                          fontWeight: FontWeight.bold,
-                                          color: Colors.white,
-                                        ),
-                                      )
-                                    : null,
-                              ),
-                              Positioned(
-                                bottom: 0,
-                                right: 0,
-                                child: Container(
-                                  padding: const EdgeInsets.all(6),
-                                  decoration: BoxDecoration(
-                                    color: Colors.blue,
-                                    shape: BoxShape.circle,
-                                    border: Border.all(
-                                      color: Colors.white,
-                                      width: 2,
-                                    ),
-                                  ),
-                                  child: const Icon(
-                                    Icons.camera_alt,
-                                    color: Colors.white,
-                                    size: 18,
-                                  ),
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                        const SizedBox(height: 16),
-                        Text(
-                          'Contact Information',
-                          style: TextStyle(
-                            fontSize: 16,
-                            fontWeight: FontWeight.w600,
-                            color: isDark ? Colors.white : Colors.black87,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-
-                  const SizedBox(height: 16),
-
-                  // ── Basic Information Section ──
-                  Container(
-                    width: double.infinity,
-                    padding: const EdgeInsets.all(16),
+                    padding: const EdgeInsets.all(20),
                     decoration: BoxDecoration(
                       color: isDark ? const Color(0xFF1F2C34) : Colors.white,
                       borderRadius: BorderRadius.circular(16),
@@ -661,33 +626,51 @@ class _EditContactPageState extends State<EditContactPage> {
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        Row(
-                          children: [
-                            Container(
-                              padding: const EdgeInsets.all(8),
-                              decoration: BoxDecoration(
-                                color: Colors.blue.withOpacity(0.1),
-                                borderRadius: BorderRadius.circular(8),
-                              ),
-                              child: const Icon(
-                                Icons.person_outline,
-                                color: Colors.blue,
-                                size: 20,
-                              ),
+                        // Avatar di bagian atas tengah
+                        Center(
+                          child: GestureDetector(
+                            onTap: () => _showChangePhotoBottomSheet(isDark),
+                            child: Stack(
+                              children: [
+                                _profileImage != null
+                                    ? CircleAvatar(
+                                        radius: 48,
+                                        backgroundColor: Colors.blue.shade400,
+                                        backgroundImage: FileImage(_profileImage!),
+                                      )
+                                    : AuthenticatedAvatar(
+                                        imageUrl: _currentAvatarUrl,
+                                        size: 96,
+                                        isGroup: widget.chat.isGroup,
+                                      ),
+                                Positioned(
+                                  bottom: 0,
+                                  right: 0,
+                                  child: Container(
+                                    padding: const EdgeInsets.all(6),
+                                    decoration: BoxDecoration(
+                                      color: Colors.blue,
+                                      shape: BoxShape.circle,
+                                      border: Border.all(
+                                        color: Colors.white,
+                                        width: 2,
+                                      ),
+                                    ),
+                                    child: const Icon(
+                                      Icons.camera_alt,
+                                      color: Colors.white,
+                                      size: 18,
+                                    ),
+                                  ),
+                                ),
+                              ],
                             ),
-                            const SizedBox(width: 12),
-                            Text(
-                              'Basic Information',
-                              style: TextStyle(
-                                fontSize: 16,
-                                fontWeight: FontWeight.w600,
-                                color: isDark ? Colors.white : Colors.black87,
-                              ),
-                            ),
-                          ],
+                          ),
                         ),
-                        const SizedBox(height: 20),
 
+                        const SizedBox(height: 24),
+
+                        // Full Name
                         _buildLabel('Full Name', isDark),
                         const SizedBox(height: 8),
                         _buildTextField(
@@ -699,6 +682,7 @@ class _EditContactPageState extends State<EditContactPage> {
 
                         const SizedBox(height: 16),
 
+                        // Category
                         _buildLabel('Category', isDark),
                         const SizedBox(height: 8),
                         GestureDetector(
@@ -764,62 +748,22 @@ class _EditContactPageState extends State<EditContactPage> {
                             ),
                           ),
                         ),
-                      ],
-                    ),
-                  ),
 
-                  const SizedBox(height: 16),
+                        const SizedBox(height: 16),
 
-                  // ── Location Details Section ──
-                  Container(
-                    width: double.infinity,
-                    padding: const EdgeInsets.all(16),
-                    decoration: BoxDecoration(
-                      color: isDark ? const Color(0xFF1F2C34) : Colors.white,
-                      borderRadius: BorderRadius.circular(16),
-                    ),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Row(
-                          children: [
-                            Container(
-                              padding: const EdgeInsets.all(8),
-                              decoration: BoxDecoration(
-                                color: Colors.blue.withOpacity(0.1),
-                                borderRadius: BorderRadius.circular(8),
-                              ),
-                              child: const Icon(
-                                Icons.location_on_outlined,
-                                color: Colors.blue,
-                                size: 20,
-                              ),
-                            ),
-                            const SizedBox(width: 12),
-                            Text(
-                              'Location Details',
-                              style: TextStyle(
-                                fontSize: 16,
-                                fontWeight: FontWeight.w600,
-                                color: isDark ? Colors.white : Colors.black87,
-                              ),
-                            ),
-                          ],
-                        ),
-                        const SizedBox(height: 20),
-
-                        _buildLabel('Street Address', isDark),
+                        // Address
+                        _buildLabel('Address', isDark),
                         const SizedBox(height: 8),
                         _buildTextField(
                           controller: _addressController,
                           icon: Icons.home_outlined,
-                          hintText: 'Enter full address',
+                          hintText: 'Enter address',
                           isDark: isDark,
-                          maxLines: 3,
                         ),
 
                         const SizedBox(height: 16),
 
+                        // Postal Code
                         _buildLabel('Postal Code', isDark),
                         const SizedBox(height: 8),
                         _buildTextField(
@@ -831,7 +775,7 @@ class _EditContactPageState extends State<EditContactPage> {
 
                         const SizedBox(height: 16),
 
-                        // ── Country Picker ──
+                        // Country
                         _buildLabel('Country', isDark),
                         const SizedBox(height: 8),
                         _buildSearchableSelector(
@@ -849,7 +793,7 @@ class _EditContactPageState extends State<EditContactPage> {
 
                         const SizedBox(height: 16),
 
-                        // ── State Picker ──
+                        // State / Province
                         _buildLabel('State / Province', isDark),
                         const SizedBox(height: 8),
                         _buildSearchableSelector(
@@ -867,7 +811,7 @@ class _EditContactPageState extends State<EditContactPage> {
 
                         const SizedBox(height: 16),
 
-                        // ── City Picker ──
+                        // City
                         _buildLabel('City', isDark),
                         const SizedBox(height: 8),
                         _buildSearchableSelector(
@@ -1473,10 +1417,13 @@ class _EditContactPageState extends State<EditContactPage> {
         bottomPadding;
     final spaceAbove = offset.dy - mediaQuery.padding.top - 8;
 
-    // Jika ruang di bawah sempit (< 200px) dan ruang di atas lebih lega, buka dropdown ke atas
-    final bool showAbove = spaceBelow < 200 && spaceAbove > spaceBelow;
-    final double dynamicMaxHeight =
-        (showAbove ? spaceAbove - 20 : spaceBelow - 20).clamp(160.0, 300.0);
+    // Tampil ke atas untuk Country, State, dan City agar nyaman dan tidak menutupi input di bawahnya.
+    // Jika ruang di atas sangat sempit (< 150px) dan ruang di bawah lebih lega, baru tampil ke bawah.
+    final bool showAbove = spaceAbove >= 150 || spaceAbove >= spaceBelow;
+    final double dynamicMaxHeight = (showAbove
+            ? (spaceAbove - 80)
+            : (spaceBelow - 80))
+        .clamp(140.0, 320.0);
 
     _locationSearchController.clear();
     List<T> filteredItems = List.from(items);

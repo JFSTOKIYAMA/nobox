@@ -67,6 +67,14 @@ class ApiClient {
           } else {
             debugPrint('ApiClient: No token found!');
           }
+
+          // Khusus untuk FormData (upload media/file), hapus default Content-Type JSON
+          // agar Dio secara otomatis menambahkan 'multipart/form-data; boundary=...' dengan boundary yang valid.
+          if (options.data is FormData) {
+            options.headers.remove('Content-Type');
+            options.headers.remove('content-type');
+          }
+
           return handler.next(options);
         },
         onError: (e, handler) async {
@@ -261,10 +269,10 @@ class ApiClient {
   }) async {
     Options? requestOptions = options;
     if (data is FormData) {
-      // Untuk upload file/video besar: pakai multipart/form-data dan timeout
-      // lebih panjang agar boundary multipart tidak tertimpa header JSON default.
+      // Untuk upload file/FormData: jangan menimpa contentType dengan string literal 'multipart/form-data',
+      // karena akan menghilangkan parameter boundary yang wajib disertakan oleh Dio untuk server Serenity/Kestrel.
+      // Cukup atur timeout agar proses upload media besar tidak terputus di tengah jalan.
       requestOptions = (options ?? Options()).copyWith(
-        contentType: 'multipart/form-data',
         sendTimeout: const Duration(seconds: 180),
       );
     }

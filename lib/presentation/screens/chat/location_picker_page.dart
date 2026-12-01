@@ -24,11 +24,14 @@ class _LocationPickerPageState extends State<LocationPickerPage> {
   LatLng _selectedLocation = const LatLng(-6.2088, 106.8456); // Jakarta default
   bool _isLoadingCurrentLocation = true;
   bool _isMapMoving = false;
+  bool _isSubmitted = false;
 
   @override
   void initState() {
     super.initState();
-    _goToCurrentLocation();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _goToCurrentLocation();
+    });
   }
 
   // FITUR: Ambil Lokasi Saat Ini (GPS)
@@ -72,28 +75,56 @@ class _LocationPickerPageState extends State<LocationPickerPage> {
         return;
       }
 
-      final position = await Geolocator.getCurrentPosition(
-        locationSettings: const LocationSettings(
-          accuracy: LocationAccuracy.best,
-          timeLimit: Duration(seconds: 15),
-        ),
-      );
+      // 1. Ambil lokasi terakhir yang diketahui secara instan (0 detik)
+      Position? position = await Geolocator.getLastKnownPosition();
+      if (position != null && mounted) {
+        final currentLatLng = LatLng(position.latitude, position.longitude);
+        setState(() {
+          _selectedLocation = currentLatLng;
+        });
+        try {
+          _mapController.move(currentLatLng, 16.0);
+        } catch (_) {}
+      }
 
-      if (mounted) {
+      // 2. Ambil lokasi terkini dengan Fused Location (High Accuracy - Wi-Fi + GPS + Seluler)
+      try {
+        final currentPos = await Geolocator.getCurrentPosition(
+          locationSettings: const LocationSettings(
+            accuracy: LocationAccuracy.high,
+            timeLimit: Duration(seconds: 10),
+          ),
+        );
+        position = currentPos;
+      } catch (e) {
+        debugPrint('High accuracy timeout/error, trying medium: $e');
+        try {
+          final mediumPos = await Geolocator.getCurrentPosition(
+            locationSettings: const LocationSettings(
+              accuracy: LocationAccuracy.medium,
+              timeLimit: Duration(seconds: 6),
+            ),
+          );
+          position = mediumPos;
+        } catch (_) {}
+      }
+
+      if (position != null && mounted) {
         final currentLatLng = LatLng(position.latitude, position.longitude);
         setState(() {
           _selectedLocation = currentLatLng;
           _isLoadingCurrentLocation = false;
         });
-        _mapController.move(currentLatLng, 16.0);
+        try {
+          _mapController.move(currentLatLng, 16.0);
+        } catch (_) {}
+      } else if (mounted) {
+        setState(() => _isLoadingCurrentLocation = false);
       }
     } catch (e) {
       debugPrint('Error getting current location: $e');
       if (mounted) {
         setState(() => _isLoadingCurrentLocation = false);
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Sinyal GPS lemah atau timeout. Coba di luar ruangan.')),
-        );
       }
     }
   }
@@ -316,6 +347,8 @@ class _LocationPickerPageState extends State<LocationPickerPage> {
                         style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
                       ),
                       onPressed: () {
+                        if (_isSubmitted) return;
+                        _isSubmitted = true;
                         Navigator.pop(context, _selectedLocation);
                       },
                     ),

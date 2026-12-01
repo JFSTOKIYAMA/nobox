@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import 'package:nobox_chat_basic/core/utils/app_validator.dart';
 import '../../../core/providers/auth_provider.dart';
+import '../../../core/providers/chat_provider.dart';
 import '../../../core/services/signalr_service.dart';
 import 'package:nobox_chat_basic/core/providers/theme_provider.dart';
 import 'package:nobox_chat_basic/core/utils/app_routes.dart';
@@ -72,6 +73,9 @@ class _LoginPageState extends State<LoginPage> {
         }
 
         if (!mounted) return;
+        // Bersihkan state & filter chat sebelum masuk ke home untuk akun baru
+        context.read<ChatProvider>().clearChatDataForAccountSwitch();
+
         // Mulai koneksi SignalR untuk pesan real-time
         SignalRService().connect();
         Navigator.pushReplacementNamed(context, AppRoutes.home);
@@ -152,7 +156,7 @@ class _LoginPageState extends State<LoginPage> {
                         controller: _emailController,
                         style: TextStyle(color: isDark ? Colors.white : Colors.black87),
                         decoration: _buildInputDecoration(
-                          hint: 'Enter your username',
+                          hint: 'Enter your email',
                           icon: Icons.person_outline_rounded,
                           isDark: isDark,
                         ),

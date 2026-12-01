@@ -28,6 +28,8 @@ class AppConfig {
   // NoBox uses a universal update endpoint for most properties (funnels, tags, campaigns, deals)
   static const String updateChatroomEndpoint = 'Services/Chat/Chatrooms/Update';
   static const String createChatnoteEndpoint = 'Services/Chat/Chatnotes/Create';
+  static const String updateChatnoteEndpoint = 'Services/Chat/Chatnotes/Update';
+  static const String deleteChatnoteEndpoint = 'Services/Chat/Chatnotes/Delete';
   static const String detailRoomEndpoint = 'Services/Chat/Chatrooms/DetailRoom';
   static const String detailArchivedEndpoint =
       'Services/Chat/Chatrooms/DetailArchived';
@@ -72,6 +74,7 @@ class AppConfig {
   static const String listContactRealEndpoint =
       'Services/Chat/ContactReal/List';
   static const String contactUpdateEndpoint = 'Services/Nobox/Contact/Update';
+  static const String contactCreateEndpoint = 'Services/Nobox/Contact/Create';
 
   // Funnel & Tags List Endpoints
   static const String funnelListEndpoint = 'Services/Chat/ChatFunnels/List';

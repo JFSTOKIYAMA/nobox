@@ -78,24 +78,16 @@ class DateTimeHelper {
       final now = DateTime.now();
       final today = DateTime(now.year, now.month, now.day);
       final msgDate = DateTime(dt.year, dt.month, dt.day);
+      final diffDays = today.difference(msgDate).inDays;
 
-      final dFormat = dateFormat ?? 'DD/MM/YYYY';
       final tFormat = timeFormat ?? 'HH:mm';
 
-      if (msgDate == today) {
+      if (diffDays <= 0) {
         return formatTime(rawTime, tFormat, fallback: fallback);
-      } else if (today.difference(msgDate).inDays == 1) {
-        final timeString = formatTime(rawTime, tFormat, fallback: '');
-        return timeString.isNotEmpty ? 'Yesterday, $timeString' : 'Yesterday';
+      } else if (diffDays == 1) {
+        return 'Yesterday';
       } else {
-        final dateString = formatDate(rawTime, dFormat, fallback: '');
-        final timeString = formatTime(rawTime, tFormat, fallback: '');
-        if (dateString.isNotEmpty && timeString.isNotEmpty) {
-          return '$dateString, $timeString';
-        } else if (dateString.isNotEmpty) {
-          return dateString;
-        }
-        return fallback;
+        return DateFormat('d MMM yyyy').format(dt);
       }
     } catch (_) {
       return fallback.isNotEmpty ? fallback : rawTime;

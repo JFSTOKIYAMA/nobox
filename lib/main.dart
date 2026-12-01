@@ -83,6 +83,17 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
     super.initState();
     // Observe app lifecycle (foreground/background)
     WidgetsBinding.instance.addObserver(this);
+
+    // Sambungkan callback logout global agar data percakapan akun lama direset total
+    AuthProvider.onLogout = () {
+      try {
+        if (mounted) {
+          context.read<ChatProvider>().clearChatDataForAccountSwitch();
+        }
+      } catch (e) {
+        debugPrint('Main: Error resetting chat provider on logout: $e');
+      }
+    };
     
     // Initialize Firebase and PushNotifications after first frame
     WidgetsBinding.instance.addPostFrameCallback((_) async {
@@ -222,7 +233,34 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
       final message = data['message'] as Map<String, dynamic>? ?? {};
 
       final sender = data['sender'] as Map<String, dynamic>?;
-      final msgText = message['Msg']?.toString() ?? '';
+      final rawMsg = message['Msg'];
+      final editInfoFromMsg = Message.extractEditInfo(rawMsg);
+      final editInfoFromMap = Message.extractEditInfo(message);
+      final editInfo = editInfoFromMap.isEdit ? editInfoFromMap : editInfoFromMsg;
+      String msgText = '';
+      if (editInfo.text != null && editInfo.text!.isNotEmpty) {
+        msgText = editInfo.text!;
+      } else {
+        msgText = Message.extractReadableText(rawMsg ?? message);
+      }
+      final msgIdStr = message['Id']?.toString() ?? '';
+      final targetEditId = editInfo.targetId ??
+          message['TargetId']?.toString() ??
+          message['targetId']?.toString() ??
+          message['EditTargetId']?.toString() ??
+          message['editTargetId']?.toString() ??
+          message['OriginalId']?.toString() ??
+          message['originalId']?.toString();
+      final bool isEditEvent = editInfo.isEdit ||
+          message['IsEdited'] == true ||
+          message['isEdited'] == true ||
+          message['Edited'] == true ||
+          message['Type'] == 14 ||
+          message['Type'] == '14' ||
+          message['EditDate'] != null ||
+          message['edit_date'] != null ||
+          message['EditedAt'] != null ||
+          (targetEditId != null && targetEditId.isNotEmpty && targetEditId != msgIdStr);
       final senderName = sender?['Name']?.toString() ?? 'Pesan Baru';
 
       final chatProvider = context.read<ChatProvider>();
@@ -238,19 +276,26 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
       final extChAccId = message['ChAccId']?.toString() ?? '';
       final extSenderId = message['SenderId']?.toString() ?? '';
       
-      bool isMe = isRecentSent ||
+      final bool isInboundDir = dirStr == '1' || dirStr == 'in' || dirStr == 'inbound';
+      final bool isOutboundDir = dirStr == '2' || dirStr == 'out' || dirStr == 'outbound';
+
+      bool isEchoBack = !isInboundDir && (
           (agentId != null && agentId != 0 && agentId.toString() != '0') ||
           (isNobox == 1 || isNobox == '1' || isNobox == true) ||
-          (dirStr == '1' || dirStr == '2' || dirStr == 'out' || dirStr == 'outbound' || dirStr == 'true') ||
-          (isOutbound == true || isOutbound == 'true' || isOutbound == 1);
+          isOutboundDir ||
+          (isOutbound == true || isOutbound == 'true' || isOutbound == 1));
 
-      isMe = isMe || message['IsMe'] == true;
+      bool isMe = isRecentSent || isEchoBack || message['IsMe'] == true;
 
-      // Cek fallback berdasarkan ChAccId vs From
-      if (!isMe && extChAccId.isNotEmpty && extFrom.isNotEmpty) {
-        if (extFrom == extChAccId) {
+      // Cek fallback berdasarkan ChAccId vs From / SenderId jika bukan pesan masuk pasti
+      if (!isMe && !isInboundDir && extChAccId.isNotEmpty) {
+        if (extFrom == extChAccId || (extSenderId.isNotEmpty && extSenderId == extChAccId)) {
           isMe = true;
         }
+      }
+
+      if (isInboundDir && !isRecentSent) {
+        isMe = false;
       }
 
       // Logika deteksi IsMe diserahkan ke fallback di atas dan model Message.
@@ -259,7 +304,12 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
       
       // FIX: Panggil sinkronisasi fallback jika backend lupa mengirim TerimaSubSpv (Sering terjadi pada Grup)
       try {
-        chatProvider.handleTerimaPesanSync(roomId, isMe: isMe, msgText: msgText);
+        chatProvider.handleTerimaPesanSync(
+          roomId,
+          isMe: isMe,
+          msgText: msgText,
+          isEdit: isEditEvent,
+        );
       } catch (e) {
         debugPrint('Main: Could not sync from TerimaPesan: $e');
       }
@@ -366,7 +416,8 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
     try {
       final auth = context.read<AuthProvider>();
       auth.logout();
-      SignalRService().disconnect();
+      context.read<ChatProvider>().clearChatDataForAccountSwitch();
+      SignalRService().disconnectAndReset();
       navigatorKey.currentState?.pushNamedAndRemoveUntil(
         AppRoutes.login,
         (_) => false,

@@ -17,7 +17,11 @@ import 'package:video_player/video_player.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:dio/dio.dart';
 import 'package:open_filex/open_filex.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'dart:io';
+
+import '../../../core/services/api_client.dart';
 
 import '../../../core/app_config.dart';
 import '../../../core/model/message.dart';
@@ -26,6 +30,7 @@ import '../screens/media/image_viewer_screen.dart';
 import '../screens/media/image_gallery_viewer_screen.dart';
 import '../screens/media/video_player_screen.dart';
 import 'forward_dialog.dart';
+import 'authenticated_avatar.dart';
 import 'audio_player_widget.dart';
 import 'package:intl/intl.dart';
 import '../../../core/providers/chat_settings_provider.dart';
@@ -50,6 +55,7 @@ class MessageBubbleWidget extends StatefulWidget {
   final VoidCallback? onForward;
   final VoidCallback? onCopy;
   final VoidCallback? onDelete;
+  final ValueChanged<String>? onReplyTap;
 
   const MessageBubbleWidget({
     super.key,
@@ -63,6 +69,7 @@ class MessageBubbleWidget extends StatefulWidget {
     this.onForward,
     this.onCopy,
     this.onDelete,
+    this.onReplyTap,
   });
 
   @override
@@ -180,6 +187,7 @@ class _MessageBubbleWidgetState extends State<MessageBubbleWidget>
   bool _isLocationMessage(String content) {
     return content.contains('Location:') ||
         content.contains('maps.google.com') ||
+        content.contains('google.com/maps') ||
         content.contains('maps.app.goo.gl') ||
         content.contains('📍 Lokasi') ||
         content.contains('[-{=||=}-]');
@@ -468,6 +476,17 @@ class _MessageBubbleWidgetState extends State<MessageBubbleWidget>
       mainAxisSize: MainAxisSize.min,
       mainAxisAlignment: MainAxisAlignment.end,
       children: [
+        if (widget.message.isEdited) ...[
+          Text(
+            'diedit ',
+            style: TextStyle(
+              fontSize: 10,
+              fontStyle: FontStyle.italic,
+              color: isMe ? Colors.white70 : AppTheme.textSecondary,
+              fontWeight: FontWeight.w400,
+            ),
+          ),
+        ],
         Text(
           displayTime,
           style: TextStyle(
@@ -499,10 +518,10 @@ class _MessageBubbleWidgetState extends State<MessageBubbleWidget>
 
     final isRepliedMe = originalMsg?.isMe ?? repliedMsg.isMe;
     final replySender = isRepliedMe ? 'You' : 'Customer';
+    final effectiveReplyId = widget.message.effectiveReplyId ?? repliedMsg.id;
 
     return Container(
       margin: const EdgeInsets.only(left: 6, right: 6, bottom: 6),
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
       constraints: const BoxConstraints(
         minWidth: 140,
       ), // Mencegah kotak reply terlalu kecil/sempit
@@ -519,56 +538,70 @@ class _MessageBubbleWidgetState extends State<MessageBubbleWidget>
                 left: BorderSide(color: AppTheme.primaryColor, width: 4),
               ),
       ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Icon(
-                Icons.reply,
-                size: 14,
-                color: isMe
-                    ? Colors.white.withOpacity(0.9)
-                    : AppTheme.primaryColor,
-              ),
-              const SizedBox(width: 4),
-              Text(
-                'Reply to:',
-                style: TextStyle(
-                  fontSize: 11,
-                  color: isMe
-                      ? Colors.white.withOpacity(0.7)
-                      : AppTheme.primaryColor.withOpacity(0.7),
-                  fontWeight: FontWeight.w600,
+      child: Material(
+        color: Colors.transparent,
+        child: InkWell(
+          borderRadius: BorderRadius.circular(8),
+          onTap: () {
+            if (widget.onReplyTap != null && effectiveReplyId.isNotEmpty) {
+              widget.onReplyTap!(effectiveReplyId);
+            }
+          },
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(
+                      Icons.reply,
+                      size: 14,
+                      color: isMe
+                          ? Colors.white.withOpacity(0.9)
+                          : AppTheme.primaryColor,
+                    ),
+                    const SizedBox(width: 4),
+                    Text(
+                      'Reply to:',
+                      style: TextStyle(
+                        fontSize: 11,
+                        color: isMe
+                            ? Colors.white.withOpacity(0.7)
+                            : AppTheme.primaryColor.withOpacity(0.7),
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ],
                 ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 2),
-          Text(
-            replySender,
-            style: TextStyle(
-              fontSize: 13,
-              color: isMe ? Colors.white : AppTheme.primaryColor,
-              fontWeight: FontWeight.bold,
+                const SizedBox(height: 2),
+                Text(
+                  replySender,
+                  style: TextStyle(
+                    fontSize: 13,
+                    color: isMe ? Colors.white : AppTheme.primaryColor,
+                    fontWeight: FontWeight.bold,
+                  ),
+                ),
+                const SizedBox(height: 3),
+                Text(
+                  replyContent,
+                  style: TextStyle(
+                    fontSize: 13,
+                    color: isMe
+                        ? Colors.white.withOpacity(0.9)
+                        : (isDarkMode ? AppTheme.darkTextPrimary : Colors.black87),
+                    height: 1.3,
+                  ),
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ],
             ),
           ),
-          const SizedBox(height: 3),
-          Text(
-            replyContent,
-            style: TextStyle(
-              fontSize: 13,
-              color: isMe
-                  ? Colors.white.withOpacity(0.9)
-                  : (isDarkMode ? AppTheme.darkTextPrimary : Colors.black87),
-              height: 1.3,
-            ),
-            maxLines: 2,
-            overflow: TextOverflow.ellipsis,
-          ),
-        ],
+        ),
       ),
     );
   }
@@ -1133,8 +1166,14 @@ class _MessageBubbleWidgetState extends State<MessageBubbleWidget>
                       final pixelRatio =
                           MediaQuery.maybeOf(context)?.devicePixelRatio ?? 2.0;
                       final memW = (maxW * pixelRatio).round().clamp(100, 800);
+                      final resolvedImgUrl =
+                          AuthenticatedAvatar.formatAvatarUrl(imageUrl);
+                      final authToken = ApiClient().token ?? '';
                       return CachedNetworkImage(
-                        imageUrl: imageUrl ?? '',
+                        imageUrl: resolvedImgUrl,
+                        cacheKey: resolvedImgUrl,
+                        cacheManager:
+                            AuthenticatedCacheManager.forToken(authToken),
                         fit: BoxFit.cover,
                         memCacheWidth: memW,
                         maxWidthDiskCache: 800,
@@ -1189,8 +1228,30 @@ class _MessageBubbleWidgetState extends State<MessageBubbleWidget>
   }
 
   Widget _buildVideoMessage(BuildContext context, bool isMe, bool isDarkMode) {
-    // Read from both imageUrl (locally sent) and videoUrl (server received)
-    final videoUrl = widget.message.imageUrl ?? widget.message.videoUrl ?? '';
+    // Cari sumber video: prioritaskan file lokal di perangkat jika ada
+    String videoUrl = '';
+    if (widget.message.imagePath != null &&
+        widget.message.imagePath!.isNotEmpty &&
+        File(widget.message.imagePath!).existsSync()) {
+      videoUrl = widget.message.imagePath!;
+    } else if (widget.message.videoUrl != null &&
+        widget.message.videoUrl!.isNotEmpty &&
+        File(widget.message.videoUrl!).existsSync()) {
+      videoUrl = widget.message.videoUrl!;
+    } else {
+      final localCandidate =
+          VideoPlayerScreen.findLocalVideo(widget.message.videoUrl) ??
+          VideoPlayerScreen.findLocalVideo(widget.message.imageUrl) ??
+          VideoPlayerScreen.findLocalVideo(widget.message.imagePath);
+      if (localCandidate != null) {
+        videoUrl = localCandidate;
+      } else {
+        videoUrl = (widget.message.videoUrl != null &&
+                widget.message.videoUrl!.isNotEmpty)
+            ? widget.message.videoUrl!
+            : (widget.message.imageUrl ?? '');
+      }
+    }
     final isSticker =
         _isStickerMessage(widget.message) ||
         videoUrl.toLowerCase().contains('.webm') ||
@@ -1472,6 +1533,21 @@ class _MessageBubbleWidgetState extends State<MessageBubbleWidget>
       if (coordMatch != null) {
         latitude = double.tryParse(coordMatch.group(1)!);
         longitude = double.tryParse(coordMatch.group(2)!);
+      } else {
+        final atRegex = RegExp(r'@(-?\d+\.?\d*),(-?\d+\.?\d*)');
+        final atMatch = atRegex.firstMatch(messageText);
+        if (atMatch != null) {
+          latitude = double.tryParse(atMatch.group(1)!);
+          longitude = double.tryParse(atMatch.group(2)!);
+        } else {
+          final directCoordRegex =
+              RegExp(r'(-?\d+\.\d{3,}),\s*(-?\d+\.\d{3,})');
+          final dMatch = directCoordRegex.firstMatch(messageText);
+          if (dMatch != null) {
+            latitude = double.tryParse(dMatch.group(1)!);
+            longitude = double.tryParse(dMatch.group(2)!);
+          }
+        }
       }
     }
 
@@ -1609,7 +1685,9 @@ class _MessageBubbleWidgetState extends State<MessageBubbleWidget>
                   ),
                 ),
               Text(
-                isMe ? displayTime : ' • $displayTime',
+                isMe
+                    ? (widget.message.isEdited ? 'diedit $displayTime' : displayTime)
+                    : (widget.message.isEdited ? ' • diedit $displayTime' : ' • $displayTime'),
                 style: TextStyle(
                   fontSize: 11,
                   color: isDarkMode
@@ -1695,21 +1773,34 @@ class _DocumentMessageWidgetState extends State<_DocumentMessageWidget> {
     _checkLocalFile();
   }
 
+  @override
+  void didUpdateWidget(covariant _DocumentMessageWidget oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.message.documentUrl != widget.message.documentUrl ||
+        oldWidget.message.content != widget.message.content ||
+        oldWidget.message.documentName != widget.message.documentName) {
+      _checkLocalFile();
+    }
+  }
+
   Future<void> _checkLocalFile() async {
     try {
       final rawUrl = widget.message.documentUrl?.trim() ?? '';
       final fileName = _getFileName();
 
       if (rawUrl.isNotEmpty &&
-          !rawUrl.startsWith('http') &&
-          File(rawUrl).existsSync()) {
-        if (mounted) {
-          setState(() {
-            _isDownloaded = true;
-            _savedLocalPath = rawUrl;
-          });
+          !rawUrl.startsWith('http://') &&
+          !rawUrl.startsWith('https://')) {
+        final localFile = File(rawUrl);
+        if (localFile.existsSync() && localFile.lengthSync() > 0) {
+          if (mounted) {
+            setState(() {
+              _isDownloaded = true;
+              _savedLocalPath = rawUrl;
+            });
+          }
+          return;
         }
-        return;
       }
 
       final appDir = await getApplicationDocumentsDirectory();
@@ -1726,6 +1817,13 @@ class _DocumentMessageWidgetState extends State<_DocumentMessageWidget> {
             _savedLocalPath = targetFile.path;
           });
         }
+        return;
+      }
+
+      if (mounted && _savedLocalPath == null) {
+        setState(() {
+          _isDownloaded = false;
+        });
       }
     } catch (e) {
       debugPrint('Error checking local document: $e');
@@ -1735,18 +1833,33 @@ class _DocumentMessageWidgetState extends State<_DocumentMessageWidget> {
   String _getFileName() {
     if (widget.message.documentName != null &&
         widget.message.documentName!.isNotEmpty) {
-      return widget.message.documentName!;
+      return _sanitizeFileName(widget.message.documentName!);
     }
     final clean = widget.message.content.replaceAll('📄 ', '').trim();
-    if (clean.isNotEmpty && clean.contains('.')) return clean;
+    if (clean.isNotEmpty && clean.contains('.')) {
+      return _sanitizeFileName(clean);
+    }
     final url = widget.message.documentUrl ?? '';
-    if (url.isNotEmpty && url.contains('/')) return url.split('/').last;
+    if (url.isNotEmpty && url.contains('/')) {
+      final lastPart = url.split('/').last.split('?').first;
+      if (lastPart.isNotEmpty) return _sanitizeFileName(lastPart);
+    }
     return 'document.pdf';
+  }
+
+  String _sanitizeFileName(String raw) {
+    var name = raw.split('?').first.trim();
+    try {
+      name = Uri.decodeComponent(name);
+    } catch (_) {}
+    return name.replaceAll(RegExp(r'[\\/:*?"<>|]'), '_');
   }
 
   String _getFullRemoteUrl() {
     final url = widget.message.documentUrl?.trim() ?? '';
     if (url.startsWith('http://') || url.startsWith('https://')) return url;
+    if (url.isEmpty) return '';
+    if (url.startsWith('/') && File(url).existsSync()) return '';
     final base = AppConfig.uploadUrl.endsWith('/')
         ? AppConfig.uploadUrl
         : '${AppConfig.uploadUrl}/';
@@ -1754,7 +1867,81 @@ class _DocumentMessageWidgetState extends State<_DocumentMessageWidget> {
     return '$base$cleanPath';
   }
 
+  Future<void> _openFile() async {
+    String? localPath = _savedLocalPath;
+    if (localPath == null || !File(localPath).existsSync()) {
+      final raw = widget.message.documentUrl?.trim() ?? '';
+      if (raw.isNotEmpty && File(raw).existsSync()) {
+        localPath = raw;
+      } else {
+        try {
+          final appDir = await getApplicationDocumentsDirectory();
+          final candidate =
+              File('${appDir.path}/NoBox_Documents/${_getFileName()}');
+          if (candidate.existsSync() && candidate.lengthSync() > 0) {
+            localPath = candidate.path;
+          }
+        } catch (_) {}
+      }
+    }
+
+    if (localPath != null && File(localPath).existsSync()) {
+      try {
+        final result = await OpenFilex.open(localPath);
+        if (result.type == ResultType.done) {
+          return;
+        }
+        debugPrint('OpenFilex returned non-done: ${result.message}');
+      } catch (e) {
+        debugPrint('OpenFilex error: $e');
+      }
+    }
+
+    final remoteUrl = _getFullRemoteUrl();
+    if (remoteUrl.isNotEmpty) {
+      try {
+        final uri = Uri.parse(remoteUrl);
+        final launched = await launchUrl(
+          uri,
+          mode: LaunchMode.externalApplication,
+        );
+        if (launched) return;
+      } catch (e) {
+        debugPrint('launchUrl error: $e');
+      }
+    }
+
+    if (localPath != null && File(localPath).existsSync()) {
+      try {
+        final launched = await launchUrl(
+          Uri.file(localPath),
+          mode: LaunchMode.externalApplication,
+        );
+        if (launched) return;
+      } catch (_) {}
+    }
+
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'Tidak dapat membuka dokumen. Pastikan aplikasi pembaca dokumen (seperti WPS Office / PDF Viewer) terpasang.',
+          ),
+          backgroundColor: Colors.redAccent,
+        ),
+      );
+    }
+  }
+
   Future<void> _downloadFile() async {
+    final rawUrl = widget.message.documentUrl?.trim() ?? '';
+    if (rawUrl.isNotEmpty && File(rawUrl).existsSync()) {
+      _savedLocalPath = rawUrl;
+      _isDownloaded = true;
+      _openFile();
+      return;
+    }
+
     final remoteUrl = _getFullRemoteUrl();
     if (remoteUrl.isEmpty ||
         (!remoteUrl.startsWith('http://') &&
@@ -1762,7 +1949,9 @@ class _DocumentMessageWidgetState extends State<_DocumentMessageWidget> {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
-            content: Text('Tautan dokumen tidak valid'),
+            content: Text(
+              'Tautan dokumen tidak valid atau file lokal tidak ditemukan',
+            ),
             backgroundColor: Colors.redAccent,
           ),
         );
@@ -1785,7 +1974,28 @@ class _DocumentMessageWidgetState extends State<_DocumentMessageWidget> {
       final fileName = _getFileName();
       final savePath = '${noboxDocsDir.path}/$fileName';
 
-      final dio = Dio();
+      String? token = ApiClient().token;
+      if (token == null || token.isEmpty) {
+        final prefs = await SharedPreferences.getInstance();
+        token = prefs.getString(AppConfig.tokenKey);
+        if (token == null || token.isEmpty) {
+          const storage = FlutterSecureStorage();
+          token = await storage.read(key: AppConfig.tokenKey) ??
+              await storage.read(key: 'auth_token');
+        }
+      }
+
+      final dio = Dio(
+        BaseOptions(
+          connectTimeout: const Duration(seconds: 30),
+          receiveTimeout: const Duration(seconds: 60),
+          headers: {
+            if (token != null && token.isNotEmpty)
+              'Authorization': 'Bearer $token',
+          },
+        ),
+      );
+
       await dio.download(
         remoteUrl,
         savePath,
@@ -1805,7 +2015,6 @@ class _DocumentMessageWidgetState extends State<_DocumentMessageWidget> {
           _savedLocalPath = savePath;
         });
 
-        // Langsung buka file secara otomatis tanpa menampilkan SnackBar sukses
         _openFile();
       }
     } catch (e) {
@@ -1822,47 +2031,14 @@ class _DocumentMessageWidgetState extends State<_DocumentMessageWidget> {
     }
   }
 
-  Future<void> _openFile() async {
-    final remoteUrl = _getFullRemoteUrl();
-
-    // 1. Coba buka dari file lokal dengan OpenFilex jika file ada
-    if (_savedLocalPath != null && File(_savedLocalPath!).existsSync()) {
-      try {
-        final result = await OpenFilex.open(_savedLocalPath!);
-        if (result.type == ResultType.done) {
-          return; // Berhasil dibuka secara lokal
-        }
-        debugPrint('OpenFilex returned non-done: ${result.message}');
-      } catch (e) {
-        debugPrint('OpenFilex failed (MissingPlugin / native error): $e');
-        // JANGAN munculkan SnackBar error merah, biarkan lanjut ke fallback di bawah!
-      }
-    }
-
-    // 2. Fallback Otomatis: Buka tautan dokumen ke WPS Office / Viewer eksternal HP
-    if (remoteUrl.isNotEmpty) {
-      try {
-        final uri = Uri.parse(remoteUrl);
-        final launched = await launchUrl(
-          uri,
-          mode: LaunchMode.externalApplication,
-        );
-        if (launched) return;
-      } catch (e) {
-        debugPrint('launchUrl external fallback error: $e');
-      }
-    }
-
-    // 3. Hanya tampilkan notifikasi jika kedua metode di atas benar-benar gagal
-    if (mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text(
-            'Tidak dapat membuka dokumen. Pastikan koneksi aktif atau WPS Office terpasang.',
-          ),
-          backgroundColor: Colors.redAccent,
-        ),
-      );
+  void _handleTap() {
+    if (_isDownloading) return;
+    final raw = widget.message.documentUrl?.trim() ?? '';
+    final hasDirectLocal = raw.isNotEmpty && File(raw).existsSync();
+    if (_isDownloaded || hasDirectLocal) {
+      _openFile();
+    } else {
+      _downloadFile();
     }
   }
 
@@ -1873,101 +2049,98 @@ class _DocumentMessageWidgetState extends State<_DocumentMessageWidget> {
         ? '.${fileName.split('.').last.toLowerCase()}'
         : '';
 
-    return Material(
-      color: Colors.transparent,
-      child: InkWell(
-        onTap: () {
-          if (_isDownloading) return;
-          if (_isDownloaded) {
-            _openFile();
-          } else {
-            _downloadFile();
-          }
-        },
-        borderRadius: BorderRadius.circular(10),
-        child: Container(
-          constraints: BoxConstraints(
-            minWidth: MediaQuery.of(context).size.width * 0.65,
-            maxWidth: MediaQuery.of(context).size.width * 0.75,
-          ),
-          padding: const EdgeInsets.all(10),
-          decoration: BoxDecoration(
-            color: widget.isMe
-                ? Colors.white.withOpacity(0.15)
-                : (widget.isDarkMode
-                      ? Colors.white.withOpacity(0.08)
-                      : Colors.black.withOpacity(0.05)),
-            borderRadius: BorderRadius.circular(10),
-            border: Border.all(
-              color: widget.isMe
-                  ? Colors.white.withOpacity(0.2)
-                  : (widget.isDarkMode ? Colors.white12 : Colors.black12),
-              width: 0.5,
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: _handleTap,
+      child: Material(
+        color: Colors.transparent,
+        child: InkWell(
+          onTap: _handleTap,
+          borderRadius: BorderRadius.circular(10),
+          child: Container(
+            constraints: BoxConstraints(
+              minWidth: MediaQuery.of(context).size.width * 0.65,
+              maxWidth: MediaQuery.of(context).size.width * 0.75,
             ),
-          ),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Container(
-                width: 40,
-                height: 40,
-                decoration: BoxDecoration(
-                  color: widget.isMe
-                      ? Colors.white.withOpacity(0.2)
-                      : (widget.isDarkMode
-                            ? AppTheme.primaryColor.withOpacity(0.2)
-                            : AppTheme.primaryColor.withOpacity(0.12)),
-                  borderRadius: BorderRadius.circular(8),
-                ),
-                child: Icon(
-                  Icons.insert_drive_file,
-                  color: widget.isMe ? Colors.white : AppTheme.primaryColor,
-                  size: 22,
-                ),
+            padding: const EdgeInsets.all(10),
+            decoration: BoxDecoration(
+              color: widget.isMe
+                  ? Colors.white.withOpacity(0.15)
+                  : (widget.isDarkMode
+                        ? Colors.white.withOpacity(0.08)
+                        : Colors.black.withOpacity(0.05)),
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(
+                color: widget.isMe
+                    ? Colors.white.withOpacity(0.2)
+                    : (widget.isDarkMode ? Colors.white12 : Colors.black12),
+                width: 0.5,
               ),
-              const SizedBox(width: 10),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Text(
-                      fileName,
-                      style: TextStyle(
-                        color: widget.isMe
-                            ? Colors.white
-                            : (widget.isDarkMode
-                                  ? AppTheme.darkTextPrimary
-                                  : AppTheme.textPrimary),
-                        fontSize: 14,
-                        fontWeight: FontWeight.w600,
-                        height: 1.2,
-                      ),
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                    const SizedBox(height: 2),
-                    Text(
-                      _isDownloading
-                          ? 'Mengunduh... ${(_progress * 100).toInt()}%'
-                          : (_isDownloaded
-                                ? 'Ketuk untuk membuka • ${ext.toUpperCase().replaceAll('.', '')}'
-                                : 'Ketuk untuk unduh • ${ext.toUpperCase().replaceAll('.', '')}'),
-                      style: TextStyle(
-                        color: widget.isMe
-                            ? Colors.white70
-                            : (widget.isDarkMode
-                                  ? AppTheme.darkTextSecondary
-                                  : AppTheme.textSecondary),
-                        fontSize: 12,
-                      ),
-                    ),
-                  ],
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Container(
+                  width: 40,
+                  height: 40,
+                  decoration: BoxDecoration(
+                    color: widget.isMe
+                        ? Colors.white.withOpacity(0.2)
+                        : (widget.isDarkMode
+                              ? AppTheme.primaryColor.withOpacity(0.2)
+                              : AppTheme.primaryColor.withOpacity(0.12)),
+                    borderRadius: BorderRadius.circular(8),
+                  ),
+                  child: Icon(
+                    Icons.insert_drive_file,
+                    color: widget.isMe ? Colors.white : AppTheme.primaryColor,
+                    size: 22,
+                  ),
                 ),
-              ),
-              const SizedBox(width: 8),
-              _buildActionIcon(),
-            ],
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        fileName,
+                        style: TextStyle(
+                          color: widget.isMe
+                              ? Colors.white
+                              : (widget.isDarkMode
+                                    ? AppTheme.darkTextPrimary
+                                    : AppTheme.textPrimary),
+                          fontSize: 14,
+                          fontWeight: FontWeight.w600,
+                          height: 1.2,
+                        ),
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        _isDownloading
+                            ? 'Mengunduh... ${(_progress * 100).toInt()}%'
+                            : (_isDownloaded
+                                  ? 'Ketuk untuk membuka • ${ext.toUpperCase().replaceAll('.', '')}'
+                                  : 'Ketuk untuk unduh • ${ext.toUpperCase().replaceAll('.', '')}'),
+                        style: TextStyle(
+                          color: widget.isMe
+                              ? Colors.white70
+                              : (widget.isDarkMode
+                                    ? AppTheme.darkTextSecondary
+                                    : AppTheme.textSecondary),
+                          fontSize: 12,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(width: 8),
+                _buildActionIcon(),
+              ],
+            ),
           ),
         ),
       ),
@@ -2043,8 +2216,38 @@ class _VideoThumbnailWidgetState extends State<_VideoThumbnailWidget> {
 
   Future<void> _generateThumbnail() async {
     try {
+      String videoSource = widget.videoUrl.trim();
+      final localMatch = VideoPlayerScreen.findLocalVideo(videoSource);
+      if (localMatch != null) {
+        videoSource = localMatch;
+      }
+      if (videoSource.isEmpty) {
+        if (mounted) setState(() => _isLoading = false);
+        return;
+      }
+
+      if (!videoSource.startsWith('http://') &&
+          !videoSource.startsWith('https://') &&
+          !File(videoSource).existsSync()) {
+        final cleanPath = videoSource.startsWith('/')
+            ? videoSource.substring(1)
+            : videoSource;
+        if (cleanPath.toLowerCase().startsWith('upload/')) {
+          videoSource = 'https://id.nobox.ai/$cleanPath';
+        } else {
+          videoSource = 'https://id.nobox.ai/upload/$cleanPath';
+        }
+      }
+
+      final authToken = ApiClient().token ?? '';
+      final Map<String, String>? thumbHeaders =
+          (videoSource.toLowerCase().contains('nobox.ai') &&
+                  authToken.isNotEmpty)
+              ? {'Authorization': 'Bearer $authToken'}
+              : null;
       final uint8list = await VideoThumbnail.thumbnailData(
-        video: widget.videoUrl,
+        video: videoSource,
+        headers: thumbHeaders,
         imageFormat: ImageFormat.JPEG,
         maxWidth: 512,
         quality: 75,

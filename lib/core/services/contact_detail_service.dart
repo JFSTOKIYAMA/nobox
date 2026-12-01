@@ -18,6 +18,11 @@ class ContactDetailService {
     return _chatService.getDetailRoom(roomId);
   }
 
+  /// Membuat Kontak baru di NoBox Server
+  Future<ApiResponse<Map<String, dynamic>>> createContact(Map<String, dynamic> contactData) {
+    return _chatService.createContact(contactData);
+  }
+
   /// Memperbarui Info Kontak — dipisah menjadi Chatrooms/Update dan Contact/Update
   Future<ApiResponse<bool>> updateContactInfo(String contactId, Map<String, dynamic> contactData) {
     return _chatService.updateContactInfo(contactId, contactData);

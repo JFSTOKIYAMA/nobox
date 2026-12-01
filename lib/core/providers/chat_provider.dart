@@ -1,6 +1,8 @@
 import 'dart:convert';
 import 'dart:io';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+import '../app_config.dart';
 import '../model/message.dart';
 import '../services/chat_service.dart';
 import '../services/signalr_service.dart';
@@ -9,6 +11,7 @@ import '../model/api_response.dart';
 import '../services/push_notification_service.dart';
 import 'package:flutter/foundation.dart';
 import 'dart:async';
+import '../../presentation/widgets/authenticated_avatar.dart';
 
 // =====================================================================
 // FITUR: Provider Chat Utama
@@ -60,6 +63,7 @@ class ChatProvider with ChangeNotifier {
   // Guard agar refreshFirstPage tidak berjalan bertumpuk (mis. banyak event
   // SignalR datang bersamaan) yang bisa membuat UI sibuk dan terasa freeze.
   bool _isRefreshingFirstPage = false;
+  bool _pendingRefreshFirstPage = false;
 
   // Pagination state
   static const int _pageSize = 25;
@@ -145,6 +149,12 @@ class ChatProvider with ChangeNotifier {
 
   // Map: roomId → nama kontak yang sudah disave (persisten melewati hot restart & refresh)
   Map<String, String> _savedContactNames = {};
+  // Map: id → waktu terakhir user mengedit nama kontak secara lokal di aplikasi
+  final Map<String, DateTime> _localContactEditTimestamps = {};
+  // Waktu terakhir direktori kontak (Contact/List & Links/List) di-refresh
+  DateTime? _lastContactsDirectoryFetch;
+  // Waktu terakhir direktori kontak / links berhasil disinkronkan dari server
+  DateTime? _lastDirectorySyncSuccessAt;
   // Map: roomId → data lokasi kontak {Country, State, City, Address, Postal}
   Map<String, Map<String, String>> _savedContactLocations = {};
   // Map: roomId → nama agent yang ditugaskan (persisten melewati refresh & restart)
@@ -153,12 +163,148 @@ class ChatProvider with ChangeNotifier {
   Map<String, bool> _savedBlockStates = {};
   // Map: roomId → URL avatar terbaru (diambil dari DetailRoom, untuk menggantikan URL stale dari list API)
   Map<String, String> _cachedAvatarUrls = {};
+  final Set<String> _pendingAvatarPrefetches = {};
+  // Map: id → waktu terakhir user mengedit foto profil/avatar kontak secara lokal di aplikasi
+  final Map<String, DateTime> _localAvatarEditTimestamps = {};
   // Map: roomId → funnel name (optimistic local cache agar tidak tertimpa fetchChats)
   Map<String, String> _savedContactFunnels = {};
   // Map: roomId → list tag names (optimistic local cache agar tidak tertimpa fetchChats)
   Map<String, List<String>> _savedContactTags = {};
+  final Map<String, DateTime> _lastTagSyncTimes = {};
   // Map: roomId → notes (optimistic local cache agar tidak tertimpa fetchChats)
   Map<String, String> _savedContactNotes = {};
+  // Map: roomId → list of note objects (untuk dukungan full CRUD multi-notes)
+  Map<String, List<Map<String, dynamic>>> _savedContactNotesList = {};
+  // Map: roomId → IDEXT dari Link (WhatsApp phone, Telegram user ID/username, dll)
+  final Map<String, String> _savedContactIdExts = {};
+
+  /// Ekstrak IDEXT murni dari objek Link (Chatlinkcontact / LeadLink).
+  /// Mengambil dari IdExt, ExtId, Extra (JSON/Map), LinkTmp, atau Link.
+  /// JANGAN mengambil dari Contact / ContactReal.
+  String extractIdExtFromLink(dynamic linkObj) {
+    return ChatService.extractIdExtFromLinkMap(linkObj);
+  }
+
+  /// Ambil IDEXT yang tersimpan di memori/cache untuk room tertentu
+  String? getSavedContactIdExt(String roomId) {
+    return _savedContactIdExts[roomId];
+  }
+
+  /// Simpan IDEXT dari Link ke memori dan sinkronkan ke ChatModel
+  void saveCachedContactIdExt(String roomId, String idExt) {
+    final clean = idExt.trim();
+    if (clean.isEmpty) return;
+    _savedContactIdExts[roomId] = clean;
+    bool updated = false;
+    for (int i = 0; i < _chats.length; i++) {
+      if (_chats[i].id == roomId && _chats[i].idExt != clean) {
+        _chats[i] = _chats[i].copyWith(idExt: clean);
+        updated = true;
+      }
+    }
+    for (int i = 0; i < _allMasterChats.length; i++) {
+      if (_allMasterChats[i].id == roomId &&
+          _allMasterChats[i].idExt != clean) {
+        _allMasterChats[i] = _allMasterChats[i].copyWith(idExt: clean);
+        updated = true;
+      }
+    }
+    if (updated) {
+      notifyListeners();
+    }
+  }
+
+  /// Resolve IDEXT secara akurat dari Link yang terkait dengan percakapan ini
+  String resolveEffectiveContactIdExt(ChatModel chat) {
+    // 1. Cek dari memori cache lokal
+    if (_savedContactIdExts.containsKey(chat.id) &&
+        _savedContactIdExts[chat.id]!.isNotEmpty) {
+      return _savedContactIdExts[chat.id]!;
+    }
+    // 2. Cek dari chat.idExt
+    if (chat.idExt.isNotEmpty) {
+      _savedContactIdExts[chat.id] = chat.idExt;
+      return chat.idExt;
+    }
+    // 3. Cek dari cache DetailRoom jika ada (d['Contact'] adalah Link untuk room ini)
+    if (_detailRoomCache.containsKey(chat.id)) {
+      final rawDetail = _detailRoomCache[chat.id];
+      if (rawDetail != null) {
+        final d = rawDetail['Data'] is Map
+            ? rawDetail['Data'] as Map
+            : rawDetail;
+        final contactLink = d['Contact'] is Map
+            ? d['Contact'] as Map
+            : const {};
+        final fromDetail = extractIdExtFromLink(contactLink);
+        if (fromDetail.isNotEmpty) {
+          saveCachedContactIdExt(chat.id, fromDetail);
+          return fromDetail;
+        }
+      }
+    }
+    // 4. Cek dari _cachedLinks (mencocokkan LinkId dari room)
+    final targetLinkId = chat.contactId.isNotEmpty ? chat.contactId : chat.link;
+    if (_cachedLinks != null &&
+        _cachedLinks!.isNotEmpty &&
+        targetLinkId.isNotEmpty) {
+      for (final l in _cachedLinks!) {
+        final lId = (l['Id'] ?? l['id'])?.toString();
+        if (lId != null && lId == targetLinkId) {
+          final fromLink = extractIdExtFromLink(l);
+          if (fromLink.isNotEmpty) {
+            saveCachedContactIdExt(chat.id, fromLink);
+            return fromLink;
+          }
+        }
+      }
+    }
+    // 5. Cek dari _cachedContacts LeadLinks
+    if (_cachedContactsResponse?.data != null &&
+        _cachedContactsResponse!.data!.isNotEmpty) {
+      for (final contact in _cachedContactsResponse!.data!) {
+        final ctId = (contact['Id'] ?? contact['id'])?.toString();
+        if (ctId != null && ctId == chat.ctRealId) {
+          final leadLinks = contact['LeadLinks'] ?? contact['Links'];
+          if (leadLinks is List) {
+            // Cocokkan berdasarkan LinkId terlebih dahulu
+            for (final lItem in leadLinks) {
+              if (lItem is Map) {
+                final lId = lItem['Id']?.toString();
+                if (lId != null &&
+                    (lId == chat.contactId || lId == chat.link)) {
+                  final fromLead = extractIdExtFromLink(lItem);
+                  if (fromLead.isNotEmpty) {
+                    saveCachedContactIdExt(chat.id, fromLead);
+                    return fromLead;
+                  }
+                }
+              }
+            }
+            // Jika LinkId tidak cocok, cocokkan berdasarkan ChId
+            for (final lItem in leadLinks) {
+              if (lItem is Map) {
+                final chId = (lItem['ChId'] ?? lItem['Channel'])?.toString();
+                if (chId != null && chId == chat.chId) {
+                  final fromLead = extractIdExtFromLink(lItem);
+                  if (fromLead.isNotEmpty) {
+                    saveCachedContactIdExt(chat.id, fromLead);
+                    return fromLead;
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    // 6. Cek fallback extId dari chat jika sudah berasal dari Link
+    if (chat.extId.isNotEmpty) {
+      return chat.extId;
+    }
+    // JANGAN fallback ke nomor telepon Contact!
+    return '';
+  }
 
   /// Mendapatkan status blokir yang akurat dan melindunginya dari nilai default keliru pada API NoBox untuk kontak baru
   bool resolveIsBlocked(String roomId, bool serverIsBlocked) {
@@ -230,7 +376,11 @@ class ChatProvider with ChangeNotifier {
     if (chat.status.toLowerCase() == 'resolved' || chat.isArchived) {
       return updatedChat;
     }
-    final persistedAgent = _savedAgentNames[chat.id];
+    final cleanNumeric = chat.id.replaceAll(RegExp(r'[^0-9]'), '');
+    final persistedAgent =
+        _savedAgentNames[chat.id] ??
+        (chat.contactId.isNotEmpty ? _savedAgentNames[chat.contactId] : null) ??
+        (cleanNumeric.isNotEmpty ? _savedAgentNames[cleanNumeric] : null);
     if (persistedAgent != null) {
       if (persistedAgent.isNotEmpty && persistedAgent != 'Unassigned') {
         updatedChat = updatedChat.copyWith(
@@ -468,7 +618,8 @@ class ChatProvider with ChangeNotifier {
   String? get fetchError => _fetchError;
   String get searchQuery => _searchQuery;
   String get activeFilter => _activeFilter;
-  List<Map<String, dynamic>>? get cachedAccounts => _cachedAccounts;
+  List<Map<String, dynamic>>? get cachedAccounts =>
+      _cachedAccounts ?? _chatService.cachedAccounts;
 
   String? get filterMuteAi => _filterMuteAi;
   String? get filterReadStatus => _filterReadStatus;
@@ -675,14 +826,105 @@ class ChatProvider with ChangeNotifier {
 
   void clearChatDataForAccountSwitch() {
     _chats.clear();
+    _allMasterChats.clear();
+    _detailRoomCache.clear();
+
+    // Reset seluruh filter ke default agar akun baru tidak terfilter oleh preferensi akun lama
+    _activeFilter = 'All';
+    _searchQuery = '';
+    _filterAccountIds = [];
+    _filterContact = null;
+    _filterLink = null;
+    _filterGroup = null;
+    _filterCampaign = null;
+    _filterFunnel = null;
+    _filterDeal = null;
+    _filterTags = null;
+    _filterHumanAgent = null;
+    _filterChannel = null;
+    _filterChatType = null;
+    _filterReadStatus = null;
+    _filterMuteAi = null;
+
+    // Reset pagination dan status loading
+    _currentSkip = 0;
+    _hasMore = true;
+    _isLoading = false;
+    _isLoadingMore = false;
+    _isRefreshingFirstPage = false;
+    _error = null;
+    _fetchError = null;
+    _fetchGeneration++;
+
+    // Invalidate data referensi agar akun baru mengambil funnels/tags/accounts/agents miliknya sendiri
     _cachedFunnels = null;
     _cachedTags = null;
     _cachedAgents = null;
     _cachedLinks = null;
+    _cachedLinksResponse = null;
     _cachedContactsResponse = null;
-    _currentSkip = 0;
-    _hasMore = true;
-    _error = null;
+    _lastReferenceDataFetch = null;
+    _lastContactsDirectoryFetch = null;
+    _lastDirectorySyncSuccessAt = null;
+
+    // Bersihkan cache mapping dan override lokal akun sebelumnya
+    _cachedAvatarUrls.clear();
+    _localAvatarEditTimestamps.clear();
+    _savedContactNames.clear();
+    _localContactEditTimestamps.clear();
+    _savedContactFunnels.clear();
+    _savedContactTags.clear();
+    _lastTagSyncTimes.clear();
+    _savedContactNotes.clear();
+    _savedContactNotesList.clear();
+    _savedContactLocations.clear();
+    _savedAgentNames.clear();
+    _savedBlockStates.clear();
+    _localUnreadOverrides.clear();
+    _recentIsMeFlags.clear();
+    _recentSentMessages.clear();
+    _deletionTimestamps.clear();
+    _ignoredServerTimes.clear();
+    _pinnedIds.clear();
+    _archivedIds.clear();
+    _archivedTimestamps.clear();
+    _readIds.clear();
+    _starredMessageIds.clear();
+    _starredMessages.clear();
+    _localOverrides.clear();
+
+    // Hapus penyimpanan lokal di SharedPreferences yang terkait dengan akun sebelumnya
+    SharedPreferences.getInstance()
+        .then((prefs) {
+          prefs.remove(_cachedAvatarUrlsKey);
+          prefs.remove(_pinnedKey);
+          prefs.remove(_archivedKey);
+          prefs.remove(_cachedArchivedListKey);
+          prefs.remove(_readKey);
+          prefs.remove(_starredKey);
+          prefs.remove(_starredDataKey);
+          prefs.remove(_savedContactNamesKey);
+          prefs.remove(_savedContactLocationsKey);
+          prefs.remove(_localOverridesKey);
+          prefs.remove(_savedAgentNamesKey);
+          prefs.remove(_savedBlockStatesKey);
+          prefs.remove('tenant_id');
+          prefs.remove('tenantId');
+          prefs.remove(AppConfig.userDataKey);
+          prefs.remove('deletion_timestamps');
+          final keys = prefs.getKeys();
+          for (final key in keys) {
+            if (key.startsWith('saved_contact_') ||
+                key.startsWith('persist_msgs_') ||
+                key.startsWith('sent_cache_') ||
+                key.startsWith('unread_time_')) {
+              prefs.remove(key);
+            }
+          }
+        })
+        .catchError((_) {});
+
+    ChatService.clearCaches();
     notifyListeners();
   }
 
@@ -759,10 +1001,10 @@ class ChatProvider with ChangeNotifier {
   Future<void> fetchChats({int? generation}) async {
     // Jika generation tidak disediakan, gunakan current (untuk backward compat)
     final gen = generation ?? _fetchGeneration;
-    // Hanya tampilkan loading jika benar-benar belum ada data sama sekali.
-    // Jika data lokal sudah tersedia, lakukan silent background sync agar user
-    // tetap bisa langsung melihat isi chat tanpa layar kosong/skeleton loading.
-    if (_chats.isEmpty && _allMasterChats.isEmpty) {
+    // Tampilkan skeleton loading jika belum ada daftar chat yang aktif di layar.
+    // Jika data lokal sudah tersedia, lakukan background sync agar user
+    // tetap bisa langsung melihat isi chat tanpa layar kosong.
+    if (_chats.isEmpty) {
       _isLoading = true;
     }
     _error = null;
@@ -774,40 +1016,11 @@ class ChatProvider with ChangeNotifier {
     notifyListeners();
 
     try {
-      // Pre-fetch semua reference data yang dibutuhkan untuk
-      // client-side ID-to-name resolution (Jalur 2 filters).
-      //
-      // PERF: sebelumnya 6 request ini dijalankan pada SETIAP refresh
-      // (polling 60 detik, reconnect, resume). Sekarang dibatasi maksimal
-      // sekali per 5 menit karena datanya jarang berubah.
-      final now = DateTime.now();
-      final needReferenceData =
-          _lastReferenceDataFetch == null ||
-          now.difference(_lastReferenceDataFetch!).inMinutes >= 5;
-      if (needReferenceData) {
-        _lastReferenceDataFetch = now;
-        try {
-          await Future.wait([
-            getFunnels(),
-            getTags(),
-            getCachedAgents(),
-            getCachedLinks(),
-            getCachedAccounts(), // FIX: Fetch accounts untuk resolusi channel type (ChId → Code)
-            getContactsResponse(),
-          ]);
-        } catch (e) {
-          // Jangan gagalkan pemuatan daftar chat hanya karena reference data error.
-          debugPrint('ChatProvider: reference data prefetch failed: $e');
-        }
-      }
-
       // Tentukan status mana yang akan diminta dari server
       final statusCode = _statusCodeForFilter(_activeFilter);
-      // ── Jalur 1: Server-Side Filters (dikirim via EqualityFilter) ──────────
-      // Account, Contact, Group, Campaign, Deal, HumanAgent → server-side aman
-      // MuteAi, Channel, ChatType, ReadStatus, Link, Funnel, Tag → client-side (Jalur 2)
-      // NOTE: LinkTmp sebagai EqualityFilter = HTTP 500 (tidak didukung server)
-      final response = await _chatService.getConversations(
+      // Jalankan getConversations dan pre-fetch reference data secara bersamaan (konkuren)
+      // agar proses loading daftar percakapan berlangsung instan tanpa terhambat 6 network request.
+      final convFuture = _chatService.getConversations(
         statusCode: statusCode,
         skip: 0,
         take: _pageSize,
@@ -822,6 +1035,45 @@ class ChatProvider with ChangeNotifier {
         // linkId → TIDAK bisa: EqualityFilter LinkTmp = HTTP 500
         // funnelId, tagsId → client-side
       );
+
+      final now = DateTime.now();
+      final needReferenceData =
+          _lastReferenceDataFetch == null ||
+          now.difference(_lastReferenceDataFetch!).inMinutes >= 5;
+      Future<void>? dirRefreshFuture;
+      if (needReferenceData) {
+        _lastReferenceDataFetch = now;
+        _lastContactsDirectoryFetch = now;
+        try {
+          await Future.wait([
+            getFunnels(),
+            getTags(),
+            getCachedAgents(),
+            getCachedLinks(forceRefresh: true),
+            getCachedAccounts(), // FIX: Fetch accounts untuk resolusi channel type (ChId → Code)
+            getContactsResponse(forceRefresh: true),
+          ]);
+        } catch (e) {
+          // Jangan gagalkan pemuatan daftar chat hanya karena reference data error.
+          debugPrint('ChatProvider: reference data prefetch failed: $e');
+        }
+      } else {
+        // Segarkan direktori Contact & Links secara paralel dengan getConversations
+        // agar mapping nama terbaru tersedia sebelum daftar chat dirender.
+        _lastContactsDirectoryFetch = now;
+        dirRefreshFuture = Future.wait([
+          getContactsResponse(forceRefresh: true),
+          getCachedLinks(forceRefresh: true),
+        ]).then((_) {}).catchError((_) {});
+      }
+
+      final response = await convFuture;
+      if (dirRefreshFuture != null) {
+        await dirRefreshFuture.timeout(
+          const Duration(seconds: 4),
+          onTimeout: () {},
+        );
+      }
 
       if (!response.isError && response.data != null) {
         // Guard: jika generation sudah berubah (user ganti tab lagi), abaikan response ini
@@ -856,6 +1108,15 @@ class ChatProvider with ChangeNotifier {
 
           // Apply locally cached mapping for tags and funnel
           chat = _applyTagAndFunnelMapping(chat, c);
+
+          // Terapkan nama kontak terbaru (prioritas: direktori Kontak terbaru -> server -> cache lokal)
+          final resolvedInitialName = resolveEffectiveContactName(
+            chat,
+            incomingServerName: chat.sender,
+          );
+          if (resolvedInitialName.isNotEmpty) {
+            chat = chat.copyWith(sender: resolvedInitialName);
+          }
 
           final oldChat = oldChatsMap[chat.id];
 
@@ -994,7 +1255,9 @@ class ChatProvider with ChangeNotifier {
                 chat = chat.copyWith(isBlocked: true);
               }
             }
-            // FIX UNIVERSAL: Pertahankan nama kontak yang sudah di-save untuk SEMUA kontak.
+            // FIX: Hanya pertahankan oldChat.sender jika nama lama bukan nomor telepon
+            // DAN nama baru dari server HANYA merupakan nomor telepon mentah.
+            // Jika server mengirim nama baru yang valid (diedit di aplikasi lain / web), terima nama baru tersebut!
             if (oldChat.sender.isNotEmpty && oldChat.sender != chat.sender) {
               final isOldSenderANumber = RegExp(
                 r'^\+?[0-9\s\-()]+$',
@@ -1002,9 +1265,17 @@ class ChatProvider with ChangeNotifier {
               final isNewSenderANumber = RegExp(
                 r'^\+?[0-9\s\-()]+$',
               ).hasMatch(chat.sender);
-              if (!isOldSenderANumber || isNewSenderANumber) {
+              if (!isOldSenderANumber && isNewSenderANumber) {
                 chat = chat.copyWith(sender: oldChat.sender);
               }
+            }
+            // Terapkan nama kontak efektif terbaru (sinkron dengan menu Kontak)
+            final persistedNameOld = resolveEffectiveContactName(
+              chat,
+              incomingServerName: chat.sender,
+            );
+            if (persistedNameOld.isNotEmpty) {
+              chat = chat.copyWith(sender: persistedNameOld);
             }
 
             // FIX UNIVERSAL MEDIA PRESERVATION:
@@ -1095,19 +1366,20 @@ class ChatProvider with ChangeNotifier {
             }
           }
 
-          // Terapkan nama dari persistent storage (menang atas semua sumber lain)
-          final persistedName = getSavedContactName(chat);
-          if (persistedName != null && persistedName.isNotEmpty) {
-            chat = chat.copyWith(sender: persistedName);
+          // Terapkan nama kontak efektif terbaru (sinkron dengan menu Kontak)
+          final finalPersistedName = resolveEffectiveContactName(
+            chat,
+            incomingServerName: chat.sender,
+          );
+          if (finalPersistedName.isNotEmpty) {
+            chat = chat.copyWith(sender: finalPersistedName);
           }
           // Terapkan assigned agent override agar status tidak revert ke Unassigned saat polling/refresh
           chat = _applyAgentOverride(chat);
 
           // FIX: Terapkan avatar dari persistent cache agar foto profil yang baru diedit
           // TIDAK PERNAH tertimpa menjadi null/lama saat fetchChats() berjalan di beranda!
-          final persistedAvatar =
-              getCachedAvatarUrl(chat.id) ??
-              (chat.extId.isNotEmpty ? getCachedAvatarUrl(chat.extId) : null);
+          final persistedAvatar = getSavedAvatarUrl(chat);
           if (persistedAvatar != null && persistedAvatar.isNotEmpty) {
             chat = chat.copyWith(avatarUrl: persistedAvatar);
           }
@@ -1275,23 +1547,22 @@ class ChatProvider with ChangeNotifier {
         if (_activeFilter == 'All') {
           _allMasterChats = List.from(_chats);
         }
-
-        // Segera perbarui UI agar pengguna tidak menunggu lama
-        _isLoading = false;
-        notifyListeners();
       } else {
         // Guard: jika generation sudah berubah, abaikan error state
-        if (gen != _fetchGeneration) return;
-        _error = response.error ?? 'Gagal memuat chat';
-        _fetchError = _error;
-        _isLoading = false;
-        notifyListeners();
+        if (gen == _fetchGeneration) {
+          _error = response.error ?? 'Gagal memuat chat';
+          _fetchError = _error;
+        }
       }
     } catch (e) {
-      // Guard: jika generation sudah berubah, abaikan error state
-      if (gen != _fetchGeneration) return;
-      _error = e.toString();
-      _fetchError = _error;
+      debugPrint('ChatProvider: ❌ fetchChats exception: $e');
+      if (gen == _fetchGeneration) {
+        _error = e.toString();
+        _fetchError = _error;
+      }
+    } finally {
+      // Pastikan _isLoading SELALU kembali false dalam kondisi apapun
+      // agar animasi loading tidak pernah macet (stuck infinite loading).
       _isLoading = false;
       notifyListeners();
     }
@@ -1347,12 +1618,39 @@ class ChatProvider with ChangeNotifier {
       return;
     }
 
-    final index = _chats.indexWhere((c) => c.id == roomId);
+    int index = _chats.indexWhere((c) => c.id == roomId);
+    if (index == -1) {
+      final strippedIncoming = roomId.replaceAll(RegExp(r'^[0-9]+_'), '');
+      index = _chats.indexWhere(
+        (c) => c.id.replaceAll(RegExp(r'^[0-9]+_'), '') == strippedIncoming,
+      );
+    }
 
     if (index >= 0) {
       // Update existing chat
       final existing = _chats[index];
       String lastMsg = roomData['LastMsg']?.toString() ?? existing.lastMessage;
+      final editInfoRoom = Message.extractEditInfo(roomData);
+      final editInfoLast = Message.extractEditInfo(lastMsg);
+      final editInfo = editInfoRoom.isEdit ? editInfoRoom : editInfoLast;
+      final bool isEditRoomEvent =
+          editInfo.isEdit ||
+          roomData['IsEdited'] == true ||
+          roomData['isEdited'] == true ||
+          roomData['Edited'] == true ||
+          roomData['Type'] == 14 ||
+          roomData['Type'] == '14' ||
+          roomData['EditDate'] != null ||
+          roomData['edit_date'] != null ||
+          roomData['EditedAt'] != null;
+      if (editInfo.text != null && editInfo.text!.isNotEmpty) {
+        lastMsg = editInfo.text!;
+      } else if (lastMsg.startsWith('{') || lastMsg.startsWith('[')) {
+        final extracted = Message.extractReadableText(lastMsg);
+        if (extracted.isNotEmpty && !extracted.startsWith('{')) {
+          lastMsg = extracted;
+        }
+      }
       if (lastMsg.contains('[-{=||=}-]')) {
         lastMsg = '📍 Location';
       }
@@ -1644,8 +1942,8 @@ class ChatProvider with ChangeNotifier {
           debugPrint(
             'ChatProvider: 🧹 Cleared Unread (via TerimaSubSpv - Agent Reply) for room $roomId',
           );
-        } else {
-          // Pesan dari pelanggan (Customer)!
+        } else if (!isEditRoomEvent || uc > 0) {
+          // Pesan dari pelanggan (Customer)! Jangan buat/naikkan badge unread untuk event edit jika uc == 0.
           int finalUc;
           if (uc > 0) {
             // Gunakan Uc akurat dari server NoBox
@@ -1722,7 +2020,114 @@ class ChatProvider with ChangeNotifier {
         _archivedIds.add(existing.id);
       }
 
-      _chats[index] = existing.copyWith(
+      final rawExplicitRealName = roomData['CtRealNm']?.toString().trim();
+      final rawIncomingName =
+          (roomData['CtRealNm'] ??
+                  roomData['Name'] ??
+                  roomData['Ct'] ??
+                  roomData['CtNm'] ??
+                  roomData['LinkNm'])
+              ?.toString()
+              .trim();
+
+      String resolvedSender = existing.sender;
+      final bool hasExistingValidName = !_isRawPhoneNumber(existing.sender);
+      final bool hasExplicitRealName =
+          rawExplicitRealName != null &&
+          rawExplicitRealName.isNotEmpty &&
+          rawExplicitRealName != 'null' &&
+          !_isRawPhoneNumber(rawExplicitRealName);
+
+      // Jika room sudah memiliki nama valid, JANGAN timpa dengan pushName/Ct dari event pesan baru,
+      // kecuali server mengirim CtRealNm eksplisit (dan user tidak punya savedContactName berbeda).
+      final candidateIncoming = hasExistingValidName
+          ? (hasExplicitRealName ? rawExplicitRealName : existing.sender)
+          : ((rawIncomingName != null &&
+                    rawIncomingName.isNotEmpty &&
+                    rawIncomingName != 'null' &&
+                    rawIncomingName.toLowerCase() != 'saved messages' &&
+                    rawIncomingName.toLowerCase() != 'pesan tersimpan')
+                ? rawIncomingName
+                : existing.sender);
+      final effectiveSignalRName = resolveEffectiveContactName(
+        existing,
+        incomingServerName: candidateIncoming,
+      );
+      if (effectiveSignalRName.isNotEmpty) {
+        resolvedSender = effectiveSignalRName;
+      }
+
+      final rawSubSpvAvatar =
+          roomData['CtImg']?.toString() ??
+          roomData['LinkImg']?.toString() ??
+          roomData['Photo']?.toString();
+      String? resolvedSignalRAvatar;
+      if (rawSubSpvAvatar != null &&
+          rawSubSpvAvatar.isNotEmpty &&
+          rawSubSpvAvatar != 'null') {
+        resolvedSignalRAvatar = _normalizeAvatarUrl(rawSubSpvAvatar);
+        if (resolvedSignalRAvatar.isNotEmpty) {
+          saveCachedAvatarUrl(roomId, resolvedSignalRAvatar);
+        }
+      }
+
+      // ── Sinkronkan Tags secara Real-time dari SignalR ──
+      List<String>? resolvedTags;
+      final rawTagsData =
+          roomData['TagsIds'] ??
+          roomData['tags_ids'] ??
+          roomData['tagsIds'] ??
+          roomData['TagIds'] ??
+          roomData['tag_ids'];
+      if (rawTagsData != null &&
+          rawTagsData.toString().isNotEmpty &&
+          rawTagsData.toString() != 'null') {
+        final idList = _parseTagIds(rawTagsData);
+        if (idList.isNotEmpty) {
+          final result = _resolveTagIdsToNames(idList);
+          if (!result.hasUnresolved) {
+            resolvedTags = result.names;
+          } else {
+            // Ada tag baru (mis. dari Nobox AI) atau _cachedTags belum dimuat:
+            // gunakan yang sudah ter-resolve sementara jika ada, lalu refresh master tags.
+            if (result.names.isNotEmpty) {
+              resolvedTags = result.names;
+            }
+            unawaited(_refreshAndApplyTagIds(roomId, idList));
+          }
+        } else {
+          resolvedTags = [];
+        }
+      } else if (roomData['Tags'] is List) {
+        resolvedTags = (roomData['Tags'] as List)
+            .map(
+              (t) => (t is Map ? (t['Name'] ?? t['Nm'] ?? t['name']) : t)
+                  .toString(),
+            )
+            .where((s) => s.isNotEmpty && s != 'null')
+            .toList();
+      } else if (roomData.containsKey('TagsIds') ||
+          roomData.containsKey('tags_ids') ||
+          roomData.containsKey('tagsIds') ||
+          roomData.containsKey('TagIds')) {
+        resolvedTags = [];
+      } else if (PushNotificationService.currentRoomId == roomId) {
+        // Fallback: jika event SignalR tidak menyertakan field Tags, sinkronkan ringan untuk room yang sedang dibuka
+        unawaited(_syncRoomTagsFromServer(roomId));
+      }
+
+      if (resolvedTags != null) {
+        _applyResolvedTagsForRoom(roomId, resolvedTags, notify: false);
+      }
+
+      final updatedChat = existing.copyWith(
+        sender: resolvedSender,
+        avatarUrl: isAvatarRecentlyEdited(roomId)
+            ? (getSavedAvatarUrl(existing) ?? existing.avatarUrl)
+            : (resolvedSignalRAvatar ??
+                  getSavedAvatarUrl(existing) ??
+                  existing.avatarUrl),
+        tags: resolvedTags ?? _savedContactTags[roomId] ?? existing.tags,
         lastMessage: lastMsg,
         lastMessageType: updatedType,
         unreadCount:
@@ -1734,7 +2139,9 @@ class ChatProvider with ChangeNotifier {
                       ? uc
                       : (existing.unreadCount > 0
                             ? existing.unreadCount
-                            : (isExplicitCustomer ? 1 : 0)))),
+                            : (isExplicitCustomer && !isEditRoomEvent
+                                  ? 1
+                                  : 0)))),
         time: timeMsg,
         needReply: finalNeedReply,
         isLastMessageFromMe: isFromAgentForState,
@@ -1742,6 +2149,13 @@ class ChatProvider with ChangeNotifier {
         sdrMsg: resolvedSdrMsg,
         isArchived: isArchived,
       );
+
+      _chats[index] = updatedChat;
+
+      final masterIdx = _allMasterChats.indexWhere((c) => c.id == roomId);
+      if (masterIdx >= 0) {
+        _allMasterChats[masterIdx] = updatedChat;
+      }
 
       debugPrint(
         'ChatProvider: 🏠 Updated room $roomId from SignalR | lastMsg=$lastMsg | uc=$uc',
@@ -1770,6 +2184,7 @@ class ChatProvider with ChangeNotifier {
     String roomId, {
     bool isMe = false,
     String msgText = '',
+    bool isEdit = false,
   }) {
     if (roomId.isEmpty) return;
     if (msgText.toLowerCase() == 'saved messages' ||
@@ -1787,11 +2202,12 @@ class ChatProvider with ChangeNotifier {
     });
 
     // Jika kita yang membalas, kita reset unread count dan batalkan perlindungan unread.
+    // Jika ini event edit pesan lama, JANGAN tandai sebagai pesan baru belum dibaca.
     if (resolvedIsMe) {
       _localUnreadOverrides.remove(roomId);
       if (!_readIds.contains(roomId)) _readIds.add(roomId);
       _saveReadState();
-    } else if (_readIds.contains(roomId)) {
+    } else if (!isEdit && _readIds.contains(roomId)) {
       _readIds.remove(roomId);
       // Jangan hapus _localUnreadOverrides di sini agar tidak menghapus badge sebelum TerimaSubSpv memprosesnya
       _saveReadState();
@@ -1805,6 +2221,7 @@ class ChatProvider with ChangeNotifier {
           .replaceAll('@g.us', '')
           .replaceAll(RegExp(r'^[0-9]+_'), '');
       final numericRoomId = roomId.replaceAll(RegExp(r'[^0-9\-]'), '');
+      final normRoomPhone = _normalizePhoneDigits(cleanRoomId);
       index = _chats.indexWhere((c) {
         if (c.contactId == roomId ||
             c.ctRealId == roomId ||
@@ -1817,6 +2234,12 @@ class ChatProvider with ChangeNotifier {
                 c.link == cleanRoomId ||
                 c.extId == cleanRoomId))
           return true;
+        if (normRoomPhone.length >= 8) {
+          if (_normalizePhoneDigits(c.extId) == normRoomPhone ||
+              _normalizePhoneDigits(c.ctRealId) == normRoomPhone) {
+            return true;
+          }
+        }
         if (numericRoomId.isNotEmpty) {
           final cNum = c.id.replaceAll(RegExp(r'[^0-9\-]'), '');
           final ctNum = c.ctRealId.replaceAll(RegExp(r'[^0-9\-]'), '');
@@ -1849,7 +2272,7 @@ class ChatProvider with ChangeNotifier {
               PushNotificationService.currentRoomId == matchedChat.id ||
               PushNotificationService.currentRoomId == matchedChat.contactId ||
               PushNotificationService.currentRoomId == matchedChat.ctRealId);
-      if (!isCurrentRoom && !resolvedIsMe) {
+      if (!isCurrentRoom && !resolvedIsMe && !isEdit) {
         final currentUc =
             _localUnreadOverrides[roomId] ??
             _localUnreadOverrides[matchedChat.id] ??
@@ -1870,6 +2293,9 @@ class ChatProvider with ChangeNotifier {
         if (!_readIds.contains(matchedChat.id)) _readIds.add(matchedChat.id);
         _chats[index] = _chats[index].copyWith(unreadCount: 0);
         _saveReadState();
+      }
+      if (isCurrentRoom && !isEdit) {
+        unawaited(_syncRoomTagsFromServer(matchedChat.id));
       }
 
       // Update pesan terakhir secara instan agar UI (termasuk preview pesan) langsung terupdate.
@@ -2016,6 +2442,24 @@ class ChatProvider with ChangeNotifier {
     }
   }
 
+  /// Normalisasi nomor telepon ke digit standar internasional (08... -> 628...)
+  String _normalizePhoneDigits(String raw) {
+    final digits = raw.replaceAll(RegExp(r'[^0-9]'), '');
+    if (digits.startsWith('08')) {
+      return '628${digits.substring(2)}';
+    }
+    if (digits.startsWith('8') && digits.length >= 9 && digits.length <= 13) {
+      return '62$digits';
+    }
+    return digits;
+  }
+
+  /// Cek apakah ID merupakan fallback timestamp lokal (13+ digit) bukan RoomId server
+  bool _isTempTimestampId(String id) {
+    final numVal = int.tryParse(id);
+    return numVal != null && id.length >= 13;
+  }
+
   /// Menyisipkan obrolan baru secara lokal ke urutan teratas tanpa harus menunggu server.
   /// Ini memperbaiki bug di mana obrolan baru menghilang atau melempar ke chat acak.
   void insertLocalChat(ChatModel chat) {
@@ -2023,17 +2467,47 @@ class ChatProvider with ChangeNotifier {
     _savedBlockStates[chat.id] = false;
     _saveSavedBlockStates();
 
+    // Jika chat ini menggunakan RoomId asli server, bersihkan room sementara (timestamp)
+    // dengan nomor telepon yang sama agar tidak terjadi duplikasi room di daftar chat.
+    final chatNormPhone = _normalizePhoneDigits(
+      chat.idExt.isNotEmpty ? chat.idExt : chat.ctRealId,
+    );
+    if (!_isTempTimestampId(chat.id) && chatNormPhone.isNotEmpty) {
+      final tempMatches = _chats
+          .where((c) {
+            if (c.id == chat.id || !_isTempTimestampId(c.id)) return false;
+            final cPhone = _normalizePhoneDigits(
+              c.idExt.isNotEmpty ? c.idExt : c.ctRealId,
+            );
+            return cPhone.isNotEmpty && cPhone == chatNormPhone;
+          })
+          .map((c) => c.id)
+          .toList();
+      for (final tempId in tempMatches) {
+        _localOverrides.remove(tempId);
+        _overrideTimestamps.remove(tempId);
+      }
+      _chats.removeWhere((c) => tempMatches.contains(c.id));
+      _allMasterChats.removeWhere((c) => tempMatches.contains(c.id));
+    }
+
     // Simpan chat baru ke local overrides agar tersimpan secara permanen melewati hot restart
     _localOverrides[chat.id] = chat;
     _overrideTimestamps[chat.id] = DateTime.now().toUtc().toIso8601String();
     _saveLocalOverrides();
 
-    // Hindari duplikasi
+    // Hindari duplikasi di _chats dan _allMasterChats
     final idx = _chats.indexWhere((c) => c.id == chat.id);
     if (idx != -1) {
       _chats[idx] = chat;
     } else {
       _chats.insert(0, chat);
+    }
+    final masterIdx = _allMasterChats.indexWhere((c) => c.id == chat.id);
+    if (masterIdx != -1) {
+      _allMasterChats[masterIdx] = chat;
+    } else if (_allMasterChats.isNotEmpty) {
+      _allMasterChats.insert(0, chat);
     }
     notifyListeners();
   }
@@ -2066,7 +2540,13 @@ class ChatProvider with ChangeNotifier {
       _saveDeletionTimestamps();
     }
 
-    final index = _chats.indexWhere((c) => c.id == roomId);
+    int index = _chats.indexWhere((c) => c.id == roomId);
+    if (index == -1) {
+      final strippedIncoming = roomId.replaceAll(RegExp(r'^[0-9]+_'), '');
+      index = _chats.indexWhere(
+        (c) => c.id.replaceAll(RegExp(r'^[0-9]+_'), '') == strippedIncoming,
+      );
+    }
     if (index >= 0) {
       final newTime =
           overrideTime ??
@@ -2145,8 +2625,14 @@ class ChatProvider with ChangeNotifier {
     int? customStatusCode,
     bool showLoading = false,
   }) async {
-    if (_isLoading || _isLoadingMore || _isRefreshingFirstPage) return;
+    if (_isLoading || _isLoadingMore || _isRefreshingFirstPage) {
+      if (_isRefreshingFirstPage) {
+        _pendingRefreshFirstPage = true;
+      }
+      return;
+    }
     _isRefreshingFirstPage = true;
+    _pendingRefreshFirstPage = false;
 
     if (showLoading) {
       _isLoading = true;
@@ -2156,8 +2642,11 @@ class ChatProvider with ChangeNotifier {
     try {
       final statusCode =
           customStatusCode ?? _statusCodeForFilter(_activeFilter);
+
       // ── Jalur 1: Server-Side Filters only ──────────────────────────────────
-      final response = await _chatService.getConversations(
+      // Jalankan getConversations dan penyegaran direktori Contact & Links secara paralel
+      // agar tidak terjadi race condition di mana cache direktori lama menimpa nama baru dari server.
+      final convFuture = _chatService.getConversations(
         statusCode: statusCode,
         skip: 0,
         take: _pageSize,
@@ -2171,6 +2660,27 @@ class ChatProvider with ChangeNotifier {
         humanAgentId: _filterHumanAgent,
         // linkId → HTTP 500, funnelId, tagsId → client-side
       );
+
+      Future<void>? dirRefreshFuture;
+      final nowRefresh = DateTime.now();
+      if (_lastContactsDirectoryFetch == null ||
+          nowRefresh.difference(_lastContactsDirectoryFetch!).inSeconds >= 5) {
+        _lastContactsDirectoryFetch = nowRefresh;
+        dirRefreshFuture = Future.wait([
+          getContactsResponse(forceRefresh: true),
+          getCachedLinks(forceRefresh: true),
+          // Muat juga data grup agar foto profil grup tampil di daftar chat
+          getGroupsResponse(forceRefresh: true),
+        ]).then((_) {}).catchError((_) {});
+      }
+
+      final response = await convFuture;
+      if (dirRefreshFuture != null) {
+        await dirRefreshFuture.timeout(
+          const Duration(seconds: 4),
+          onTimeout: () {},
+        );
+      }
 
       if (!response.isError && response.data != null) {
         final freshData = response.data!.where((c) {
@@ -2240,7 +2750,8 @@ class ChatProvider with ChangeNotifier {
               _archivedIds.add(chat.id);
               chat = chat.copyWith(isArchived: true);
             }
-            // FIX: Pertahankan nama kontak yang sudah di-save secara lokal.
+            // FIX: Hanya pertahankan oldChat.sender jika nama lama bukan nomor telepon
+            // DAN nama baru dari server HANYA merupakan nomor telepon mentah.
             if (oldChat.sender.isNotEmpty && oldChat.sender != chat.sender) {
               final isOldSenderANumber = RegExp(
                 r'^\+?[0-9\s\-()]+$',
@@ -2248,17 +2759,25 @@ class ChatProvider with ChangeNotifier {
               final isNewSenderANumber = RegExp(
                 r'^\+?[0-9\s\-()]+$',
               ).hasMatch(chat.sender);
-              if (!isOldSenderANumber || isNewSenderANumber) {
+              if (!isOldSenderANumber && isNewSenderANumber) {
                 chat = chat.copyWith(sender: oldChat.sender);
               }
             }
-            // Terapkan nama dari persistent storage (prioritas tertinggi)
-            final persistedName = getSavedContactName(chat);
-            if (persistedName != null && persistedName.isNotEmpty) {
+            // Terapkan nama kontak efektif terbaru (sinkron dengan menu Kontak)
+            final persistedName = resolveEffectiveContactName(
+              chat,
+              incomingServerName: chat.sender,
+            );
+            if (persistedName.isNotEmpty) {
               chat = chat.copyWith(sender: persistedName);
             }
             // Terapkan assigned agent override saat kembali ke halaman utama / refresh first page
             chat = _applyAgentOverride(chat);
+
+            final persistedAvatarOld = getSavedAvatarUrl(chat);
+            if (persistedAvatarOld != null && persistedAvatarOld.isNotEmpty) {
+              chat = chat.copyWith(avatarUrl: persistedAvatarOld);
+            }
 
             // FIX: Lindungi override lokal agar tidak tertimpa oleh data server yang USANG.
             // Override bertahan SELAMANYA sampai server mengirim pesan yang BENAR-BENAR lebih baru.
@@ -2490,14 +3009,36 @@ class ChatProvider with ChangeNotifier {
 
             _chats[idx] = chat;
           } else {
-            // FIX: Bersihkan/Timpa dummy chat (yang dibuat lokal) jika contactId cocok
-            // Ini mencegah duplikasi chat room (satu asli, satu dummy)
-            final dummyIdx = _chats.indexWhere(
-              (c) =>
-                  (c.id.isEmpty || c.id == '0') &&
-                  c.contactId == chat.contactId,
+            // FIX: Bersihkan/Timpa dummy chat atau room sementara (ID timestamp) yang dibuat lokal
+            // jika contactId atau nomor telepon cocok — mencegah duplikasi chat room
+            final serverNormPhone = _normalizePhoneDigits(
+              chat.idExt.isNotEmpty ? chat.idExt : chat.ctRealId,
             );
+            final dummyIdx = _chats.indexWhere((c) {
+              if ((c.id.isEmpty || c.id == '0') &&
+                  c.contactId == chat.contactId) {
+                return true;
+              }
+              if (_isTempTimestampId(c.id) &&
+                  !c.isGroup &&
+                  !chat.isGroup &&
+                  serverNormPhone.isNotEmpty) {
+                final cPhone = _normalizePhoneDigits(
+                  c.idExt.isNotEmpty ? c.idExt : c.ctRealId,
+                );
+                if (cPhone.isNotEmpty && cPhone == serverNormPhone) {
+                  return true;
+                }
+              }
+              return false;
+            });
             if (dummyIdx != -1) {
+              final oldTempId = _chats[dummyIdx].id;
+              if (oldTempId != chat.id) {
+                _localOverrides.remove(oldTempId);
+                _overrideTimestamps.remove(oldTempId);
+                _saveLocalOverrides();
+              }
               _chats[dummyIdx] = chat;
               existingIds.add(
                 chat.id,
@@ -2523,12 +3064,20 @@ class ChatProvider with ChangeNotifier {
           // Apply locally cached mapping for tags and funnel
           chat = _applyTagAndFunnelMapping(chat, c);
 
-          // Terapkan nama dari persistent storage (prioritas tertinggi)
-          final persistedName = getSavedContactName(chat);
-          if (persistedName != null && persistedName.isNotEmpty) {
+          // Terapkan nama kontak efektif terbaru (sinkron dengan menu Kontak)
+          final persistedName = resolveEffectiveContactName(
+            chat,
+            incomingServerName: chat.sender,
+          );
+          if (persistedName.isNotEmpty) {
             chat = chat.copyWith(sender: persistedName);
           }
           chat = _applyAgentOverride(chat);
+
+          final persistedAvatarNew = getSavedAvatarUrl(chat);
+          if (persistedAvatarNew != null && persistedAvatarNew.isNotEmpty) {
+            chat = chat.copyWith(avatarUrl: persistedAvatarNew);
+          }
 
           // FIX: Terapkan local overrides saat app baru load (Hot Restart)
           if (_localOverrides.containsKey(chat.id)) {
@@ -2612,9 +3161,12 @@ class ChatProvider with ChangeNotifier {
 
         // ARSIP SHIELD: Jangan pernah menambahkan room yang sudah diarsipkan ke
         // daftar utama, bahkan jika server mengembalikannya tanpa status archived.
+        final currentChatIds = _chats.map((c) => c.id).toSet();
         final nonArchivedNewChats = newChats.where((chat) {
           if (chat.isArchived) return false;
           if (_archivedIds.contains(chat.id)) return false;
+          if (currentChatIds.contains(chat.id)) return false;
+          currentChatIds.add(chat.id);
           return true;
         }).toList();
 
@@ -2650,15 +3202,24 @@ class ChatProvider with ChangeNotifier {
           _fetchRealLastMessagesForDeletedRooms(deletedRooms);
         }
 
+        // Simpan avatar dari data direktori (grup, kontak, link) ke cache agar
+        // foto profil tampil di daftar chat tanpa perlu membuka detail percakapan.
+        _batchCacheAvatarsFromDirectory();
+        _prefetchMissingAvatars();
+
         notifyListeners();
       }
     } catch (e) {
       debugPrint('ChatProvider: refreshFirstPage error: $e');
     } finally {
       _isRefreshingFirstPage = false;
-      if (showLoading && _isLoading) {
+      if (_isLoading) {
         _isLoading = false;
         notifyListeners();
+      }
+      if (_pendingRefreshFirstPage && !_isDisposed) {
+        _pendingRefreshFirstPage = false;
+        unawaited(refreshFirstPage());
       }
     }
   }
@@ -2718,6 +3279,20 @@ class ChatProvider with ChangeNotifier {
                 // Apply locally cached mapping for tags and funnel
                 chat = _applyTagAndFunnelMapping(chat, c);
 
+                final resolvedPagingName = resolveEffectiveContactName(
+                  chat,
+                  incomingServerName: chat.sender,
+                );
+                if (resolvedPagingName.isNotEmpty) {
+                  chat = chat.copyWith(sender: resolvedPagingName);
+                }
+
+                final persistedPagingAvatar = getSavedAvatarUrl(chat);
+                if (persistedPagingAvatar != null &&
+                    persistedPagingAvatar.isNotEmpty) {
+                  chat = chat.copyWith(avatarUrl: persistedPagingAvatar);
+                }
+
                 if (chat.isPinned && !_pinnedIds.contains(chat.id)) {
                   // KONSISTEN: Tambahkan pinned chat baru ke AWAL (beginning) seperti togglePin
                   _pinnedIds = {chat.id, ..._pinnedIds};
@@ -2759,6 +3334,8 @@ class ChatProvider with ChangeNotifier {
           if (_activeFilter == 'All') {
             _allMasterChats = List.from(_chats);
           }
+          _batchCacheAvatarsFromDirectory();
+          _prefetchMissingAvatars();
         }
       } else {
         // Guard: jika generation sudah berubah, abaikan error
@@ -2812,22 +3389,24 @@ class ChatProvider with ChangeNotifier {
             final m = item as Map<String, dynamic>;
             final id = m['id']?.toString() ?? '';
             if (id.isNotEmpty && !_chats.any((c) => c.id == id)) {
-              _chats.add(ChatModel(
-                id: id,
-                sender: m['sender']?.toString() ?? 'Unknown',
-                lastMessage: m['lastMessage']?.toString() ?? '',
-                time: m['time']?.toString() ?? '',
-                unreadCount: m['unreadCount'] is int ? m['unreadCount'] : 0,
-                status: m['status']?.toString() ?? 'Archived',
-                agentName: m['agentName']?.toString() ?? '',
-                isArchived: true,
-                avatarUrl: m['avatarUrl']?.toString(),
-                channelName: m['channelName']?.toString() ?? '',
-                channelType: m['channelType']?.toString() ?? '',
-                chId: m['chId']?.toString() ?? '',
-                contactId: m['contactId']?.toString() ?? '',
-                accountId: m['accountId']?.toString() ?? '',
-              ));
+              _chats.add(
+                ChatModel(
+                  id: id,
+                  sender: m['sender']?.toString() ?? 'Unknown',
+                  lastMessage: m['lastMessage']?.toString() ?? '',
+                  time: m['time']?.toString() ?? '',
+                  unreadCount: m['unreadCount'] is int ? m['unreadCount'] : 0,
+                  status: m['status']?.toString() ?? 'Archived',
+                  agentName: m['agentName']?.toString() ?? '',
+                  isArchived: true,
+                  avatarUrl: m['avatarUrl']?.toString(),
+                  channelName: m['channelName']?.toString() ?? '',
+                  channelType: m['channelType']?.toString() ?? '',
+                  chId: m['chId']?.toString() ?? '',
+                  contactId: m['contactId']?.toString() ?? '',
+                  accountId: m['accountId']?.toString() ?? '',
+                ),
+              );
               // Pastikan id juga terdaftar sebagai arsip agar status konsisten.
               _archivedIds.add(id);
               final numId = id.replaceAll(RegExp(r'[^0-9]'), '');
@@ -2943,21 +3522,13 @@ class ChatProvider with ChangeNotifier {
       // FIX: Injeksi avatar dari cache ke daftar chat saat aplikasi dimulai ulang
       if (_cachedAvatarUrls.isNotEmpty) {
         for (int i = 0; i < _chats.length; i++) {
-          final cached =
-              _cachedAvatarUrls[_chats[i].id] ??
-              (_chats[i].extId.isNotEmpty
-                  ? _cachedAvatarUrls[_chats[i].extId]
-                  : null);
+          final cached = getSavedAvatarUrl(_chats[i]);
           if (cached != null && cached.isNotEmpty) {
             _chats[i] = _chats[i].copyWith(avatarUrl: cached);
           }
         }
         for (int i = 0; i < _allMasterChats.length; i++) {
-          final cached =
-              _cachedAvatarUrls[_allMasterChats[i].id] ??
-              (_allMasterChats[i].extId.isNotEmpty
-                  ? _cachedAvatarUrls[_allMasterChats[i].extId]
-                  : null);
+          final cached = getSavedAvatarUrl(_allMasterChats[i]);
           if (cached != null && cached.isNotEmpty) {
             _allMasterChats[i] = _allMasterChats[i].copyWith(avatarUrl: cached);
           }
@@ -3117,10 +3688,589 @@ class ChatProvider with ChangeNotifier {
     return _savedContactNames[roomId];
   }
 
-  /// Mengambil nama kontak yang tersimpan berdasarkan RoomId, Phone (ExtId), ContactId, atau CtRealId
-  String? getSavedContactName(ChatModel chat) {
+  /// Menyimpan nama kontak ke cache lokal dan disk (_savedContactNames).
+  Future<void> saveCachedContactName(String key, String name) async {
+    final cleanKey = key.trim();
+    final cleanName = name.trim();
+    if (cleanKey.isEmpty || cleanName.isEmpty) return;
+    _savedContactNames[cleanKey] = cleanName;
+    final digits = cleanKey.replaceAll(RegExp(r'[^0-9]'), '');
+    if (digits.isNotEmpty) {
+      _savedContactNames[digits] = cleanName;
+    }
+    await _saveSavedContactNames();
+    notifyListeners();
+  }
+
+  bool _isRawPhoneNumber(String s) {
+    final trimmed = s.trim();
+    if (trimmed.isEmpty ||
+        trimmed.toLowerCase() == 'null' ||
+        trimmed.toLowerCase() == 'unknown') {
+      return true;
+    }
+    final lower = trimmed.toLowerCase();
+    // Tolak JID/LID/technical identifier WhatsApp/Telegram agar tidak dianggap nama kontak
+    if (lower.contains('@lid') ||
+        lower.contains('@s.whatsapp.net') ||
+        lower.contains('@c.us') ||
+        lower.contains('@g.us') ||
+        lower.contains('@broadcast') ||
+        trimmed.startsWith('{') ||
+        trimmed.startsWith('[')) {
+      return true;
+    }
+    return RegExp(r'^\+?[0-9\s\-()]+$').hasMatch(trimmed);
+  }
+
+  bool _hasActiveLocalContactEdit(ChatModel chat) {
+    final editTs =
+        _localContactEditTimestamps[chat.id] ??
+        (chat.ctRealId.isNotEmpty
+            ? _localContactEditTimestamps[chat.ctRealId]
+            : null) ??
+        (chat.contactId.isNotEmpty
+            ? _localContactEditTimestamps[chat.contactId]
+            : null) ??
+        (chat.link.isNotEmpty
+            ? _localContactEditTimestamps[chat.link]
+            : null) ??
+        (chat.extId.isNotEmpty
+            ? _localContactEditTimestamps[chat.extId]
+            : null);
+    return editTs != null && DateTime.now().difference(editTs).inSeconds < 20;
+  }
+
+  bool _isValidEntityId(String? id) {
+    if (id == null) return false;
+    final clean = id.trim();
+    return clean.isNotEmpty && clean != '0' && clean.toLowerCase() != 'null';
+  }
+
+  bool _isSameContactIdentifiers({
+    required ChatModel candidate,
+    String roomId = '',
+    String ctRealId = '',
+    String contactId = '',
+    String link = '',
+    String extId = '',
+  }) {
+    if (roomId.isNotEmpty && candidate.id == roomId) return true;
+    final cleanRoomId = roomId.contains('_') ? roomId.split('_').last : roomId;
+    final cleanCandId = candidate.id.contains('_')
+        ? candidate.id.split('_').last
+        : candidate.id;
+    if (cleanRoomId.isNotEmpty && cleanRoomId == cleanCandId) return true;
+    if (candidate.isGroup) return false;
+    if (_isValidEntityId(ctRealId) && candidate.ctRealId == ctRealId)
+      return true;
+    if (_isValidEntityId(contactId) && candidate.contactId == contactId) {
+      return true;
+    }
+    if (_isValidEntityId(link) && candidate.link == link) return true;
+    if (extId.isNotEmpty && candidate.extId == extId) return true;
+
+    final cleanExt = extId.replaceAll(RegExp(r'[^0-9]'), '');
+    final candCleanExt = candidate.extId.replaceAll(RegExp(r'[^0-9]'), '');
+    if (cleanExt.isNotEmpty && cleanExt == candCleanExt) return true;
+
+    final cleanLink = link.replaceAll(RegExp(r'[^0-9]'), '');
+    final candCleanLink = candidate.link.replaceAll(RegExp(r'[^0-9]'), '');
+    if (cleanLink.isNotEmpty && cleanLink == candCleanLink) return true;
+
+    return false;
+  }
+
+  void _syncInMemoryDirectoryContactName({
+    required String newName,
+    String ctRealId = '',
+    String contactId = '',
+    String link = '',
+    String extId = '',
+  }) {
+    final trimmed = newName.trim();
+    if (trimmed.isEmpty || trimmed == 'null') return;
+
+    final cleanExt = extId.replaceAll(RegExp(r'[^0-9]'), '');
+    final cleanLink = link.replaceAll(RegExp(r'[^0-9]'), '');
+
+    final contacts = _cachedContactsResponse?.data;
+    if (contacts != null) {
+      for (final contact in contacts) {
+        final cId = contact['Id']?.toString() ?? '';
+        bool matched =
+            _isValidEntityId(cId) &&
+            ((_isValidEntityId(ctRealId) && cId == ctRealId) ||
+                (_isValidEntityId(contactId) && cId == contactId));
+
+        if (!matched) {
+          final leadLinks = contact['LeadLinks'] ?? contact['Links'];
+          if (leadLinks is List) {
+            for (final lItem in leadLinks) {
+              if (lItem is Map) {
+                final lId = lItem['Id']?.toString() ?? '';
+                if (_isValidEntityId(lId) &&
+                    ((_isValidEntityId(contactId) && lId == contactId) ||
+                        (_isValidEntityId(link) && lId == link))) {
+                  matched = true;
+                  break;
+                }
+                final lExt =
+                    (lItem['IdExt'] ?? lItem['ExtId'] ?? lItem['Link'])
+                        ?.toString()
+                        .replaceAll(RegExp(r'[^0-9]'), '') ??
+                    '';
+                if (lExt.length >= 8 &&
+                    (lExt == cleanExt || lExt == cleanLink)) {
+                  matched = true;
+                  break;
+                }
+              }
+            }
+          }
+        }
+
+        if (!matched && (cleanExt.length >= 8 || cleanLink.length >= 8)) {
+          final cPhone =
+              (contact['Phone'] ??
+                      contact['Hp'] ??
+                      contact['Mobile'] ??
+                      contact['Telp'] ??
+                      '')
+                  .toString()
+                  .replaceAll(RegExp(r'[^0-9]'), '');
+          if (cPhone.length >= 8 &&
+              (cPhone == cleanExt || cPhone == cleanLink)) {
+            matched = true;
+          }
+        }
+
+        if (matched) {
+          contact['Name'] = trimmed;
+          if (contact.containsKey('Nm')) {
+            contact['Nm'] = trimmed;
+          }
+        }
+      }
+    }
+
+    void updateLinkList(List<Map<String, dynamic>>? list) {
+      if (list == null) return;
+      for (final item in list) {
+        final lId = item['Id']?.toString() ?? '';
+        if (_isValidEntityId(lId) &&
+            ((_isValidEntityId(contactId) && lId == contactId) ||
+                (_isValidEntityId(link) && lId == link))) {
+          item['Name'] = trimmed;
+          if (item.containsKey('DisplayName')) item['DisplayName'] = trimmed;
+          if (item.containsKey('Nm')) item['Nm'] = trimmed;
+          if (item.containsKey('Title')) item['Title'] = trimmed;
+        }
+      }
+    }
+
+    updateLinkList(_cachedLinks);
+    updateLinkList(_cachedLinksResponse?.data);
+  }
+
+  String? _resolveContactDirectoryName(ChatModel chat) {
+    final contacts = _cachedContactsResponse?.data;
+    if (contacts == null || contacts.isEmpty) return null;
+
+    final cleanChatExt = chat.extId.replaceAll(RegExp(r'[^0-9]'), '');
+    final cleanChatLink = chat.link.replaceAll(RegExp(r'[^0-9]'), '');
+
+    // 1. Cocokkan berdasarkan ctRealId (ID utama pada tabel Contact)
+    if (_isValidEntityId(chat.ctRealId)) {
+      for (final contact in contacts) {
+        final cId = contact['Id']?.toString() ?? '';
+        if (cId.isNotEmpty && cId == chat.ctRealId) {
+          final cName =
+              (contact['Name'] ?? contact['Nm'])?.toString().trim() ?? '';
+          if (cName.isNotEmpty &&
+              cName != 'null' &&
+              !_isRawPhoneNumber(cName)) {
+            return cName;
+          }
+        }
+      }
+    }
+
+    // 2. Cocokkan berdasarkan LeadLinks (Id == contactId/link atau IdExt == extId/link) atau nomor telepon
+    for (final contact in contacts) {
+      final cName = (contact['Name'] ?? contact['Nm'])?.toString().trim() ?? '';
+      if (cName.isEmpty || cName == 'null' || _isRawPhoneNumber(cName)) {
+        continue;
+      }
+
+      final leadLinks = contact['LeadLinks'] ?? contact['Links'];
+      if (leadLinks is List) {
+        for (final lItem in leadLinks) {
+          if (lItem is Map) {
+            final lId = lItem['Id']?.toString() ?? '';
+            if (_isValidEntityId(lId) &&
+                (lId == chat.contactId || lId == chat.link)) {
+              return cName;
+            }
+            final lExt =
+                (lItem['IdExt'] ?? lItem['ExtId'] ?? lItem['Link'])
+                    ?.toString()
+                    .replaceAll(RegExp(r'[^0-9]'), '') ??
+                '';
+            if (lExt.length >= 8 &&
+                (lExt == cleanChatExt || lExt == cleanChatLink)) {
+              return cName;
+            }
+          }
+        }
+      }
+
+      final cPhone =
+          (contact['Phone'] ??
+                  contact['Hp'] ??
+                  contact['Mobile'] ??
+                  contact['Telp'] ??
+                  '')
+              .toString()
+              .replaceAll(RegExp(r'[^0-9]'), '');
+      if (cPhone.length >= 8 &&
+          (cPhone == cleanChatExt || cPhone == cleanChatLink)) {
+        return cName;
+      }
+    }
+    return null;
+  }
+
+  String? _resolveLinkDirectoryName(ChatModel chat) {
+    if (_cachedLinks == null || _cachedLinks!.isEmpty) return null;
+    for (final link in _cachedLinks!) {
+      final lId = link['Id']?.toString() ?? '';
+      if (_isValidEntityId(lId) &&
+          (lId == chat.contactId || lId == chat.link)) {
+        final lName =
+            (link['Name'] ?? link['DisplayName'] ?? link['Nm'] ?? link['Title'])
+                ?.toString()
+                .trim() ??
+            '';
+        if (lName.isNotEmpty && lName != 'null' && !_isRawPhoneNumber(lName)) {
+          return lName;
+        }
+      }
+    }
+    return null;
+  }
+
+  /// Mencari nama kontak terbaru langsung dari cache direktori Kontak (Nobox/Contact) & Links (Chatlinkcontacts)
+  String? _resolveDirectoryContactName(ChatModel chat, {String? knownOld}) {
+    if (chat.isGroup) return null;
+
+    final contactDirName = _resolveContactDirectoryName(chat);
+    final linkDirName = _resolveLinkDirectoryName(chat);
+
+    if (knownOld != null &&
+        knownOld.isNotEmpty &&
+        linkDirName != null &&
+        linkDirName != knownOld &&
+        (contactDirName == null || contactDirName == knownOld)) {
+      return linkDirName;
+    }
+
+    return contactDirName ?? linkDirName;
+  }
+
+  void _updateSavedContactNamesForChat(ChatModel chat, String newName) {
+    final trimmed = newName.trim();
+    if (trimmed.isEmpty || trimmed == 'null' || _isRawPhoneNumber(trimmed))
+      return;
+    bool changed = false;
+
+    void setKey(String k) {
+      if (k.isNotEmpty && k != '0' && k != 'null') {
+        if (_savedContactNames[k] != trimmed) {
+          _savedContactNames[k] = trimmed;
+          changed = true;
+        }
+      }
+    }
+
+    setKey(chat.id);
+    final suffixId = chat.id.contains('_') ? chat.id.split('_').last : '';
+    if (suffixId.isNotEmpty) setKey(suffixId);
+    setKey(chat.link);
+    setKey(chat.extId);
+    setKey(chat.contactId);
+    setKey(chat.ctRealId);
+
+    final cleanExt = chat.extId.replaceAll(RegExp(r'[^0-9]'), '');
+    if (cleanExt.isNotEmpty) setKey(cleanExt);
+    final cleanLink = chat.link.replaceAll(RegExp(r'[^0-9]'), '');
+    if (cleanLink.isNotEmpty) setKey(cleanLink);
+    final cleanId = chat.id.replaceAll(RegExp(r'[^0-9]'), '');
+    if (cleanId.isNotEmpty) setKey(cleanId);
+
+    if (changed) {
+      _saveSavedContactNames();
+    }
+  }
+
+  bool get _isDirectoryFresh =>
+      _lastDirectorySyncSuccessAt != null &&
+      DateTime.now().difference(_lastDirectorySyncSuccessAt!).inSeconds <= 15;
+
+  /// Resolusi nama kontak paling akurat yang menyinkronkan perubahan dari menu Kontak/Link (server)
+  /// dan tetap menjaga edit lokal (optimistic update) serta melindungi dari fallback nomor telepon mentah.
+  String resolveEffectiveContactName(
+    ChatModel chat, {
+    String? incomingServerName,
+  }) {
+    if (chat.isGroup) {
+      return (incomingServerName != null &&
+              incomingServerName.trim().isNotEmpty)
+          ? incomingServerName.trim()
+          : chat.sender;
+    }
+
+    final savedName = _getRawSavedContactName(chat)?.trim();
+
+    // 1. Prioritaskan SELALU nama yang sudah disimpan oleh pengguna/kontak di aplikasi
+    if (savedName != null &&
+        savedName.isNotEmpty &&
+        savedName != 'null' &&
+        !_isRawPhoneNumber(savedName)) {
+      return savedName;
+    }
+
+    final knownOld = !_isRawPhoneNumber(chat.sender)
+        ? chat.sender.trim()
+        : null;
+
+    final contactDirName = _resolveContactDirectoryName(chat)?.trim();
+    final linkDirName = _resolveLinkDirectoryName(chat)?.trim();
+    final dirName = _resolveDirectoryContactName(
+      chat,
+      knownOld: knownOld,
+    )?.trim();
+    final srvName = (incomingServerName ?? chat.sender).trim();
+
+    final hasValidDir =
+        dirName != null &&
+        dirName.isNotEmpty &&
+        dirName != 'null' &&
+        !_isRawPhoneNumber(dirName);
+    final hasValidSrv =
+        srvName.isNotEmpty &&
+        srvName != 'null' &&
+        srvName != 'Unknown' &&
+        !_isRawPhoneNumber(srvName);
+
+    String? chosen;
+    if (knownOld != null && knownOld.isNotEmpty) {
+      // Aturan Tegas: Jika room sudah memiliki nama valid sebelumnya (knownOld),
+      // JANGAN menimpanya dengan pushName/srvName saat ada pesan baru atau refresh.
+      // Hanya izinkan pembaruan jika berasal dari Contact directory resmi (CtReal/LeadRow) yang baru disegarkan.
+      if (contactDirName != null &&
+          contactDirName.isNotEmpty &&
+          contactDirName != 'null' &&
+          !_isRawPhoneNumber(contactDirName) &&
+          _isDirectoryFresh) {
+        chosen = contactDirName;
+      } else {
+        chosen = knownOld;
+      }
+    } else if (hasValidDir && hasValidSrv) {
+      if (dirName == srvName) {
+        chosen = dirName;
+      } else if (!_isDirectoryFresh) {
+        chosen = srvName;
+      } else if (linkDirName != null &&
+          linkDirName == srvName &&
+          contactDirName == null) {
+        chosen = srvName;
+      } else {
+        chosen = dirName;
+      }
+    } else if (hasValidSrv && !_isDirectoryFresh) {
+      chosen = srvName;
+    } else if (hasValidDir) {
+      chosen = dirName;
+    } else if (hasValidSrv) {
+      chosen = srvName;
+    }
+
+    if (chosen != null) {
+      _updateSavedContactNamesForChat(chat, chosen);
+      return chosen;
+    }
+
+    // 4. Fallback ke dirName atau srvName jika belum ada nama yang disimpan
+    if (dirName != null && dirName.isNotEmpty && dirName != 'null') {
+      return dirName;
+    }
+    return srvName.isNotEmpty ? srvName : chat.sender;
+  }
+
+  /// Sinkronkan semua chat di memori dengan direktori Kontak terbaru
+  void _applyDirectoryContactNamesToChats() {
+    if (_chats.isEmpty && _allMasterChats.isEmpty) return;
+    bool changed = false;
+
+    for (int i = 0; i < _chats.length; i++) {
+      final chat = _chats[i];
+      if (chat.isGroup) continue;
+
+      final existingSaved = _getRawSavedContactName(chat)?.trim();
+      if (existingSaved != null &&
+          existingSaved.isNotEmpty &&
+          existingSaved != 'null' &&
+          !_isRawPhoneNumber(existingSaved)) {
+        // Jangan timpa nama kontak yang sudah disimpan user
+        if (chat.sender != existingSaved) {
+          _chats[i] = chat.copyWith(sender: existingSaved);
+          changed = true;
+        }
+        continue;
+      }
+
+      final knownOld = !_isRawPhoneNumber(chat.sender)
+          ? chat.sender.trim()
+          : null;
+      final dirName = _resolveDirectoryContactName(
+        chat,
+        knownOld: knownOld,
+      )?.trim();
+      if (dirName != null &&
+          dirName.isNotEmpty &&
+          dirName != 'null' &&
+          !_isRawPhoneNumber(dirName)) {
+        if (chat.sender != dirName) {
+          _chats[i] = chat.copyWith(sender: dirName);
+          changed = true;
+        }
+        _updateSavedContactNamesForChat(chat, dirName);
+        changed = true;
+      }
+    }
+
+    for (int i = 0; i < _allMasterChats.length; i++) {
+      final chat = _allMasterChats[i];
+      if (chat.isGroup) continue;
+
+      final existingSaved = _getRawSavedContactName(chat)?.trim();
+      if (existingSaved != null &&
+          existingSaved.isNotEmpty &&
+          existingSaved != 'null' &&
+          !_isRawPhoneNumber(existingSaved)) {
+        if (chat.sender != existingSaved) {
+          _allMasterChats[i] = chat.copyWith(sender: existingSaved);
+          changed = true;
+        }
+        continue;
+      }
+
+      final knownOld = !_isRawPhoneNumber(chat.sender)
+          ? chat.sender.trim()
+          : null;
+      final dirName = _resolveDirectoryContactName(
+        chat,
+        knownOld: knownOld,
+      )?.trim();
+      if (dirName != null &&
+          dirName.isNotEmpty &&
+          dirName != 'null' &&
+          !_isRawPhoneNumber(dirName)) {
+        if (chat.sender != dirName) {
+          _allMasterChats[i] = chat.copyWith(sender: dirName);
+          changed = true;
+        }
+      }
+    }
+
+    if (changed && !_isDisposed) {
+      notifyListeners();
+    }
+  }
+
+  /// Sinkronisasi nama kontak yang diperoleh dari DetailRoom / Server ke memori & cache lokal
+  void syncContactNameFromServer(
+    ChatModel chat,
+    String newName, {
+    bool syncRoomOnServer = false,
+  }) {
+    final trimmed = newName.trim();
+    if (trimmed.isEmpty || trimmed == 'null' || _isRawPhoneNumber(trimmed)) {
+      return;
+    }
+
+    final existingSaved = _getRawSavedContactName(chat)?.trim();
+    if (existingSaved != null &&
+        existingSaved.isNotEmpty &&
+        existingSaved != 'null' &&
+        !_isRawPhoneNumber(existingSaved)) {
+      // Jika user sudah menyimpan nama kontak ini, SELALU pertahankan nama tersimpan!
+      return;
+    }
+
+    _updateSavedContactNamesForChat(chat, trimmed);
+    _syncInMemoryDirectoryContactName(
+      newName: trimmed,
+      ctRealId: chat.ctRealId,
+      contactId: chat.contactId,
+      link: chat.link,
+      extId: chat.extId,
+    );
+
+    bool anyUpdated = false;
+    for (int i = 0; i < _chats.length; i++) {
+      final c = _chats[i];
+      if (_isSameContactIdentifiers(
+            candidate: c,
+            roomId: chat.id,
+            ctRealId: chat.ctRealId,
+            contactId: chat.contactId,
+            link: chat.link,
+            extId: chat.extId,
+          ) &&
+          c.sender != trimmed) {
+        _chats[i] = c.copyWith(sender: trimmed);
+        anyUpdated = true;
+      }
+    }
+
+    for (int i = 0; i < _allMasterChats.length; i++) {
+      final c = _allMasterChats[i];
+      if (_isSameContactIdentifiers(
+            candidate: c,
+            roomId: chat.id,
+            ctRealId: chat.ctRealId,
+            contactId: chat.contactId,
+            link: chat.link,
+            extId: chat.extId,
+          ) &&
+          c.sender != trimmed) {
+        _allMasterChats[i] = c.copyWith(sender: trimmed);
+        anyUpdated = true;
+      }
+    }
+
+    if (syncRoomOnServer) {
+      _chatService.syncChatroomContactName(chat.id, trimmed);
+    }
+
+    if (anyUpdated && !_isDisposed) {
+      notifyListeners();
+    }
+  }
+
+  String? _getRawSavedContactName(ChatModel chat) {
     if (_savedContactNames.containsKey(chat.id)) {
       return _savedContactNames[chat.id];
+    }
+    final suffixId = chat.id.contains('_') ? chat.id.split('_').last : '';
+    if (suffixId.isNotEmpty && _savedContactNames.containsKey(suffixId)) {
+      return _savedContactNames[suffixId];
+    }
+    if (chat.link.isNotEmpty && _savedContactNames.containsKey(chat.link)) {
+      return _savedContactNames[chat.link];
     }
     if (chat.extId.isNotEmpty && _savedContactNames.containsKey(chat.extId)) {
       return _savedContactNames[chat.extId];
@@ -3133,6 +4283,71 @@ class ChatProvider with ChangeNotifier {
         _savedContactNames.containsKey(chat.ctRealId)) {
       return _savedContactNames[chat.ctRealId];
     }
+
+    final cleanExt = chat.extId.replaceAll(RegExp(r'[^0-9]'), '');
+    if (cleanExt.isNotEmpty && _savedContactNames.containsKey(cleanExt)) {
+      return _savedContactNames[cleanExt];
+    }
+    final normExt = _normalizePhoneDigits(chat.extId);
+    if (normExt.length >= 8 && _savedContactNames.containsKey(normExt)) {
+      return _savedContactNames[normExt];
+    }
+    final cleanLink = chat.link.replaceAll(RegExp(r'[^0-9]'), '');
+    if (cleanLink.isNotEmpty && _savedContactNames.containsKey(cleanLink)) {
+      return _savedContactNames[cleanLink];
+    }
+    final cleanId = chat.id.replaceAll(RegExp(r'[^0-9]'), '');
+    if (cleanId.isNotEmpty && _savedContactNames.containsKey(cleanId)) {
+      return _savedContactNames[cleanId];
+    }
+    return null;
+  }
+
+  /// Mengambil nama kontak yang tersimpan berdasarkan RoomId, Phone (ExtId), ContactId, CtRealId, atau Link.
+  /// Menjamin nama kontak yang telah disimpan oleh pengguna SELALU diprioritaskan.
+  String? getSavedContactName(ChatModel chat) {
+    final rawSaved = _getRawSavedContactName(chat)?.trim();
+    if (rawSaved != null &&
+        rawSaved.isNotEmpty &&
+        rawSaved != 'null' &&
+        !_isRawPhoneNumber(rawSaved)) {
+      return rawSaved;
+    }
+
+    String liveSender = chat.sender.trim();
+    for (final c in _chats) {
+      if (c.id == chat.id) {
+        liveSender = c.sender.trim();
+        break;
+      }
+    }
+    if (liveSender == chat.sender.trim()) {
+      for (final c in _allMasterChats) {
+        if (c.id == chat.id) {
+          liveSender = c.sender.trim();
+          break;
+        }
+      }
+    }
+
+    if (liveSender.isNotEmpty &&
+        liveSender != 'null' &&
+        liveSender != 'Unknown' &&
+        !_isRawPhoneNumber(liveSender)) {
+      return liveSender;
+    }
+
+    final dirName = _resolveDirectoryContactName(
+      chat,
+      knownOld: rawSaved,
+    )?.trim();
+    if (dirName != null &&
+        dirName.isNotEmpty &&
+        dirName != 'null' &&
+        !_isRawPhoneNumber(dirName)) {
+      return dirName;
+    }
+
     return null;
   }
 
@@ -3200,32 +4415,808 @@ class ChatProvider with ChangeNotifier {
     return false;
   }
 
-  /// Ambil URL avatar terbaru yang di-cache dari DetailRoom.
-  String? getCachedAvatarUrl(String roomId) {
-    return _cachedAvatarUrls[roomId];
+  bool _isTemporaryAvatarUrl(String? url) {
+    if (url == null || url.isEmpty) return false;
+    final lower = url.toLowerCase();
+    return lower.contains('/temporary/') || lower.startsWith('temporary/');
   }
 
-  /// Simpan URL avatar terbaru ke cache (dipanggil dari contact_info_page setelah dapat DetailRoom).
-  Future<void> saveCachedAvatarUrl(String roomId, String avatarUrl) async {
-    if (avatarUrl.isEmpty) return;
-    _cachedAvatarUrls[roomId] = avatarUrl;
+  String _normalizeAvatarUrl(String raw) {
+    return AuthenticatedAvatar.formatAvatarUrl(raw);
+  }
+
+  void _syncInMemoryDirectoryContactPhoto({
+    required String photoUrl,
+    String ctRealId = '',
+    String contactId = '',
+    String link = '',
+    String extId = '',
+  }) {
+    final contacts = _cachedContactsResponse?.data;
+    if (contacts == null || photoUrl.isEmpty) return;
+    final cleanExt = extId.replaceAll(RegExp(r'[^0-9]'), '');
+    final cleanLink = link.replaceAll(RegExp(r'[^0-9]'), '');
+    for (final contact in contacts) {
+      final cId = contact['Id']?.toString() ?? '';
+      bool matched =
+          _isValidEntityId(cId) &&
+          ((_isValidEntityId(ctRealId) && cId == ctRealId) ||
+              (_isValidEntityId(contactId) && cId == contactId));
+      if (!matched && (cleanExt.length >= 8 || cleanLink.length >= 8)) {
+        final cPhone =
+            (contact['Phone'] ??
+                    contact['Hp'] ??
+                    contact['Mobile'] ??
+                    contact['Telp'] ??
+                    '')
+                .toString()
+                .replaceAll(RegExp(r'[^0-9]'), '');
+        if (cPhone.length >= 8 && (cPhone == cleanExt || cPhone == cleanLink)) {
+          matched = true;
+        }
+      }
+      if (matched) {
+        contact['Photo'] = photoUrl;
+        if (contact.containsKey('Img')) contact['Img'] = photoUrl;
+      }
+    }
+  }
+
+  /// Ambil URL avatar terbaru yang di-cache berdasarkan roomId atau ID lainnya.
+  String? getCachedAvatarUrl(String roomId) {
+    if (!_isValidEntityId(roomId)) return null;
+    final direct = _cachedAvatarUrls[roomId];
+    if (direct != null && direct.isNotEmpty) return direct;
+    final numId = roomId.contains('_') ? roomId.split('_').last : roomId;
+    if (_isValidEntityId(numId) && _cachedAvatarUrls.containsKey(numId)) {
+      return _cachedAvatarUrls[numId];
+    }
+    final clean = roomId.replaceAll(RegExp(r'[^0-9]'), '');
+    if (clean.length >= 4 && _cachedAvatarUrls.containsKey(clean)) {
+      return _cachedAvatarUrls[clean];
+    }
+    return null;
+  }
+
+  /// Simpan avatar dari data direktori (grup, kontak, link) ke _cachedAvatarUrls
+  /// agar foto profil tampil di daftar chat tanpa perlu membuka detail percakapan.
+  /// Dipanggil setiap kali refreshFirstPage berhasil memuat data direktori baru.
+  void _batchCacheAvatarsFromDirectory() {
+    // 1. Simpan avatar grup
+    final groups = _cachedGroupsResponse?.data;
+    if (groups != null) {
+      for (final grp in groups) {
+        final gId =
+            (grp['Id'] ?? grp['id'] ?? grp['GroupId'] ?? grp['GrpId'])
+                ?.toString() ??
+            '';
+        final gNm =
+            (grp['Name'] ?? grp['DisplayName'] ?? grp['Title'] ?? grp['Nm'])
+                ?.toString()
+                ?.toLowerCase()
+                ?.trim() ??
+            '';
+        final raw =
+            (grp['GrpImg'] ??
+                    grp['Photo'] ??
+                    grp['GroupImg'] ??
+                    grp['GroupPhoto'] ??
+                    grp['Img'] ??
+                    grp['AvatarUrl'] ??
+                    grp['Avatar'] ??
+                    grp['Picture'])
+                ?.toString();
+        final formatted = _normalizeAvatarUrl(raw ?? '');
+        if (formatted.isNotEmpty) {
+          if (gId.isNotEmpty) _cachedAvatarUrls[gId] = formatted;
+          if (gNm.isNotEmpty && !_isRawPhoneNumber(gNm)) {
+            _cachedAvatarUrls['name_$gNm'] = formatted;
+          }
+        }
+      }
+    }
+
+    // 2. Simpan avatar kontak
+    final contacts = _cachedContactsResponse?.data;
+    if (contacts != null) {
+      for (final contact in contacts) {
+        final cId = (contact['Id'] ?? contact['id'])?.toString() ?? '';
+        final cNm =
+            (contact['Name'] ?? contact['Nm'] ?? contact['FullName'])
+                ?.toString()
+                ?.toLowerCase()
+                ?.trim() ??
+            '';
+        final cPhone =
+            (contact['Phone'] ??
+                    contact['Hp'] ??
+                    contact['Mobile'] ??
+                    contact['Telp'] ??
+                    '')
+                .toString()
+                .replaceAll(RegExp(r'[^0-9]'), '');
+        final raw =
+            (contact['Photo'] ??
+                    contact['photo'] ??
+                    contact['CtImg'] ??
+                    contact['Img'] ??
+                    contact['AvatarUrl'] ??
+                    contact['Picture'])
+                ?.toString();
+        final formatted = _normalizeAvatarUrl(raw ?? '');
+        if (formatted.isNotEmpty) {
+          if (cId.isNotEmpty) _cachedAvatarUrls[cId] = formatted;
+          if (cNm.isNotEmpty && !_isRawPhoneNumber(cNm)) {
+            _cachedAvatarUrls['name_$cNm'] = formatted;
+          }
+          if (cPhone.length >= 8) _cachedAvatarUrls[cPhone] = formatted;
+        }
+      }
+    }
+
+    // 3. Simpan avatar link
+    final links = _cachedLinks;
+    if (links != null) {
+      for (final l in links) {
+        final lId = (l['Id'] ?? l['id'])?.toString() ?? '';
+        final lExt = (l['ExtId'] ?? l['IdExt'])?.toString()?.trim() ?? '';
+        final lNm =
+            (l['Name'] ?? l['Title'] ?? l['DisplayName'] ?? l['Nm'])
+                ?.toString()
+                ?.toLowerCase()
+                ?.trim() ??
+            '';
+        final raw =
+            (l['Photo'] ??
+                    l['photo'] ??
+                    l['LinkImg'] ??
+                    l['CtImg'] ??
+                    l['Img'] ??
+                    l['AvatarUrl'] ??
+                    l['Picture'])
+                ?.toString();
+        final formatted = _normalizeAvatarUrl(raw ?? '');
+        if (formatted.isNotEmpty) {
+          if (lId.isNotEmpty) _cachedAvatarUrls[lId] = formatted;
+          if (lExt.isNotEmpty) {
+            _cachedAvatarUrls[lExt] = formatted;
+            final cleanExt = lExt.replaceAll(RegExp(r'[^0-9]'), '');
+            if (cleanExt.length >= 6) _cachedAvatarUrls[cleanExt] = formatted;
+          }
+          if (lNm.isNotEmpty && !_isRawPhoneNumber(lNm)) {
+            _cachedAvatarUrls['name_$lNm'] = formatted;
+          }
+        }
+      }
+    }
+
+    // 4. Terapkan avatar yang sudah di-cache ke _chats dan _allMasterChats
+    bool hasAnyUpdated = false;
+    for (int i = 0; i < _chats.length; i++) {
+      final chat = _chats[i];
+      if (chat.avatarUrl != null && chat.avatarUrl!.isNotEmpty) continue;
+      final resolved = getSavedAvatarUrl(chat);
+      if (resolved != null && resolved.isNotEmpty) {
+        _chats[i] = chat.copyWith(avatarUrl: resolved);
+        hasAnyUpdated = true;
+      }
+    }
+    for (int i = 0; i < _allMasterChats.length; i++) {
+      final chat = _allMasterChats[i];
+      if (chat.avatarUrl != null && chat.avatarUrl!.isNotEmpty) continue;
+      final resolved = getSavedAvatarUrl(chat);
+      if (resolved != null && resolved.isNotEmpty) {
+        _allMasterChats[i] = chat.copyWith(avatarUrl: resolved);
+        hasAnyUpdated = true;
+      }
+    }
+    if (hasAnyUpdated) {
+      SharedPreferences.getInstance().then((prefs) {
+        prefs.setString(_cachedAvatarUrlsKey, jsonEncode(_cachedAvatarUrls));
+      });
+      notifyListeners();
+    }
+  }
+
+  /// Tarik data detail room di latar belakang khusus untuk obrolan di daftar chat
+  /// yang belum memiliki foto profil sama sekali agar avatar otomatis muncul seketika.
+  void _prefetchMissingAvatars() {
+    final missingChats = _chats
+        .where((c) {
+          final av = getSavedAvatarUrl(c) ?? c.avatarUrl;
+          return av == null || av.trim().isEmpty;
+        })
+        .take(15)
+        .toList();
+
+    if (missingChats.isEmpty) return;
+
+    for (final chat in missingChats) {
+      if (chat.id.isEmpty || chat.id == '0') continue;
+      if (_pendingAvatarPrefetches.contains(chat.id)) continue;
+      _pendingAvatarPrefetches.add(chat.id);
+
+      getDetailRoom(chat.id, forceRefresh: false)
+          .then((detail) {
+            _pendingAvatarPrefetches.remove(chat.id);
+            if (detail != null) {
+              final av = getSavedAvatarUrl(chat);
+              if (av != null && av.isNotEmpty) {
+                final idx = _chats.indexWhere((c) => c.id == chat.id);
+                if (idx != -1 &&
+                    (_chats[idx].avatarUrl == null ||
+                        _chats[idx].avatarUrl!.isEmpty)) {
+                  _chats[idx] = _chats[idx].copyWith(avatarUrl: av);
+                  notifyListeners();
+                }
+              }
+            }
+          })
+          .catchError((_) {
+            _pendingAvatarPrefetches.remove(chat.id);
+          });
+    }
+  }
+
+  /// Ambil URL avatar terbaru yang di-cache secara multi-key dari ChatModel
+  String? getSavedAvatarUrl(ChatModel chat) {
+    String? cached;
+    if (chat.id.isNotEmpty) {
+      cached = getCachedAvatarUrl(chat.id);
+      if (cached == null || cached.isEmpty) {
+        final numId = chat.id.contains('_') ? chat.id.split('_').last : chat.id;
+        if (_isValidEntityId(numId)) {
+          cached = getCachedAvatarUrl(numId);
+        }
+      }
+    }
+    if ((cached == null || cached.isEmpty) &&
+        chat.isGroupChat &&
+        chat.groupId.isNotEmpty) {
+      cached = getCachedAvatarUrl(chat.groupId);
+    }
+    if ((cached == null || cached.isEmpty) && chat.effectiveIdExt.isNotEmpty) {
+      cached = getCachedAvatarUrl(chat.effectiveIdExt);
+    }
+    if ((cached == null || cached.isEmpty) && chat.extId.isNotEmpty) {
+      cached = getCachedAvatarUrl(chat.extId);
+    }
+    if ((cached == null || cached.isEmpty) &&
+        _isValidEntityId(chat.contactId)) {
+      cached = getCachedAvatarUrl(chat.contactId);
+    }
+    if ((cached == null || cached.isEmpty) && _isValidEntityId(chat.ctRealId)) {
+      cached = getCachedAvatarUrl(chat.ctRealId);
+    }
+    if ((cached == null || cached.isEmpty) && _isValidEntityId(chat.link)) {
+      cached = getCachedAvatarUrl(chat.link);
+    }
+    if ((cached == null || cached.isEmpty) && chat.sender.isNotEmpty) {
+      final cleanSender = chat.sender.toLowerCase().trim();
+      if (!_isRawPhoneNumber(cleanSender)) {
+        cached = getCachedAvatarUrl('name_$cleanSender');
+      }
+    }
+    if ((cached == null || cached.isEmpty) && chat.groupName.isNotEmpty) {
+      final cleanGrp = chat.groupName.toLowerCase().trim();
+      if (!_isRawPhoneNumber(cleanGrp)) {
+        cached = getCachedAvatarUrl('name_$cleanGrp');
+      }
+    }
+
+    final modelUrl =
+        (chat.avatarUrl != null &&
+            chat.avatarUrl!.isNotEmpty &&
+            chat.avatarUrl!.trim().toLowerCase() != 'null')
+        ? chat.avatarUrl!.trim()
+        : null;
+
+    if (cached != null && cached.isNotEmpty) {
+      // Jika cache masih menunjuk file /temporary/ yang sudah usang dan server sudah memberi URL permanen
+      // (dan bukan dalam jeda proteksi edit lokal), prioritaskan URL permanen dari server.
+      if (!isAvatarRecentlyEdited(chat) &&
+          _isTemporaryAvatarUrl(cached) &&
+          modelUrl != null &&
+          !_isTemporaryAvatarUrl(modelUrl)) {
+        return modelUrl;
+      }
+      return cached;
+    }
+
+    if (modelUrl != null && modelUrl.isNotEmpty) {
+      return modelUrl;
+    }
+
+    // MULTI-SOURCE FALLBACK (jika belum tercatat di cache dan modelUrl kosong):
+    // 1. Jika grup, periksa cache grup
+    if (chat.isGroupChat) {
+      final groups = _cachedGroupsResponse?.data;
+      if (groups != null && groups.isNotEmpty) {
+        final cleanSender = chat.sender.toLowerCase().trim();
+        final cleanGrp = chat.groupName.toLowerCase().trim();
+        for (final grp in groups) {
+          final gId = (grp['Id'] ?? grp['id'] ?? grp['GroupId'] ?? grp['GrpId'])
+              ?.toString();
+          final gNm =
+              (grp['Name'] ?? grp['DisplayName'] ?? grp['Title'] ?? grp['Nm'])
+                  ?.toString()
+                  ?.toLowerCase()
+                  ?.trim();
+          final bool match =
+              (gId != null &&
+                  gId.isNotEmpty &&
+                  (gId == chat.groupId || gId == chat.id)) ||
+              (gNm != null &&
+                  gNm.isNotEmpty &&
+                  cleanGrp.isNotEmpty &&
+                  gNm == cleanGrp) ||
+              (gNm != null &&
+                  gNm.isNotEmpty &&
+                  cleanSender.isNotEmpty &&
+                  !_isRawPhoneNumber(cleanSender) &&
+                  gNm == cleanSender);
+          if (match) {
+            final raw =
+                (grp['GrpImg'] ??
+                        grp['Photo'] ??
+                        grp['GroupImg'] ??
+                        grp['GroupPhoto'] ??
+                        grp['Img'] ??
+                        grp['AvatarUrl'] ??
+                        grp['Picture'])
+                    ?.toString();
+            final formatted = _normalizeAvatarUrl(raw ?? '');
+            if (formatted.isNotEmpty) {
+              if (chat.id.isNotEmpty) _cachedAvatarUrls[chat.id] = formatted;
+              if (chat.groupId.isNotEmpty)
+                _cachedAvatarUrls[chat.groupId] = formatted;
+              if (cleanSender.isNotEmpty && !_isRawPhoneNumber(cleanSender))
+                _cachedAvatarUrls['name_$cleanSender'] = formatted;
+              return formatted;
+            }
+          }
+        }
+      }
+    }
+
+    // 2. Periksa cache kontak (_cachedContactsResponse)
+    final contacts = _cachedContactsResponse?.data;
+    if (contacts != null && contacts.isNotEmpty) {
+      final cleanExt = chat.effectiveIdExt.replaceAll(RegExp(r'[^0-9]'), '');
+      final cleanLink = chat.link.replaceAll(RegExp(r'[^0-9]'), '');
+      final cleanSender = chat.sender.toLowerCase().trim();
+      for (final contact in contacts) {
+        final String cId = (contact['Id'] ?? contact['id'])?.toString() ?? '';
+        bool matched =
+            _isValidEntityId(cId) &&
+            ((_isValidEntityId(chat.ctRealId) && cId == chat.ctRealId) ||
+                (_isValidEntityId(chat.contactId) && cId == chat.contactId));
+        if (!matched && (cleanExt.length >= 8 || cleanLink.length >= 8)) {
+          final cPhone =
+              (contact['Phone'] ??
+                      contact['Hp'] ??
+                      contact['Mobile'] ??
+                      contact['Telp'] ??
+                      '')
+                  .toString()
+                  .replaceAll(RegExp(r'[^0-9]'), '');
+          if (cPhone.length >= 8 &&
+              (cPhone == cleanExt || cPhone == cleanLink)) {
+            matched = true;
+          }
+        }
+        if (!matched &&
+            cleanSender.isNotEmpty &&
+            !_isRawPhoneNumber(cleanSender)) {
+          final cName =
+              (contact['Name'] ?? contact['Nm'] ?? contact['FullName'])
+                  ?.toString()
+                  .toLowerCase()
+                  .trim();
+          if (cName != null && cName == cleanSender) {
+            matched = true;
+          }
+        }
+        if (matched) {
+          final raw =
+              (contact['Photo'] ??
+                      contact['photo'] ??
+                      contact['CtImg'] ??
+                      contact['Img'] ??
+                      contact['AvatarUrl'] ??
+                      contact['Picture'])
+                  ?.toString();
+          final formatted = _normalizeAvatarUrl(raw ?? '');
+          if (formatted.isNotEmpty) {
+            if (chat.id.isNotEmpty) _cachedAvatarUrls[chat.id] = formatted;
+            if (_isValidEntityId(chat.contactId))
+              _cachedAvatarUrls[chat.contactId] = formatted;
+            if (_isValidEntityId(chat.ctRealId))
+              _cachedAvatarUrls[chat.ctRealId] = formatted;
+            if (cleanSender.isNotEmpty && !_isRawPhoneNumber(cleanSender))
+              _cachedAvatarUrls['name_$cleanSender'] = formatted;
+            return formatted;
+          }
+        }
+      }
+    }
+
+    // 3. Periksa cache link (_cachedLinks)
+    if (_cachedLinks != null && _cachedLinks!.isNotEmpty) {
+      final cleanSender = chat.sender.toLowerCase().trim();
+      final cleanGrp = chat.groupName.toLowerCase().trim();
+      for (final l in _cachedLinks!) {
+        final String lId = (l['Id'] ?? l['id'])?.toString() ?? '';
+        final lExt = (l['ExtId'] ?? l['IdExt'])?.toString()?.trim();
+        final lNm =
+            (l['Name'] ?? l['Title'] ?? l['DisplayName'] ?? l['Nm'])
+                ?.toString()
+                ?.toLowerCase()
+                ?.trim() ??
+            '';
+        final bool matched =
+            (_isValidEntityId(lId) &&
+                (lId == chat.contactId || lId == chat.link)) ||
+            (lExt != null &&
+                lExt.isNotEmpty &&
+                (lExt == chat.extId ||
+                    lExt == chat.effectiveIdExt ||
+                    lExt == chat.ctRealId ||
+                    lExt == chat.groupId ||
+                    lExt == chat.id)) ||
+            (lNm.isNotEmpty &&
+                cleanSender.isNotEmpty &&
+                !_isRawPhoneNumber(cleanSender) &&
+                lNm == cleanSender) ||
+            (lNm.isNotEmpty && cleanGrp.isNotEmpty && lNm == cleanGrp);
+        if (matched) {
+          final raw =
+              (l['Photo'] ??
+                      l['photo'] ??
+                      l['LinkImg'] ??
+                      l['CtImg'] ??
+                      l['Img'] ??
+                      l['AvatarUrl'] ??
+                      l['Picture'])
+                  ?.toString();
+          final formatted = _normalizeAvatarUrl(raw ?? '');
+          if (formatted.isNotEmpty) {
+            if (chat.id.isNotEmpty) _cachedAvatarUrls[chat.id] = formatted;
+            if (cleanSender.isNotEmpty && !_isRawPhoneNumber(cleanSender))
+              _cachedAvatarUrls['name_$cleanSender'] = formatted;
+            return formatted;
+          }
+        }
+      }
+    }
+
+    // 4. Periksa cache DetailRoom jika ada
+    if (_detailRoomCache.containsKey(chat.id)) {
+      final rawDetail = _detailRoomCache[chat.id];
+      if (rawDetail != null) {
+        final d = rawDetail['Data'] is Map
+            ? rawDetail['Data'] as Map
+            : rawDetail;
+        final contactReal = d['ContactReal'] is Map
+            ? d['ContactReal'] as Map
+            : const {};
+        final contactLink = d['Contact'] is Map
+            ? d['Contact'] as Map
+            : const {};
+        final rMap = d['Room'] is Map ? d['Room'] as Map : const {};
+        final candidates = [
+          contactReal['Photo']?.toString(),
+          contactReal['photo']?.toString(),
+          contactReal['CtImg']?.toString(),
+          contactReal['Img']?.toString(),
+          contactReal['AvatarUrl']?.toString(),
+          contactReal['Picture']?.toString(),
+          contactReal['UserImage']?.toString(),
+          rMap['CtImg']?.toString(),
+          rMap['Photo']?.toString(),
+          rMap['photo']?.toString(),
+          rMap['LinkImg']?.toString(),
+          rMap['GrpImg']?.toString(),
+          rMap['GroupImg']?.toString(),
+          rMap['GroupPhoto']?.toString(),
+          contactLink['Photo']?.toString(),
+          contactLink['photo']?.toString(),
+          contactLink['CtImg']?.toString(),
+          contactLink['LinkImg']?.toString(),
+          contactLink['AvatarUrl']?.toString(),
+          contactLink['Img']?.toString(),
+          d['Photo']?.toString(),
+          d['photo']?.toString(),
+          d['CtImg']?.toString(),
+          d['GrpImg']?.toString(),
+          d['GroupImg']?.toString(),
+          d['AvatarUrl']?.toString(),
+        ];
+        for (final cand in candidates) {
+          final formatted = _normalizeAvatarUrl(cand ?? '');
+          if (formatted.isNotEmpty) {
+            _cachedAvatarUrls[chat.id] = formatted;
+            return formatted;
+          }
+        }
+      }
+    }
+
+    return null;
+  }
+
+  /// Cek apakah foto avatar baru saja diedit oleh pengguna (< 300 detik / 5 menit)
+  bool isAvatarRecentlyEdited(dynamic chatOrId) {
+    DateTime? ts;
+    if (chatOrId is ChatModel) {
+      ts =
+          _localAvatarEditTimestamps[chatOrId.id] ??
+          (chatOrId.extId.isNotEmpty
+              ? _localAvatarEditTimestamps[chatOrId.extId]
+              : null) ??
+          (_isValidEntityId(chatOrId.contactId)
+              ? _localAvatarEditTimestamps[chatOrId.contactId]
+              : null) ??
+          (_isValidEntityId(chatOrId.ctRealId)
+              ? _localAvatarEditTimestamps[chatOrId.ctRealId]
+              : null) ??
+          (_isValidEntityId(chatOrId.link)
+              ? _localAvatarEditTimestamps[chatOrId.link]
+              : null);
+      if (ts == null) {
+        final numId = chatOrId.id.contains('_')
+            ? chatOrId.id.split('_').last
+            : chatOrId.id;
+        if (_isValidEntityId(numId)) ts = _localAvatarEditTimestamps[numId];
+      }
+      if (ts == null) {
+        final cleanId = chatOrId.id.replaceAll(RegExp(r'[^0-9]'), '');
+        if (cleanId.length >= 4) ts = _localAvatarEditTimestamps[cleanId];
+      }
+    } else if (chatOrId is String) {
+      ts = _localAvatarEditTimestamps[chatOrId];
+      if (ts == null) {
+        final numId = chatOrId.contains('_')
+            ? chatOrId.split('_').last
+            : chatOrId;
+        if (_isValidEntityId(numId)) ts = _localAvatarEditTimestamps[numId];
+      }
+      if (ts == null) {
+        final clean = chatOrId.replaceAll(RegExp(r'[^0-9]'), '');
+        if (clean.length >= 4) ts = _localAvatarEditTimestamps[clean];
+      }
+    }
+    if (ts == null) return false;
+    return DateTime.now().difference(ts).inHours < 24;
+  }
+
+  /// Simpan URL avatar terbaru ke cache (dipanggil dari edit_contact_page, contact_info_page, DetailRoom, atau SignalR).
+  Future<void> saveCachedAvatarUrl(
+    dynamic chatOrRoomId,
+    String avatarUrl, {
+    bool isUserEdit = false,
+    bool forcePromotePermanent = false,
+  }) async {
+    String resolvedUrl = _normalizeAvatarUrl(avatarUrl);
+    if (resolvedUrl.isEmpty) return;
+
+    ChatModel? targetChat;
+    String roomId = '';
+
+    if (chatOrRoomId is ChatModel) {
+      targetChat = chatOrRoomId;
+      roomId = chatOrRoomId.id;
+    } else if (chatOrRoomId is String) {
+      roomId = chatOrRoomId;
+    }
+
+    final cleanUrlBeforeBust = resolvedUrl.split('?').first;
+    final numId = roomId.contains('_') ? roomId.split('_').last : roomId;
+    final cleanDigits = roomId.replaceAll(RegExp(r'[^0-9]'), '');
+
+    // Cari targetChat di _chats dan _allMasterChats jika belum ada
+    if (targetChat == null && roomId.isNotEmpty) {
+      for (final c in _chats) {
+        final cNum = c.id.contains('_') ? c.id.split('_').last : c.id;
+        if (c.id == roomId ||
+            c.extId == roomId ||
+            (_isValidEntityId(c.contactId) && c.contactId == roomId) ||
+            (_isValidEntityId(c.ctRealId) && c.ctRealId == roomId) ||
+            (_isValidEntityId(c.link) && c.link == roomId) ||
+            (_isValidEntityId(numId) && (c.id == numId || cNum == numId))) {
+          targetChat = c;
+          break;
+        }
+      }
+    }
+    if (targetChat == null && roomId.isNotEmpty) {
+      for (final c in _allMasterChats) {
+        final cNum = c.id.contains('_') ? c.id.split('_').last : c.id;
+        if (c.id == roomId ||
+            c.extId == roomId ||
+            (_isValidEntityId(c.contactId) && c.contactId == roomId) ||
+            (_isValidEntityId(c.ctRealId) && c.ctRealId == roomId) ||
+            (_isValidEntityId(c.link) && c.link == roomId) ||
+            (_isValidEntityId(numId) && (c.id == numId || cNum == numId))) {
+          targetChat = c;
+          break;
+        }
+      }
+    }
+
+    final String? previousUrl =
+        getCachedAvatarUrl(roomId) ??
+        (targetChat != null ? getSavedAvatarUrl(targetChat) : null);
+    final String? previousCleanUrl = previousUrl?.split('?').first;
+    final bool previousWasTemporary = _isTemporaryAvatarUrl(previousUrl);
+    final bool newIsTemporary = _isTemporaryAvatarUrl(resolvedUrl);
+
+    // Jika dipanggil dari server (bukan user edit), lindungi edit lokal terbaru —
+    // KECUALI jika ini promosi URL permanen untuk menggantikan path /temporary/ pasca-upload.
+    if (!isUserEdit && !forcePromotePermanent) {
+      final isUpgradingTempToPermanent =
+          previousWasTemporary && !newIsTemporary;
+      if (!isUpgradingTempToPermanent &&
+          (isAvatarRecentlyEdited(roomId) ||
+              (_isValidEntityId(numId) && isAvatarRecentlyEdited(numId)) ||
+              (targetChat != null && isAvatarRecentlyEdited(targetChat)))) {
+        debugPrint(
+          'ChatProvider: 🛡️ Protected recently edited avatar for $roomId against stale server data',
+        );
+        return;
+      }
+    }
+
+    // Cache-buster versioning:
+    // - Selalu tambahkan versi baru saat user mengedit atau mempromosikan URL permanen baru.
+    // - Juga evict cache jika URL server berubah atau file menggunakan path/nama yang sama.
+    final bool urlPathChanged =
+        previousCleanUrl == null || previousCleanUrl != cleanUrlBeforeBust;
+    if (isUserEdit || forcePromotePermanent) {
+      final ts = DateTime.now().millisecondsSinceEpoch;
+      resolvedUrl = '$cleanUrlBeforeBust?v=$ts';
+      await AuthenticatedAvatar.evictCache(previousUrl);
+      await AuthenticatedAvatar.evictCache(cleanUrlBeforeBust);
+      await AuthenticatedAvatar.evictCache(resolvedUrl);
+    } else if (urlPathChanged) {
+      await AuthenticatedAvatar.evictCache(previousUrl);
+      await AuthenticatedAvatar.evictCache(cleanUrlBeforeBust);
+    } else if (previousUrl != null && previousUrl.contains('?v=')) {
+      // Pertahankan cache-buster yang sudah aktif untuk path yang sama agar tidak revert ke versi lama
+      resolvedUrl = previousUrl;
+    }
+
+    final nowEdit = DateTime.now();
+    if (isUserEdit) {
+      if (_isValidEntityId(roomId))
+        _localAvatarEditTimestamps[roomId] = nowEdit;
+      if (_isValidEntityId(numId)) _localAvatarEditTimestamps[numId] = nowEdit;
+      if (cleanDigits.length >= 4) {
+        _localAvatarEditTimestamps[cleanDigits] = nowEdit;
+      }
+      if (targetChat != null) {
+        if (_isValidEntityId(targetChat.id)) {
+          _localAvatarEditTimestamps[targetChat.id] = nowEdit;
+        }
+        final tNum = targetChat.id.contains('_')
+            ? targetChat.id.split('_').last
+            : targetChat.id;
+        if (_isValidEntityId(tNum)) _localAvatarEditTimestamps[tNum] = nowEdit;
+        if (targetChat.extId.isNotEmpty) {
+          _localAvatarEditTimestamps[targetChat.extId] = nowEdit;
+        }
+        if (_isValidEntityId(targetChat.contactId)) {
+          _localAvatarEditTimestamps[targetChat.contactId] = nowEdit;
+        }
+        if (_isValidEntityId(targetChat.ctRealId)) {
+          _localAvatarEditTimestamps[targetChat.ctRealId] = nowEdit;
+        }
+        if (_isValidEntityId(targetChat.link)) {
+          _localAvatarEditTimestamps[targetChat.link] = nowEdit;
+        }
+      }
+    }
+
+    // Simpan ke semua key yang valid (abaikan key kosong/'0'/'null')
+    void setAvatarKey(String key) {
+      if (key.startsWith('name_') && key.length > 5) {
+        _cachedAvatarUrls[key] = resolvedUrl;
+      } else if (_isValidEntityId(key)) {
+        _cachedAvatarUrls[key] = resolvedUrl;
+      }
+    }
+
+    setAvatarKey(roomId);
+    setAvatarKey(numId);
+    if (cleanDigits.length >= 4) setAvatarKey(cleanDigits);
+
+    if (targetChat != null) {
+      setAvatarKey(targetChat.id);
+      final tNum = targetChat.id.contains('_')
+          ? targetChat.id.split('_').last
+          : targetChat.id;
+      setAvatarKey(tNum);
+      if (targetChat.extId.isNotEmpty) setAvatarKey(targetChat.extId);
+      if (targetChat.idExt.isNotEmpty) setAvatarKey(targetChat.idExt);
+      if (targetChat.effectiveIdExt.isNotEmpty)
+        setAvatarKey(targetChat.effectiveIdExt);
+      if (targetChat.groupId.isNotEmpty) setAvatarKey(targetChat.groupId);
+      setAvatarKey(targetChat.contactId);
+      setAvatarKey(targetChat.ctRealId);
+      setAvatarKey(targetChat.link);
+      final cleanExt = targetChat.extId.replaceAll(RegExp(r'[^0-9]'), '');
+      if (cleanExt.length >= 7) setAvatarKey(cleanExt);
+      final cleanLink = targetChat.link.replaceAll(RegExp(r'[^0-9]'), '');
+      if (cleanLink.length >= 7) setAvatarKey(cleanLink);
+      final cleanSender = targetChat.sender.toLowerCase().trim();
+      if (cleanSender.isNotEmpty && !_isRawPhoneNumber(cleanSender)) {
+        setAvatarKey('name_$cleanSender');
+      }
+      final cleanGrp = targetChat.groupName.toLowerCase().trim();
+      if (cleanGrp.isNotEmpty && !_isRawPhoneNumber(cleanGrp)) {
+        setAvatarKey('name_$cleanGrp');
+      }
+    }
+
+    _syncInMemoryDirectoryContactPhoto(
+      photoUrl: resolvedUrl,
+      ctRealId: targetChat?.ctRealId ?? '',
+      contactId: targetChat?.contactId ?? '',
+      link: targetChat?.link ?? '',
+      extId: targetChat?.extId ?? '',
+    );
 
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString(_cachedAvatarUrlsKey, jsonEncode(_cachedAvatarUrls));
 
-    // Update memori master chats & list chats seketika agar beranda langsung sinkron
+    // Update memori master chats & list chats seketika agar seluruh tampilan langsung sinkron
+    final matchRoomId = targetChat?.id ?? roomId;
+    final matchCtRealId = targetChat?.ctRealId ?? '';
+    final matchContactId = targetChat?.contactId ?? '';
+    final matchLink = targetChat?.link ?? '';
+    final matchExtId = targetChat?.extId ?? '';
+
     for (int i = 0; i < _allMasterChats.length; i++) {
-      if (_allMasterChats[i].id == roomId ||
-          _allMasterChats[i].extId == roomId) {
-        _allMasterChats[i] = _allMasterChats[i].copyWith(avatarUrl: avatarUrl);
+      final c = _allMasterChats[i];
+      final cNum = c.id.contains('_') ? c.id.split('_').last : c.id;
+      if (c.id == roomId ||
+          c.id == matchRoomId ||
+          cNum == numId ||
+          (roomId.isNotEmpty && c.extId == roomId) ||
+          _isSameContactIdentifiers(
+            candidate: c,
+            roomId: matchRoomId,
+            ctRealId: matchCtRealId,
+            contactId: matchContactId,
+            link: matchLink,
+            extId: matchExtId,
+          )) {
+        _allMasterChats[i] = _allMasterChats[i].copyWith(
+          avatarUrl: resolvedUrl,
+        );
       }
     }
     for (int i = 0; i < _chats.length; i++) {
-      if (_chats[i].id == roomId || _chats[i].extId == roomId) {
-        _chats[i] = _chats[i].copyWith(avatarUrl: avatarUrl);
+      final c = _chats[i];
+      final cNum = c.id.contains('_') ? c.id.split('_').last : c.id;
+      if (c.id == roomId ||
+          c.id == matchRoomId ||
+          cNum == numId ||
+          (roomId.isNotEmpty && c.extId == roomId) ||
+          _isSameContactIdentifiers(
+            candidate: c,
+            roomId: matchRoomId,
+            ctRealId: matchCtRealId,
+            contactId: matchContactId,
+            link: matchLink,
+            extId: matchExtId,
+          )) {
+        _chats[i] = _chats[i].copyWith(avatarUrl: resolvedUrl);
       }
     }
-    notifyListeners();
+    if (!_isDisposed) {
+      notifyListeners();
+    }
   }
 
   // ── Getter Terkomputasi ──
@@ -3302,6 +5293,9 @@ class ChatProvider with ChangeNotifier {
         final decoded = jsonDecode(overridesJson) as Map<String, dynamic>;
         _localOverrides.clear();
         for (final entry in decoded.entries) {
+          if (RegExp(r'^1[6-9]\d{11}$').hasMatch(entry.key.trim())) {
+            continue;
+          }
           final val = entry.value as Map<String, dynamic>;
           String lastMsgStr = val['lastMessage']?.toString() ?? '';
           if (lastMsgStr.contains('[-{=||=}-]')) {
@@ -3344,6 +5338,9 @@ class ChatProvider with ChangeNotifier {
             unreadCount: val['isLastMessageFromMe'] == true
                 ? 0
                 : (val['unreadCount'] is int ? val['unreadCount'] : 0),
+            avatarUrl: val['avatarUrl']?.toString(),
+            groupId: val['groupId']?.toString() ?? '',
+            groupName: val['groupName']?.toString() ?? '',
           );
         }
       }
@@ -3393,8 +5390,11 @@ class ChatProvider with ChangeNotifier {
             'channelType': v.channelType,
             'link': v.link,
             'isGroup': v.isGroup,
+            'groupId': v.groupId,
+            'groupName': v.groupName,
             'isBlocked': v.isBlocked,
             'status': v.status,
+            'avatarUrl': v.avatarUrl,
           }),
         );
         await prefs.setString(_localOverridesKey, jsonEncode(data));
@@ -3414,7 +5414,11 @@ class ChatProvider with ChangeNotifier {
 
   // [ACTION: FILTER_APPLY] - Getter ini mengeksekusi filter (lokal) pada daftar chat
   List<ChatModel> get chats {
+    final Set<String> seenChatIds = {};
     var filtered = _chats.where((chat) {
+      if (chat.id.isNotEmpty && !seenChatIds.add(chat.id)) {
+        return false;
+      }
       if (chat.isArchived || isRoomArchived(chat.id)) {
         return false;
       }
@@ -3877,7 +5881,9 @@ class ChatProvider with ChangeNotifier {
             debugPrint(
               'Smart Fallback: Resolved AccId from active cached accounts -> $resolvedAccountId (${activeAcc['Name']})',
             );
-          } else {
+          } else if (resolvedAccountId.isEmpty ||
+              resolvedAccountId == '0' ||
+              resolvedAccountId == 'null') {
             final anyConnected = _cachedAccounts!
                 .where(isAccConnected)
                 .firstOrNull;
@@ -3892,19 +5898,7 @@ class ChatProvider with ChangeNotifier {
     }
     // --------------------------------
 
-    final bool isGroupChat =
-        chat.isGroup ||
-        (chat.groupId.isNotEmpty &&
-            chat.groupId != '0' &&
-            chat.groupId != 'null') ||
-        (chat.groupName.isNotEmpty &&
-            chat.groupName != '0' &&
-            chat.groupName != 'null') ||
-        (isTelegram &&
-            (chat.groupId.startsWith('-') ||
-                chat.ctRealId.startsWith('-') ||
-                chat.link.startsWith('-') ||
-                chat.id.startsWith('-')));
+    final bool isGroupChat = chat.isGroupChat;
 
     String? resolvedGroupId;
     String? idLinkValue;
@@ -3950,13 +5944,13 @@ class ChatProvider with ChangeNotifier {
         return num != null && num > 0;
       }
 
-      // Prioritas: link (IdLink) → ctRealId → contactId → strip dari chat.id
-      if (isValidDbId(chat.link)) {
+      // Prioritas: contactId (CtId/IdLink database ID) → link (IdLink) → ctRealId → strip dari chat.id
+      if (isValidDbId(chat.contactId)) {
+        idLinkValue = chat.contactId;
+      } else if (isValidDbId(chat.link)) {
         idLinkValue = chat.link;
       } else if (isValidDbId(chat.ctRealId)) {
         idLinkValue = chat.ctRealId;
-      } else if (isValidDbId(chat.contactId)) {
-        idLinkValue = chat.contactId;
       } else {
         // Fallback terakhir: extract numeric part dari chat.id (format "tenantId_roomId")
         final extracted = chat.id
@@ -4001,14 +5995,23 @@ class ChatProvider with ChangeNotifier {
       recordRecentSentMessage(chat.id, cleanMsg);
     }
 
-    // Guard: SignalR membutuhkan IdRoom valid. Jika room id kosong/"0", jangan
-    // kirim via SignalR (backend NoBox pasti menolak) — biarkan caller fallback
-    // ke REST API Inbox/Send yang bisa resolve room id dari field lain.
-    if (chat.id.isEmpty || chat.id == '0' || chat.id == 'null') {
+    // Guard: SignalR membutuhkan IdRoom valid & koneksi aktif. Jika room id kosong/"0"/temp_/timestamp,
+    // atau SignalR belum terhubung, langsung fallback ke REST API Inbox/Send.
+    if (chat.id.isEmpty ||
+        chat.id == '0' ||
+        chat.id == 'null' ||
+        chat.id.startsWith('temp_') ||
+        _isTempTimestampId(chat.id)) {
       debugPrint(
-        'ChatProvider: ❌ sendMessageViaSignalR DIBATALKAN: chat.id kosong/0 → fallback REST.',
+        'ChatProvider: ❌ sendMessageViaSignalR DIBATALKAN: chat.id kosong/0/temp → fallback REST.',
       );
-      return 'RoomId is empty or invalid (${chat.id})';
+      return 'RoomId is empty or temporary (${chat.id})';
+    }
+    if (!SignalRService().isConnected) {
+      debugPrint(
+        'ChatProvider: ⚠️ SignalR tidak terhubung → langsung fallback ke REST API.',
+      );
+      return 'SignalR not connected';
     }
 
     final error = await SignalRService().invokeKirimPesan(
@@ -4038,6 +6041,27 @@ class ChatProvider with ChangeNotifier {
             : (type == '3' ? '📷 Photo' : 'Pesan terkirim'),
         isFromMe: true,
       );
+
+      // Auto-assign human agent bila percakapan berstatus Unassigned
+      final stLower = chat.status.toLowerCase();
+      final agLower = chat.agentName.trim().toLowerCase();
+      final isUnassigned =
+          stLower == 'unassigned' ||
+          chat.status == '1' ||
+          agLower.isEmpty ||
+          agLower == 'unassigned';
+      if (isUnassigned &&
+          !chat.isArchived &&
+          stLower != 'resolved' &&
+          chat.status != '3') {
+        unawaited(
+          autoAssignIfUnassigned(
+            chat.id,
+            chId: chat.chId,
+            ctId: chat.contactId,
+          ),
+        );
+      }
     }
 
     return error;
@@ -4047,7 +6071,13 @@ class ChatProvider with ChangeNotifier {
   /// Called from main.dart when server broadcasts a block/unblock change
   /// (e.g. from web nobox.ai).
   void updateBlockStatusFromSignalR(String roomId, bool isBlocked) {
-    final index = _chats.indexWhere((c) => c.id == roomId);
+    int index = _chats.indexWhere((c) => c.id == roomId);
+    if (index == -1) {
+      final strippedIncoming = roomId.replaceAll(RegExp(r'^[0-9]+_'), '');
+      index = _chats.indexWhere(
+        (c) => c.id.replaceAll(RegExp(r'^[0-9]+_'), '') == strippedIncoming,
+      );
+    }
     if (index >= 0) {
       _chats[index] = _chats[index].copyWith(isBlocked: isBlocked);
       debugPrint(
@@ -4131,11 +6161,33 @@ class ChatProvider with ChangeNotifier {
     }
 
     try {
+      // Muat data grup secara paralel agar foto profil grup tersedia
+      // sebelum avatar daftar arsip di-resolve
+      final groupsFuture = getGroupsResponse().catchError((_) {
+        return _cachedGroupsResponse ??
+            ApiResponse<List<Map<String, dynamic>>>.success([], 200);
+      });
       final archivedResponse = await _chatService.getArchivedConversations();
+      await groupsFuture;
+      _batchCacheAvatarsFromDirectory();
       if (!archivedResponse.isError && archivedResponse.data != null) {
         bool hasChanges = false;
         for (final archivedConv in archivedResponse.data!) {
-          final archivedChat = archivedConv.toChatModel();
+          var archivedChat = archivedConv.toChatModel();
+          final resolvedArchivedName = resolveEffectiveContactName(
+            archivedChat,
+            incomingServerName: archivedChat.sender,
+          );
+          if (resolvedArchivedName.isNotEmpty) {
+            archivedChat = archivedChat.copyWith(sender: resolvedArchivedName);
+          }
+          final persistedArchivedAvatar = getSavedAvatarUrl(archivedChat);
+          if (persistedArchivedAvatar != null &&
+              persistedArchivedAvatar.isNotEmpty) {
+            archivedChat = archivedChat.copyWith(
+              avatarUrl: persistedArchivedAvatar,
+            );
+          }
           final numId = archivedChat.id.replaceAll(RegExp(r'[^0-9]'), '');
 
           if (!_archivedIds.contains(archivedChat.id)) {
@@ -4248,6 +6300,163 @@ class ChatProvider with ChangeNotifier {
     notifyListeners();
   }
 
+  /// Ambil tags kontak terbaru yang tersimpan secara lokal/reaktif
+  List<String>? getSavedContactTags(String contactId) {
+    if (_savedContactTags.containsKey(contactId)) {
+      return _savedContactTags[contactId];
+    }
+    final int idx = _chats.indexWhere((c) => c.id == contactId);
+    if (idx != -1 && _chats[idx].tags.isNotEmpty) return _chats[idx].tags;
+    final int masterIdx = _allMasterChats.indexWhere((c) => c.id == contactId);
+    if (masterIdx != -1 && _allMasterChats[masterIdx].tags.isNotEmpty) {
+      return _allMasterChats[masterIdx].tags;
+    }
+    return null;
+  }
+
+  List<String> _parseTagIds(dynamic rawTagsData) {
+    if (rawTagsData == null) return [];
+    final str = rawTagsData is List
+        ? rawTagsData.map((e) => e.toString()).join(',')
+        : rawTagsData.toString();
+    return str
+        .replaceAll('[', '')
+        .replaceAll(']', '')
+        .split(',')
+        .map((e) => e.trim())
+        .where((e) => e.isNotEmpty && e != 'null' && e != '0')
+        .toList();
+  }
+
+  ({List<String> names, bool hasUnresolved}) _resolveTagIdsToNames(
+    List<String> idList,
+  ) {
+    if (idList.isEmpty) return (names: <String>[], hasUnresolved: false);
+    final tags = _cachedTags;
+    if (tags == null || tags.isEmpty) {
+      return (names: <String>[], hasUnresolved: true);
+    }
+    final List<String> names = [];
+    bool hasUnresolved = false;
+    for (final id in idList) {
+      final found = tags.firstWhere(
+        (t) =>
+            t['Id']?.toString() == id ||
+            t['id']?.toString() == id ||
+            t['Name']?.toString() == id ||
+            t['Nm']?.toString() == id,
+        orElse: () => <String, dynamic>{},
+      );
+      final name =
+          found['Name']?.toString() ??
+          found['Nm']?.toString() ??
+          found['name']?.toString() ??
+          '';
+      if (name.isNotEmpty) {
+        if (!names.contains(name)) names.add(name);
+      } else {
+        hasUnresolved = true;
+      }
+    }
+    return (names: names, hasUnresolved: hasUnresolved);
+  }
+
+  void _applyResolvedTagsForRoom(
+    String roomId,
+    List<String> resolvedTags, {
+    bool notify = true,
+  }) {
+    _detailRoomCache.remove(roomId);
+    _savedContactTags[roomId] = resolvedTags;
+    try {
+      SharedPreferences.getInstance().then((prefs) {
+        prefs.setString('saved_contact_tags_$roomId', jsonEncode(resolvedTags));
+      });
+    } catch (_) {}
+
+    int index = _chats.indexWhere((c) => c.id == roomId);
+    if (index == -1) {
+      final strippedIncoming = roomId.replaceAll(RegExp(r'^[0-9]+_'), '');
+      index = _chats.indexWhere(
+        (c) => c.id.replaceAll(RegExp(r'^[0-9]+_'), '') == strippedIncoming,
+      );
+    }
+    if (index != -1) {
+      _chats[index] = _chats[index].copyWith(tags: resolvedTags);
+    }
+    final masterIndex = _allMasterChats.indexWhere((c) => c.id == roomId);
+    if (masterIndex != -1) {
+      _allMasterChats[masterIndex] = _allMasterChats[masterIndex].copyWith(
+        tags: resolvedTags,
+      );
+    }
+    if (notify) {
+      notifyListeners();
+    }
+  }
+
+  Future<void> _refreshAndApplyTagIds(
+    String roomId,
+    List<String> idList,
+  ) async {
+    try {
+      await getTags(forceRefresh: true);
+      final result = _resolveTagIdsToNames(idList);
+      final finalTags = result.names.isNotEmpty ? result.names : idList;
+      _applyResolvedTagsForRoom(roomId, finalTags);
+    } catch (e) {
+      debugPrint('ChatProvider: Error refreshing tags for $roomId: $e');
+    }
+  }
+
+  Future<void> _syncRoomTagsFromServer(String roomId) async {
+    final now = DateTime.now();
+    final last = _lastTagSyncTimes[roomId];
+    if (last != null && now.difference(last).inSeconds < 3) {
+      return;
+    }
+    _lastTagSyncTimes[roomId] = now;
+
+    try {
+      final data = await getDetailRoom(roomId, forceRefresh: true);
+      if (data == null) return;
+      final roomData = data['Data'] ?? data;
+      if (roomData is! Map) return;
+      final room = roomData['Room'] is Map ? roomData['Room'] as Map : {};
+      final ctReal = roomData['ContactReal'] is Map
+          ? roomData['ContactReal'] as Map
+          : {};
+      dynamic rawTagsIdsData =
+          room['TagsIds'] ?? room['tags_ids'] ?? room['tagsIds'];
+      if (rawTagsIdsData == null ||
+          rawTagsIdsData == '' ||
+          rawTagsIdsData == 'null' ||
+          rawTagsIdsData == '0') {
+        rawTagsIdsData =
+            ctReal['TagsIds'] ?? ctReal['tags_ids'] ?? ctReal['tagsIds'];
+      }
+      final idList = _parseTagIds(rawTagsIdsData);
+      if (idList.isEmpty) return;
+
+      var result = _resolveTagIdsToNames(idList);
+      if (result.hasUnresolved) {
+        await getTags(forceRefresh: true);
+        result = _resolveTagIdsToNames(idList);
+      }
+      if (result.names.isEmpty) return;
+
+      final existing = _savedContactTags[roomId];
+      if (existing != null &&
+          existing.length == result.names.length &&
+          existing.every((t) => result.names.contains(t))) {
+        return;
+      }
+      _applyResolvedTagsForRoom(roomId, result.names);
+    } catch (e) {
+      debugPrint('ChatProvider: Error syncing room tags for $roomId: $e');
+    }
+  }
+
   Future<bool> updateContactFunnel(
     String contactId,
     String funnelId, {
@@ -4286,6 +6495,46 @@ class ChatProvider with ChangeNotifier {
     _error = response.error;
     notifyListeners();
     return false;
+  }
+
+  /// Ambil list catatan kontak terbaru yang tersimpan secara lokal/reaktif
+  List<Map<String, dynamic>>? getSavedContactNotesList(String contactId) {
+    return _savedContactNotesList[contactId];
+  }
+
+  /// Update local list of notes (CRUD multi-notes)
+  void updateLocalContactNotesList(
+    String contactId,
+    List<Map<String, dynamic>> notesList,
+  ) {
+    _detailRoomCache.remove(contactId);
+    _savedContactNotesList[contactId] = notesList;
+    final lastNote = notesList.isNotEmpty
+        ? (notesList.last['Cnt']?.toString() ??
+              notesList.last['Content']?.toString() ??
+              '')
+        : '';
+    _savedContactNotes[contactId] = lastNote;
+    final index = _chats.indexWhere((c) => c.id == contactId);
+    if (index != -1) {
+      _chats[index] = _chats[index].copyWith(notes: lastNote);
+    }
+    final masterIndex = _allMasterChats.indexWhere((c) => c.id == contactId);
+    if (masterIndex != -1) {
+      _allMasterChats[masterIndex] = _allMasterChats[masterIndex].copyWith(
+        notes: lastNote,
+      );
+    }
+    try {
+      SharedPreferences.getInstance().then((prefs) {
+        prefs.setString(
+          'saved_contact_notes_list_$contactId',
+          jsonEncode(notesList),
+        );
+        prefs.setString('saved_contact_notes_$contactId', lastNote);
+      });
+    } catch (_) {}
+    notifyListeners();
   }
 
   Future<bool> updateContactNotes(String contactId, String notes) async {
@@ -4352,6 +6601,146 @@ class ChatProvider with ChangeNotifier {
     return null;
   }
 
+  /// Simpan data kontak (nama & lokasi) secara optimis instan (0ms) ke memori & disk
+  Future<void> saveOptimisticContactData(
+    String contactId,
+    Map<String, dynamic> contactData,
+  ) async {
+    final rawName =
+        contactData['CtRealNm'] ?? contactData['Name'] ?? contactData['CtNm'];
+    if (rawName != null) {
+      final newName = rawName.toString().trim();
+      if (newName.isNotEmpty) {
+        ChatModel? targetChat;
+        final numContactId = contactId.contains('_')
+            ? contactId.split('_').last
+            : contactId;
+        for (final c in _chats) {
+          final cNum = c.id.contains('_') ? c.id.split('_').last : c.id;
+          if (c.id == contactId ||
+              c.extId == contactId ||
+              cNum == numContactId ||
+              (_isValidEntityId(c.contactId) && c.contactId == contactId)) {
+            targetChat = c;
+            break;
+          }
+        }
+        if (targetChat == null) {
+          for (final c in _allMasterChats) {
+            final cNum = c.id.contains('_') ? c.id.split('_').last : c.id;
+            if (c.id == contactId ||
+                c.extId == contactId ||
+                cNum == numContactId ||
+                (_isValidEntityId(c.contactId) && c.contactId == contactId)) {
+              targetChat = c;
+              break;
+            }
+          }
+        }
+
+        final targetCtRealId =
+            targetChat?.ctRealId ?? contactData['CtRealId']?.toString() ?? '';
+        final targetContactId =
+            targetChat?.contactId ?? contactData['CtId']?.toString() ?? '';
+        final targetLink = targetChat?.link ?? '';
+        final targetExtId = targetChat?.extId ?? '';
+
+        final nowEdit = DateTime.now();
+        _localContactEditTimestamps[contactId] = nowEdit;
+        _savedContactNames[contactId] = newName;
+        final suffixId = contactId.contains('_')
+            ? contactId.split('_').last
+            : '';
+        if (suffixId.isNotEmpty) {
+          _savedContactNames[suffixId] = newName;
+          _localContactEditTimestamps[suffixId] = nowEdit;
+        }
+        if (targetExtId.isNotEmpty) {
+          _savedContactNames[targetExtId] = newName;
+          _localContactEditTimestamps[targetExtId] = nowEdit;
+        }
+        if (_isValidEntityId(targetContactId)) {
+          _savedContactNames[targetContactId] = newName;
+          _localContactEditTimestamps[targetContactId] = nowEdit;
+        }
+        if (_isValidEntityId(targetCtRealId)) {
+          _savedContactNames[targetCtRealId] = newName;
+          _localContactEditTimestamps[targetCtRealId] = nowEdit;
+        }
+        if (_isValidEntityId(targetLink)) {
+          _savedContactNames[targetLink] = newName;
+          _localContactEditTimestamps[targetLink] = nowEdit;
+        }
+
+        final cleanExt = targetExtId.replaceAll(RegExp(r'[^0-9]'), '');
+        if (cleanExt.isNotEmpty) _savedContactNames[cleanExt] = newName;
+        final cleanLink = targetLink.replaceAll(RegExp(r'[^0-9]'), '');
+        if (cleanLink.isNotEmpty) _savedContactNames[cleanLink] = newName;
+        final cleanId = contactId.replaceAll(RegExp(r'[^0-9]'), '');
+        if (cleanId.isNotEmpty) _savedContactNames[cleanId] = newName;
+
+        _syncInMemoryDirectoryContactName(
+          newName: newName,
+          ctRealId: targetCtRealId,
+          contactId: targetContactId,
+          link: targetLink,
+          extId: targetExtId,
+        );
+        unawaited(_saveSavedContactNames());
+
+        for (int i = 0; i < _chats.length; i++) {
+          final c = _chats[i];
+          if (_isSameContactIdentifiers(
+                candidate: c,
+                roomId: contactId,
+                ctRealId: targetCtRealId,
+                contactId: targetContactId,
+                link: targetLink,
+                extId: targetExtId,
+              ) &&
+              c.sender != newName) {
+            _chats[i] = c.copyWith(sender: newName);
+          }
+        }
+        for (int i = 0; i < _allMasterChats.length; i++) {
+          final c = _allMasterChats[i];
+          if (_isSameContactIdentifiers(
+                candidate: c,
+                roomId: contactId,
+                ctRealId: targetCtRealId,
+                contactId: targetContactId,
+                link: targetLink,
+                extId: targetExtId,
+              ) &&
+              c.sender != newName) {
+            _allMasterChats[i] = c.copyWith(sender: newName);
+          }
+        }
+      }
+    }
+
+    final locationFields = <String, String>{};
+    for (final key in ['Country', 'State', 'City', 'Address', 'Postal']) {
+      if (contactData.containsKey(key)) {
+        locationFields[key] = contactData[key]?.toString() ?? '';
+      }
+    }
+    if (locationFields.isNotEmpty) {
+      final mergedLocation = {
+        ...(_savedContactLocations[contactId] ?? {}),
+        ...locationFields,
+      };
+      _savedContactLocations[contactId] = mergedLocation;
+      final suffixId = contactId.contains('_') ? contactId.split('_').last : '';
+      if (suffixId.isNotEmpty) {
+        _savedContactLocations[suffixId] = mergedLocation;
+      }
+      unawaited(_saveSavedContactLocations());
+    }
+
+    notifyListeners();
+  }
+
   Future<bool> updateContactInfo(
     String contactId,
     Map<String, dynamic> contactData,
@@ -4376,76 +6765,168 @@ class ChatProvider with ChangeNotifier {
 
     // OPTIMISTIC SAVE: simpan nama ke memori dan disk SEBELUM memanggil API,
     // agar nama tetap tersimpan meski response API ambigu atau IsError=true.
-    if (contactData['CtRealNm'] != null) {
-      final newName = contactData['CtRealNm'].toString().trim();
+    final rawName =
+        contactData['CtRealNm'] ?? contactData['Name'] ?? contactData['CtNm'];
+    if (rawName != null) {
+      final newName = rawName.toString().trim();
       if (newName.isNotEmpty) {
-        // 1. Cari target chat referensi untuk mendapatkan extId, contactId, dan ctRealId
+        // 1. Cari target chat referensi dari _chats atau _allMasterChats untuk mendapatkan seluruh identifier kontak/link
         ChatModel? targetChat;
-        try {
-          targetChat = _chats.firstWhere((c) => c.id == contactId);
-        } catch (_) {}
-
-        // 2. Simpan nama baru ke _savedContactNames dengan multi-key (roomId, extId, contactId, ctRealId)
-        _savedContactNames[contactId] = newName;
-        if (targetChat != null) {
-          if (targetChat.extId.isNotEmpty)
-            _savedContactNames[targetChat.extId] = newName;
-          if (targetChat.contactId.isNotEmpty)
-            _savedContactNames[targetChat.contactId] = newName;
-          if (targetChat.ctRealId.isNotEmpty)
-            _savedContactNames[targetChat.ctRealId] = newName;
+        for (final c in _chats) {
+          if (c.id == contactId) {
+            targetChat = c;
+            break;
+          }
         }
+        if (targetChat == null) {
+          for (final c in _allMasterChats) {
+            if (c.id == contactId) {
+              targetChat = c;
+              break;
+            }
+          }
+        }
+
+        final targetCtRealId =
+            targetChat?.ctRealId ?? contactData['CtRealId']?.toString() ?? '';
+        final targetContactId =
+            targetChat?.contactId ?? contactData['CtId']?.toString() ?? '';
+        final targetLink = targetChat?.link ?? '';
+        final targetExtId = targetChat?.extId ?? '';
+
+        // 2. Simpan nama baru ke _savedContactNames & timestamps dengan multi-key (roomId, extId, contactId, ctRealId, link)
+        final nowEdit = DateTime.now();
+        _localContactEditTimestamps[contactId] = nowEdit;
+        _savedContactNames[contactId] = newName;
+        final suffixId = contactId.contains('_')
+            ? contactId.split('_').last
+            : '';
+        if (suffixId.isNotEmpty) {
+          _savedContactNames[suffixId] = newName;
+          _localContactEditTimestamps[suffixId] = nowEdit;
+        }
+        if (targetExtId.isNotEmpty) {
+          _savedContactNames[targetExtId] = newName;
+          _localContactEditTimestamps[targetExtId] = nowEdit;
+        }
+        if (_isValidEntityId(targetContactId)) {
+          _savedContactNames[targetContactId] = newName;
+          _localContactEditTimestamps[targetContactId] = nowEdit;
+        }
+        if (_isValidEntityId(targetCtRealId)) {
+          _savedContactNames[targetCtRealId] = newName;
+          _localContactEditTimestamps[targetCtRealId] = nowEdit;
+        }
+        if (_isValidEntityId(targetLink)) {
+          _savedContactNames[targetLink] = newName;
+          _localContactEditTimestamps[targetLink] = nowEdit;
+        }
+
+        final cleanExt = targetExtId.replaceAll(RegExp(r'[^0-9]'), '');
+        if (cleanExt.isNotEmpty) _savedContactNames[cleanExt] = newName;
+        final cleanLink = targetLink.replaceAll(RegExp(r'[^0-9]'), '');
+        if (cleanLink.isNotEmpty) _savedContactNames[cleanLink] = newName;
+        final cleanId = contactId.replaceAll(RegExp(r'[^0-9]'), '');
+        if (cleanId.isNotEmpty) _savedContactNames[cleanId] = newName;
+
+        // Perbarui juga cache direktori Contact & Links di memori (termasuk LeadLinks, nomor telepon, dan Link fields)
+        _syncInMemoryDirectoryContactName(
+          newName: newName,
+          ctRealId: targetCtRealId,
+          contactId: targetContactId,
+          link: targetLink,
+          extId: targetExtId,
+        );
         await _saveSavedContactNames();
 
-        // 3. Update SEMUA percakapan di in-memory list _chats yang memiliki kontak/nomor yang sama
+        // 3. Update SEMUA percakapan di in-memory list _chats dan _allMasterChats yang memiliki kontak/nomor/link yang sama
         bool anyUpdated = false;
         for (int i = 0; i < _chats.length; i++) {
           final c = _chats[i];
-          final isSameRoom = c.id == contactId;
-          final isSameExtId =
-              targetChat != null &&
-              targetChat.extId.isNotEmpty &&
-              c.extId == targetChat.extId;
-          final isSameContactId =
-              targetChat != null &&
-              targetChat.contactId.isNotEmpty &&
-              c.contactId == targetChat.contactId;
-          final isSameCtRealId =
-              targetChat != null &&
-              targetChat.ctRealId.isNotEmpty &&
-              c.ctRealId == targetChat.ctRealId;
-
-          if (isSameRoom || isSameExtId || isSameContactId || isSameCtRealId) {
-            _chats[i] = _chats[i].copyWith(sender: newName);
+          if (_isSameContactIdentifiers(
+                candidate: c,
+                roomId: contactId,
+                ctRealId: targetCtRealId,
+                contactId: targetContactId,
+                link: targetLink,
+                extId: targetExtId,
+              ) &&
+              c.sender != newName) {
+            _chats[i] = c.copyWith(sender: newName);
             anyUpdated = true;
           }
         }
+
+        for (int i = 0; i < _allMasterChats.length; i++) {
+          final c = _allMasterChats[i];
+          if (_isSameContactIdentifiers(
+                candidate: c,
+                roomId: contactId,
+                ctRealId: targetCtRealId,
+                contactId: targetContactId,
+                link: targetLink,
+                extId: targetExtId,
+              ) &&
+              c.sender != newName) {
+            _allMasterChats[i] = c.copyWith(sender: newName);
+            anyUpdated = true;
+          }
+        }
+
         if (anyUpdated) {
           notifyListeners();
         }
         debugPrint(
-          'ChatProvider: 💾 Optimistically saved contact name "$newName" for room $contactId (synced all matching chats)',
+          'ChatProvider: 💾 Optimistically saved contact name "$newName" for room $contactId (synced _chats & _allMasterChats)',
         );
       }
     }
 
-    // OPTIMISTIC SAVE: simpan avatar ke cache & sync ke semua chat di _chats
+    // OPTIMISTIC SAVE: simpan avatar ke cache & sync ke semua chat di _chats & _allMasterChats
     final newAvatar =
         contactData['CtImg']?.toString() ?? contactData['Photo']?.toString();
-    if (newAvatar != null && newAvatar.isNotEmpty) {
-      final resolvedAvatar = newAvatar.startsWith('http')
-          ? newAvatar
-          : 'https://id.nobox.ai/upload/${newAvatar.replaceAll('\\', '/')}';
-      await saveCachedAvatarUrl(contactId, resolvedAvatar);
-      for (int i = 0; i < _chats.length; i++) {
-        if (_chats[i].id == contactId || _chats[i].extId == contactId) {
-          _chats[i] = _chats[i].copyWith(avatarUrl: resolvedAvatar);
+    ChatModel? avatarTargetChat;
+    final numContactId = contactId.contains('_')
+        ? contactId.split('_').last
+        : contactId;
+    for (final c in _chats) {
+      final cNum = c.id.contains('_') ? c.id.split('_').last : c.id;
+      if (c.id == contactId ||
+          c.extId == contactId ||
+          cNum == numContactId ||
+          (_isValidEntityId(c.contactId) && c.contactId == contactId)) {
+        avatarTargetChat = c;
+        break;
+      }
+    }
+    if (avatarTargetChat == null) {
+      for (final c in _allMasterChats) {
+        final cNum = c.id.contains('_') ? c.id.split('_').last : c.id;
+        if (c.id == contactId ||
+            c.extId == contactId ||
+            cNum == numContactId ||
+            (_isValidEntityId(c.contactId) && c.contactId == contactId)) {
+          avatarTargetChat = c;
+          break;
         }
       }
-      notifyListeners();
-      debugPrint(
-        'ChatProvider: 💾 Optimistically saved avatar for room $contactId',
-      );
+    }
+    final bool hasAvatarUpdate =
+        newAvatar != null &&
+        newAvatar.trim().isNotEmpty &&
+        newAvatar.trim().toLowerCase() != 'null';
+    if (hasAvatarUpdate) {
+      final resolvedAvatar = _normalizeAvatarUrl(newAvatar);
+      if (resolvedAvatar.isNotEmpty) {
+        await saveCachedAvatarUrl(
+          avatarTargetChat ?? contactId,
+          resolvedAvatar,
+          isUserEdit: true,
+        );
+        debugPrint(
+          'ChatProvider: 💾 Optimistically saved avatar for room $contactId',
+        );
+      }
     }
 
     // OPTIMISTIC SAVE: simpan data lokasi ke disk SEBELUM memanggil API,
@@ -4465,18 +6946,15 @@ class ChatProvider with ChangeNotifier {
       _savedContactLocations[contactId] = mergedLocation;
 
       // Cari targetChat untuk simpan ke extId, contactId, ctRealId juga
-      ChatModel? targetChat;
-      try {
-        targetChat = _chats.firstWhere((c) => c.id == contactId);
-      } catch (_) {}
+      final targetChat = avatarTargetChat;
       if (targetChat != null) {
         if (targetChat.extId.isNotEmpty) {
           _savedContactLocations[targetChat.extId] = mergedLocation;
         }
-        if (targetChat.contactId.isNotEmpty) {
+        if (_isValidEntityId(targetChat.contactId)) {
           _savedContactLocations[targetChat.contactId] = mergedLocation;
         }
-        if (targetChat.ctRealId.isNotEmpty) {
+        if (_isValidEntityId(targetChat.ctRealId)) {
           _savedContactLocations[targetChat.ctRealId] = mergedLocation;
         }
       }
@@ -4492,6 +6970,46 @@ class ChatProvider with ChangeNotifier {
       contactData,
     );
     if (!response.isError) {
+      if (hasAvatarUpdate) {
+        unawaited(() async {
+          try {
+            // Tarik URL permanen hasil simpan dari backend (Serenity memindahkan file dari folder temporary/)
+            // lalu promosikan menggantikan URL temporary agar permanen pasca-restart / relogin.
+            final detail = await getDetailRoom(contactId, forceRefresh: true);
+            if (detail != null) {
+              final d = detail['Data'] is Map ? detail['Data'] as Map : detail;
+              final rMap = d['Room'] is Map ? d['Room'] as Map : d;
+              final contactReal = d['ContactReal'] is Map
+                  ? d['ContactReal'] as Map
+                  : const {};
+              final contactLink = d['Contact'] is Map
+                  ? d['Contact'] as Map
+                  : const {};
+              final rawPerm =
+                  <String?>[
+                    contactReal['Photo']?.toString(),
+                    rMap['CtImg']?.toString(),
+                    contactLink['Photo']?.toString(),
+                    rMap['LinkImg']?.toString(),
+                  ].firstWhere(
+                    (v) =>
+                        v != null &&
+                        v.trim().isNotEmpty &&
+                        v.trim().toLowerCase() != 'null' &&
+                        !_isTemporaryAvatarUrl(v),
+                    orElse: () => null,
+                  );
+              if (rawPerm != null) {
+                await saveCachedAvatarUrl(
+                  avatarTargetChat ?? contactId,
+                  rawPerm,
+                  forcePromotePermanent: true,
+                );
+              }
+            }
+          } catch (_) {}
+        }());
+      }
       return true;
     }
     // Meskipun API gagal, kita tetap return true jika data sudah di-persist lokal
@@ -4499,6 +7017,149 @@ class ChatProvider with ChangeNotifier {
       'ChatProvider: ⚠️ updateContactInfo API returned error: ${response.error} — but local data is persisted',
     );
     return true;
+  }
+
+  /// Menambahkan Kontak Baru ke Server dan menyinkronkan daftar kontak secara realtime
+  Future<ApiResponse<Map<String, dynamic>>> createContact(
+    Map<String, dynamic> contactData,
+  ) async {
+    final phoneVal = (contactData['Phone'] ?? contactData['Hp'] ?? '')
+        .toString()
+        .trim();
+    final nameVal = (contactData['Name'] ?? contactData['Nm'] ?? '')
+        .toString()
+        .trim();
+    final emailVal = (contactData['Email'] ?? '').toString().trim();
+    final addressVal = (contactData['Address'] ?? '').toString().trim();
+    final cityVal = (contactData['City'] ?? '').toString().trim();
+
+    ApiResponse<Map<String, dynamic>> response;
+    try {
+      response = await _chatService.createContact(contactData);
+    } catch (e) {
+      debugPrint('ChatProvider: createContact server error: $e');
+      response = ApiResponse.failure(e.toString(), 500);
+    }
+
+    // Resolusi Entity ID (utamakan dari response server, fallback ke timestamp lokal unik)
+    final entityId = (!response.isError && response.data != null)
+        ? (response.data?['EntityId']?.toString() ??
+              response.data?['Id']?.toString() ??
+              DateTime.now().millisecondsSinceEpoch.toString())
+        : DateTime.now().millisecondsSinceEpoch.toString();
+
+    final chIdVal =
+        (contactData['ChId'] ??
+                contactData['ChannelId'] ??
+                contactData['Channel'])
+            ?.toString();
+    final chNameVal = (contactData['ChannelName'] ?? '').toString();
+    final accIdVal = (contactData['AccId'] ?? contactData['AccountId'])
+        ?.toString();
+
+    final newContactItem = <String, dynamic>{
+      'Id': entityId,
+      'id': entityId,
+      'Name': nameVal,
+      'Nm': nameVal,
+      'Hp': phoneVal,
+      'Phone': phoneVal,
+      'Email': emailVal,
+      'Address': addressVal,
+      'City': cityVal,
+      'State': contactData['State'] ?? '',
+      'Country': contactData['Country'] ?? '',
+      'Postal': contactData['Postal'] ?? '',
+      if (chIdVal != null) 'ChId': chIdVal,
+      if (chIdVal != null) 'Channel': chIdVal,
+      if (chIdVal != null) 'ChannelId': chIdVal,
+      if (chNameVal.isNotEmpty) 'ChannelName': chNameVal,
+      if (accIdVal != null) 'AccountId': accIdVal,
+      if (accIdVal != null) 'AccId': accIdVal,
+      'ExtId': phoneVal,
+      'LinkTmp': phoneVal,
+      'LeadLinks': [
+        {
+          'Id': entityId,
+          'IdExt': phoneVal,
+          'ExtId': phoneVal,
+          'Link': phoneVal,
+          if (chIdVal != null) 'ChId': chIdVal,
+          if (chIdVal != null) 'Ch': chIdVal,
+          if (chIdVal != null) 'ChannelId': chIdVal,
+          if (accIdVal != null) 'AccId': accIdVal,
+          if (accIdVal != null) 'AccountId': accIdVal,
+        },
+      ],
+    };
+
+    // 1. Simpan ke cache kontak memori agar langsung muncul di pencarian & direktori kontak
+    if (_cachedContactsResponse == null) {
+      _cachedContactsResponse = ApiResponse.success([newContactItem], 200);
+    } else if (_cachedContactsResponse!.data != null) {
+      // Hapus jika sudah ada ID yang sama, lalu sisipkan di posisi teratas
+      _cachedContactsResponse!.data!.removeWhere(
+        (c) =>
+            c['Id']?.toString() == entityId ||
+            (phoneVal.isNotEmpty &&
+                (c['Hp']?.toString() == phoneVal ||
+                    c['Phone']?.toString() == phoneVal)),
+      );
+      _cachedContactsResponse!.data!.insert(0, newContactItem);
+    }
+
+    // 2. Simpan nama ke cache persisten lokal (_savedContactNames)
+    if (nameVal.isNotEmpty) {
+      _savedContactNames[entityId] = nameVal;
+      if (phoneVal.isNotEmpty) {
+        _savedContactNames[phoneVal] = nameVal;
+        final cleanPhone = phoneVal.replaceAll(RegExp(r'[^0-9]'), '');
+        if (cleanPhone.isNotEmpty) {
+          _savedContactNames[cleanPhone] = nameVal;
+        }
+      }
+      await _saveSavedContactNames();
+    }
+
+    // 3. Simpan lokasi ke cache persisten lokal jika ada
+    if (addressVal.isNotEmpty || cityVal.isNotEmpty) {
+      final locMap = {
+        'Address': addressVal,
+        'City': cityVal,
+        'State': contactData['State']?.toString() ?? '',
+        'Country': contactData['Country']?.toString() ?? '',
+        'Postal': contactData['Postal']?.toString() ?? '',
+      };
+      _savedContactLocations[entityId] = locMap;
+      if (phoneVal.isNotEmpty) {
+        _savedContactLocations[phoneVal] = locMap;
+      }
+      await _saveSavedContactLocations();
+    }
+
+    // 4. Sinkronkan nama ke seluruh daftar chat aktif
+    _applyDirectoryContactNamesToChats();
+
+    // 5. Re-fetch kontak dari server di background untuk sinkronisasi penuh
+    if (!response.isError) {
+      getContactsResponse(
+        forceRefresh: true,
+      ).catchError((_) => _cachedContactsResponse!);
+    }
+
+    notifyListeners();
+
+    // Jika server sukses, kembalikan response server.
+    // Jika server mengalami kendala jaringan namun data lokal berhasil disimpan (optimistic),
+    // kembalikan ApiResponse.success dengan data lokal agar pengalaman pengguna tetap lancar.
+    if (!response.isError) {
+      return response;
+    } else {
+      debugPrint(
+        'ChatProvider: ⚠️ createContact API returned error: ${response.error} — but contact was saved locally (optimistic update)',
+      );
+      return ApiResponse.success(newContactItem, 200);
+    }
   }
 
   Future<bool> toggleAiAgent(String contactId, bool isMuted) async {
@@ -4539,11 +7200,7 @@ class ChatProvider with ChangeNotifier {
     final response = await _chatService.assignChat(contactId);
     if (!response.isError) {
       // Immediately update local UI for snappy feel
-      final index = _chats.indexWhere((c) => c.id == contactId);
-      if (index != -1) {
-        _chats[index] = _chats[index].copyWith(status: 'Assigned');
-        notifyListeners();
-      }
+      updateChatStatus(contactId, 'Assigned');
       return true;
     }
     _error = response.error;
@@ -4613,10 +7270,23 @@ class ChatProvider with ChangeNotifier {
       _saveSavedAgentNames();
     }
 
-    // Jika tab aktif adalah Unassigned/Assigned dan status baru Resolved,
+    // Jika tab aktif adalah Unassigned dan status baru Assigned atau Resolved,
     // hapus item seketika agar langsung pindah tab dan tidak nyangkut.
-    if ((_activeFilter == 'Unassigned' || _activeFilter == 'Assigned') &&
-        newStatus == 'Resolved') {
+    if (_activeFilter == 'Unassigned' &&
+        (newStatus == 'Assigned' || newStatus == 'Resolved')) {
+      _chats.removeWhere(
+        (c) =>
+            c.id == targetId ||
+            c.contactId == targetId ||
+            (cleanNumeric.isNotEmpty &&
+                c.id.replaceAll(RegExp(r'[^0-9]'), '') == cleanNumeric),
+      );
+    }
+
+    // Jika tab aktif adalah Assigned dan status baru Resolved atau Unassigned,
+    // hapus item seketika dari _chats.
+    if (_activeFilter == 'Assigned' &&
+        (newStatus == 'Resolved' || newStatus == 'Unassigned')) {
       _chats.removeWhere(
         (c) =>
             c.id == targetId ||
@@ -4719,6 +7389,134 @@ class ChatProvider with ChangeNotifier {
 
   final Map<String, Map<String, dynamic>> _detailRoomCache = {};
 
+  void _syncContactFromDetailRoomData(
+    String roomId,
+    Map<String, dynamic> rawDetail,
+  ) {
+    try {
+      final d = rawDetail['Data'] is Map ? rawDetail['Data'] as Map : rawDetail;
+      final rMap = d['Room'] is Map ? d['Room'] as Map : d;
+      final contactReal = d['ContactReal'] is Map
+          ? d['ContactReal'] as Map
+          : const {};
+      final contactLink = d['Contact'] is Map ? d['Contact'] as Map : const {};
+
+      final isGrp =
+          rMap['IsGrp'] == 1 ||
+          rMap['IsGrp'] == true ||
+          rMap['IsGroup'] == 1 ||
+          rMap['IsGroup'] == true;
+      if (isGrp) return;
+
+      // Urutan prioritas: ContactReal (tabel Kontak utama) -> Room (CtRealNm) -> Contact (Link)
+      final candidates = <String?>[
+        contactReal['Name']?.toString(),
+        contactReal['Nm']?.toString(),
+        rMap['CtRealNm']?.toString(),
+        rMap['CtNm']?.toString(),
+        contactLink['Name']?.toString(),
+        contactLink['Nm']?.toString(),
+        rMap['Ct']?.toString(),
+      ];
+
+      String? bestName;
+      for (final c in candidates) {
+        final trimmed = c?.trim() ?? '';
+        if (trimmed.isNotEmpty &&
+            trimmed != 'null' &&
+            !_isRawPhoneNumber(trimmed)) {
+          bestName = trimmed;
+          break;
+        }
+      }
+      if (bestName == null || bestName.isEmpty) return;
+
+      final oldRoomCtRealNm = rMap['CtRealNm']?.toString().trim() ?? '';
+      if (rMap is Map<String, dynamic>) {
+        rMap['CtRealNm'] = bestName;
+      }
+
+      ChatModel? targetChat;
+      try {
+        targetChat = _chats.firstWhere((c) => c.id == roomId);
+      } catch (_) {
+        final ctRealId =
+            (rMap['CtRealId'] ?? contactReal['Id'])?.toString() ?? '';
+        final ctId = (rMap['CtId'] ?? contactLink['Id'])?.toString() ?? '';
+        targetChat = ChatModel(
+          id: roomId,
+          sender: bestName,
+          ctRealId: ctRealId,
+          contactId: ctId,
+          lastMessage: '',
+          time: '',
+        );
+      }
+
+      syncContactNameFromServer(
+        targetChat,
+        bestName,
+        syncRoomOnServer: oldRoomCtRealNm != bestName,
+      );
+
+      final avatarCandidates = <String?>[
+        contactReal['Photo']?.toString(),
+        contactReal['photo']?.toString(),
+        contactReal['CtImg']?.toString(),
+        contactReal['Img']?.toString(),
+        contactReal['AvatarUrl']?.toString(),
+        contactReal['Picture']?.toString(),
+        contactReal['UserImage']?.toString(),
+        rMap['CtImg']?.toString(),
+        rMap['Photo']?.toString(),
+        rMap['photo']?.toString(),
+        rMap['LinkImg']?.toString(),
+        rMap['GrpImg']?.toString(),
+        rMap['GroupImg']?.toString(),
+        rMap['GroupPhoto']?.toString(),
+        d['Photo']?.toString(),
+        d['photo']?.toString(),
+        d['CtImg']?.toString(),
+        d['GrpImg']?.toString(),
+        d['GroupImg']?.toString(),
+        d['AvatarUrl']?.toString(),
+        contactLink['Photo']?.toString(),
+        contactLink['photo']?.toString(),
+        contactLink['CtImg']?.toString(),
+        contactLink['LinkImg']?.toString(),
+        contactLink['AvatarUrl']?.toString(),
+        contactLink['Img']?.toString(),
+      ];
+      for (final av in avatarCandidates) {
+        final trimmedAv = av?.trim() ?? '';
+        if (trimmedAv.isNotEmpty &&
+            trimmedAv.toLowerCase() != 'null' &&
+            !trimmedAv.toLowerCase().contains('default') &&
+            !trimmedAv.contains('{')) {
+          saveCachedAvatarUrl(targetChat, trimmedAv);
+          final formatted = _normalizeAvatarUrl(trimmedAv);
+          final idx = _chats.indexWhere((c) => c.id == roomId);
+          if (idx != -1 &&
+              formatted.isNotEmpty &&
+              (_chats[idx].avatarUrl == null ||
+                  _chats[idx].avatarUrl!.isEmpty)) {
+            _chats[idx] = _chats[idx].copyWith(avatarUrl: formatted);
+            notifyListeners();
+          }
+          break;
+        }
+      }
+
+      // Sinkronkan IDEXT murni dari Contact (Link)
+      final linkIdExt = extractIdExtFromLink(contactLink);
+      if (linkIdExt.isNotEmpty) {
+        saveCachedContactIdExt(roomId, linkIdExt);
+      }
+    } catch (e) {
+      debugPrint('ChatProvider: _syncContactFromDetailRoomData error: $e');
+    }
+  }
+
   Future<Map<String, dynamic>?> getDetailRoom(
     String roomId, {
     bool forceRefresh = true,
@@ -4728,6 +7526,7 @@ class ChatProvider with ChangeNotifier {
       // Tarik diam-diam di background agar data selalu up-to-date
       _chatService.getDetailRoom(roomId).then((response) {
         if (!response.isError && response.data != null) {
+          _syncContactFromDetailRoomData(roomId, response.data!);
           _detailRoomCache[roomId] = response.data!;
         }
       });
@@ -4737,6 +7536,7 @@ class ChatProvider with ChangeNotifier {
     // 2. Selalu utamakan dari server agar sinkron dengan perubahan terbaru
     final response = await _chatService.getDetailRoom(roomId);
     if (!response.isError && response.data != null) {
+      _syncContactFromDetailRoomData(roomId, response.data!);
       _detailRoomCache[roomId] = response.data!;
       return response.data;
     }
@@ -4761,6 +7561,242 @@ class ChatProvider with ChangeNotifier {
     return null;
   }
 
+  /// Mendapatkan info human agent yang sedang login dari JWT token autentikasi & profile
+  Future<Map<String, String>?> getLoggedInAgentInfo() async {
+    String? userId;
+    String? userName;
+
+    // 1. Cek dari SharedPreferences user_data (jika ada cache profile)
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final userDataJson = prefs.getString(AppConfig.userDataKey);
+      if (userDataJson != null && userDataJson.isNotEmpty) {
+        final userData = jsonDecode(userDataJson);
+        final rawId =
+            userData['UserId']?.toString() ?? userData['Id']?.toString();
+        if (rawId != null && rawId.isNotEmpty && rawId != '0') {
+          userId = rawId;
+        }
+        final rawName =
+            userData['DisplayName']?.toString() ??
+            userData['Nm']?.toString() ??
+            userData['Name']?.toString();
+        if (rawName != null && rawName.isNotEmpty) {
+          userName = rawName;
+        }
+      }
+
+      final userEmail = prefs.getString('user_email');
+      if ((userName == null || userName.isEmpty) &&
+          userEmail != null &&
+          userEmail.isNotEmpty) {
+        userName = userEmail.split('@').first;
+      }
+    } catch (e) {
+      debugPrint('ChatProvider: getLoggedInAgentInfo prefs error: $e');
+    }
+
+    // 2. Decode JWT token dari FlutterSecureStorage atau SharedPreferences fallback
+    if (userId == null || userId.isEmpty || userId == '0') {
+      try {
+        const storage = FlutterSecureStorage();
+        String? token = await storage.read(key: AppConfig.tokenKey);
+        if (token == null || token.isEmpty) {
+          final prefs = await SharedPreferences.getInstance();
+          token = prefs.getString(AppConfig.tokenKey);
+        }
+
+        if (token != null && token.isNotEmpty) {
+          final parts = token.split('.');
+          if (parts.length == 3) {
+            final payloadBase64 = parts[1];
+            final normalized = base64Url.normalize(payloadBase64);
+            final decoded = utf8.decode(base64Url.decode(normalized));
+            final payloadMap = jsonDecode(decoded);
+
+            // Cari User ID dari klaim JWT ASP.NET Identity standard
+            final jwtUserId =
+                payloadMap['http://schemas.xmlsoap.org/ws/2005/05/identity/claims/nameidentifier']
+                    ?.toString() ??
+                payloadMap['nameid']?.toString() ??
+                payloadMap['sub']?.toString() ??
+                payloadMap['UserId']?.toString() ??
+                payloadMap['uid']?.toString() ??
+                payloadMap['id']?.toString();
+
+            if (jwtUserId != null && jwtUserId.isNotEmpty && jwtUserId != '0') {
+              userId = jwtUserId;
+            }
+
+            final nameClaim =
+                payloadMap['http://schemas.xmlsoap.org/ws/2005/05/identity/claims/name']
+                    ?.toString() ??
+                payloadMap['name']?.toString() ??
+                payloadMap['DisplayName']?.toString();
+            if (nameClaim != null && nameClaim.isNotEmpty) {
+              userName = nameClaim;
+            } else if (userName == null || userName.isEmpty) {
+              final emailClaim =
+                  payloadMap['email']?.toString() ??
+                  payloadMap['http://schemas.xmlsoap.org/ws/2005/05/identity/claims/emailaddress']
+                      ?.toString();
+              if (emailClaim != null && emailClaim.isNotEmpty) {
+                userName = emailClaim.split('@').first;
+              }
+            }
+          }
+        }
+      } catch (e) {
+        debugPrint('ChatProvider: getLoggedInAgentInfo JWT decode error: $e');
+      }
+    }
+
+    // 3. Match dengan agents list (getCachedAgents) untuk mendapatkan DisplayName resmi dari server jika belum ada
+    if (userId != null && userId.isNotEmpty) {
+      try {
+        final agents = await getCachedAgents();
+        if (agents != null && agents.isNotEmpty) {
+          final matched = agents.firstWhere((a) {
+            final aId = a['UserId']?.toString() ?? a['Id']?.toString();
+            if (aId == userId) return true;
+            final aEmail = a['Email']?.toString() ?? a['Username']?.toString();
+            if (aEmail != null &&
+                userName != null &&
+                aEmail.toLowerCase() == userName.toLowerCase()) {
+              return true;
+            }
+            return false;
+          }, orElse: () => {});
+          if (matched.isNotEmpty) {
+            final dn =
+                matched['DisplayName']?.toString() ??
+                matched['Name']?.toString();
+            if (dn != null && dn.isNotEmpty) {
+              userName = dn;
+            }
+          }
+        }
+      } catch (e) {
+        debugPrint('ChatProvider: getLoggedInAgentInfo match agent error: $e');
+      }
+    }
+
+    if (userId != null && userId.isNotEmpty && userId != '0') {
+      return {
+        'userId': userId,
+        'userName': (userName != null && userName.isNotEmpty)
+            ? userName
+            : 'Agent',
+      };
+    }
+
+    return null;
+  }
+
+  /// Set room IDs yang saat ini sedang dalam proses auto-assign agar tidak terjadi race condition
+  final Set<String> _pendingAutoAssignRooms = {};
+
+  /// Menugaskan agen secara otomatis jika percakapan masih Unassigned saat human agent membalas
+  Future<bool> autoAssignIfUnassigned(
+    String roomId, {
+    String chId = '',
+    String ctId = '',
+  }) async {
+    if (roomId.isEmpty || roomId == '0' || roomId == 'null') return false;
+    if (_pendingAutoAssignRooms.contains(roomId)) {
+      debugPrint(
+        'ChatProvider: [AutoAssign] Room $roomId sedang diproses, skip duplicate call.',
+      );
+      return false;
+    }
+
+    final cleanNumeric = roomId.replaceAll(RegExp(r'[^0-9]'), '');
+
+    // 1. Cek apakah percakapan memang belum di-assign (Kondisi B: jangan timpa agent yang sudah ada)
+    ChatModel? targetChat;
+    for (final c in [..._chats, ..._allMasterChats]) {
+      if (c.id == roomId ||
+          c.contactId == roomId ||
+          (cleanNumeric.isNotEmpty &&
+              c.id.replaceAll(RegExp(r'[^0-9]'), '') == cleanNumeric)) {
+        targetChat = c;
+        break;
+      }
+    }
+
+    if (targetChat != null) {
+      // Jika sudah Assigned ke suatu agen, jangan timpa!
+      final statusLower = targetChat.status.toLowerCase();
+      final agentLower = targetChat.agentName.trim().toLowerCase();
+      final isAlreadyAssigned =
+          (statusLower == 'assigned' || targetChat.status == '2') &&
+          agentLower.isNotEmpty &&
+          agentLower != 'unassigned';
+      if (isAlreadyAssigned) {
+        debugPrint(
+          'ChatProvider: [AutoAssign] Percakapan $roomId sudah ditugaskan ke ${targetChat.agentName}. Lewati auto-assign.',
+        );
+        return false;
+      }
+
+      // Jangan pernah ubah status jika percakapan sudah Resolved atau Archived
+      if (statusLower == 'resolved' ||
+          statusLower == '3' ||
+          targetChat.isArchived) {
+        debugPrint(
+          'ChatProvider: [AutoAssign] Percakapan $roomId berstatus Resolved/Archived. Lewati.',
+        );
+        return false;
+      }
+    }
+
+    _pendingAutoAssignRooms.add(roomId);
+    try {
+      // 2. Dapatkan identitas autentikasi agen yang sedang login
+      final agentInfo = await getLoggedInAgentInfo();
+      if (agentInfo == null ||
+          agentInfo['userId'] == null ||
+          agentInfo['userId']!.isEmpty) {
+        debugPrint(
+          'ChatProvider: ⚠️ [AutoAssign] Identitas agent login tidak ditemukan, batalkan auto-assign.',
+        );
+        return false;
+      }
+
+      final agentId = agentInfo['userId']!;
+      final agentName = agentInfo['userName'] ?? 'Agent';
+
+      debugPrint(
+        'ChatProvider: 🚀 [AutoAssign] Menugaskan room $roomId ke $agentName (UserId: $agentId)...',
+      );
+
+      // 3. Jalankan assignAgent yang akan mengupdate backend, cache lokal, dan UI state
+      final success = await assignAgent(
+        roomId,
+        agentId,
+        agentName,
+        chId: chId.isNotEmpty ? chId : (targetChat?.chId ?? ''),
+        ctId: ctId.isNotEmpty ? ctId : (targetChat?.contactId ?? ''),
+      );
+
+      if (success) {
+        debugPrint(
+          'ChatProvider: ✅ [AutoAssign] Sukses auto-assign room $roomId ke $agentName!',
+        );
+      } else {
+        debugPrint(
+          'ChatProvider: ❌ [AutoAssign] Gagal auto-assign room $roomId.',
+        );
+      }
+      return success;
+    } catch (e) {
+      debugPrint('ChatProvider: ❌ [AutoAssign] Exception: $e');
+      return false;
+    } finally {
+      _pendingAutoAssignRooms.remove(roomId);
+    }
+  }
+
   Future<bool> assignAgent(
     String contactId,
     String agentId,
@@ -4770,6 +7806,10 @@ class ChatProvider with ChangeNotifier {
   }) async {
     _detailRoomCache.remove(contactId);
     _savedAgentNames[contactId] = agentName;
+    final cleanNumeric = contactId.replaceAll(RegExp(r'[^0-9]'), '');
+    if (cleanNumeric.isNotEmpty) {
+      _savedAgentNames[cleanNumeric] = agentName;
+    }
     _saveSavedAgentNames();
 
     final response = await _chatService.addAgentToConversation(
@@ -4780,15 +7820,8 @@ class ChatProvider with ChangeNotifier {
       ctId: ctId,
     );
     if (!response.isError) {
-      // Update local state immediately
-      final index = _chats.indexWhere((c) => c.id == contactId);
-      if (index != -1) {
-        _chats[index] = _chats[index].copyWith(
-          agentName: agentName,
-          status: 'Assigned',
-        );
-        notifyListeners();
-      }
+      // Update local state immediately di _chats dan _allMasterChats
+      updateChatStatus(contactId, 'Assigned', agentName: agentName);
       return true;
     }
     _error = response.error;
@@ -4801,16 +7834,13 @@ class ChatProvider with ChangeNotifier {
     // agent di memori/disk, lalu update state chat menjadi Unassigned seketika.
     _detailRoomCache.remove(contactId);
     _savedAgentNames[contactId] = "";
+    final cleanNumeric = contactId.replaceAll(RegExp(r'[^0-9]'), '');
+    if (cleanNumeric.isNotEmpty) {
+      _savedAgentNames[cleanNumeric] = "";
+    }
     _saveSavedAgentNames();
 
-    final index = _chats.indexWhere((c) => c.id == contactId);
-    if (index != -1) {
-      _chats[index] = _chats[index].copyWith(
-        agentName: "",
-        status: 'Unassigned',
-      );
-      notifyListeners();
-    }
+    updateChatStatus(contactId, 'Unassigned', agentName: '');
 
     // Panggil API untuk menghapus agent di server (berjalan async, hasilnya
     // tidak memblokir UI karena perubahan lokal sudah diterapkan di atas).
@@ -4851,14 +7881,45 @@ class ChatProvider with ChangeNotifier {
     return _cachedChannelsResponse!;
   }
 
-  Future<ApiResponse<List<Map<String, dynamic>>>> getContactsResponse() async {
-    if (_cachedContactsResponse != null) return _cachedContactsResponse!;
-    _cachedContactsResponse = await _chatService.getContacts();
+  Future<ApiResponse<List<Map<String, dynamic>>>> getContactsResponse({
+    bool forceRefresh = false,
+  }) async {
+    if (!forceRefresh && _cachedContactsResponse != null) {
+      return _cachedContactsResponse!;
+    }
+    final res = await _chatService.getContacts();
+    if (!res.isError && res.data != null) {
+      // Pertahankan kontak lokal yang baru ditambahkan jika belum masuk ke server list
+      if (_cachedContactsResponse?.data != null &&
+          _cachedContactsResponse!.data!.isNotEmpty) {
+        final serverIds = res.data!
+            .map((c) => (c['Id'] ?? c['id'])?.toString())
+            .where((id) => id != null && id.isNotEmpty)
+            .toSet();
+        final localOnly = _cachedContactsResponse!.data!.where((c) {
+          final id = (c['Id'] ?? c['id'])?.toString();
+          return id != null && !serverIds.contains(id);
+        }).toList();
+        if (localOnly.isNotEmpty) {
+          res.data!.insertAll(0, localOnly);
+        }
+      }
+      _cachedContactsResponse = res;
+      _lastDirectorySyncSuccessAt = DateTime.now();
+      _applyDirectoryContactNamesToChats();
+    } else if (_cachedContactsResponse != null) {
+      return _cachedContactsResponse!;
+    } else {
+      _cachedContactsResponse = res;
+    }
     return _cachedContactsResponse!;
   }
 
-  Future<ApiResponse<List<Map<String, dynamic>>>> getGroupsResponse() async {
-    if (_cachedGroupsResponse != null) return _cachedGroupsResponse!;
+  Future<ApiResponse<List<Map<String, dynamic>>>> getGroupsResponse({
+    bool forceRefresh = false,
+  }) async {
+    if (!forceRefresh && _cachedGroupsResponse != null)
+      return _cachedGroupsResponse!;
     _cachedGroupsResponse = await _chatService.getGroups();
     return _cachedGroupsResponse!;
   }
@@ -4931,13 +7992,20 @@ class ChatProvider with ChangeNotifier {
     return _cachedAccountsResponse!;
   }
 
-  Future<ApiResponse<List<Map<String, dynamic>>>> getLinksResponse() async {
-    if (_cachedLinksResponse != null) return _cachedLinksResponse!;
-    _cachedLinksResponse = await _chatService.getLinks();
-
-    // Build cache biasa juga
-    if (!_cachedLinksResponse!.isError && _cachedLinksResponse!.data != null) {
-      _cachedLinks = _cachedLinksResponse!.data;
+  Future<ApiResponse<List<Map<String, dynamic>>>> getLinksResponse({
+    bool forceRefresh = false,
+  }) async {
+    if (!forceRefresh && _cachedLinksResponse != null) {
+      return _cachedLinksResponse!;
+    }
+    final res = await _chatService.getLinks();
+    if (!res.isError && res.data != null) {
+      _cachedLinksResponse = res;
+      _cachedLinks = res.data;
+      _lastDirectorySyncSuccessAt = DateTime.now();
+      _applyDirectoryContactNamesToChats();
+    } else if (_cachedLinksResponse == null) {
+      _cachedLinksResponse = res;
     }
 
     return _cachedLinksResponse!;
@@ -4949,11 +8017,29 @@ class ChatProvider with ChangeNotifier {
     if (_cachedFunnels != null && !forceRefresh) return _cachedFunnels;
     final response = await _chatService.getFunnels();
     if (!response.isError && response.data != null) {
-      _cachedFunnels = response.data;
+      final serverFunnels = List<Map<String, dynamic>>.from(response.data!);
+      // Gabungkan dengan funnel lokal yang baru dibuat agar tidak hilang jika server response belum ter-update
+      if (_cachedFunnels != null) {
+        for (final local in _cachedFunnels!) {
+          final localId = local['Id']?.toString() ?? '';
+          final localName = (local['Name'] ?? local['Nm'])?.toString() ?? '';
+          final exists = serverFunnels.any(
+            (sf) =>
+                sf['Id']?.toString() == localId ||
+                (sf['Name'] ?? sf['Nm'])?.toString().toLowerCase() ==
+                    localName.toLowerCase(),
+          );
+          if (!exists && localId.isNotEmpty && localName.isNotEmpty) {
+            serverFunnels.add(local);
+          }
+        }
+      }
+      _cachedFunnels = serverFunnels;
+      notifyListeners();
       return _cachedFunnels;
     }
     _error = response.error;
-    return null;
+    return _cachedFunnels;
   }
 
   /// Tambahkan method helper untuk mendaftarkan funnel baru ke cache provider
@@ -4962,7 +8048,10 @@ class ChatProvider with ChangeNotifier {
       _cachedFunnels = [];
     }
     final exists = _cachedFunnels!.any(
-      (f) => f['Id']?.toString() == id || f['Name'] == name,
+      (f) =>
+          f['Id']?.toString() == id ||
+          (f['Name'] ?? f['Nm'])?.toString().toLowerCase() ==
+              name.toLowerCase(),
     );
     if (!exists) {
       _cachedFunnels!.add({'Id': id, 'Name': name, 'Nm': name});
@@ -5014,10 +8103,141 @@ class ChatProvider with ChangeNotifier {
         }
       }
       debugPrint('ChatProvider: _chIdToChannelCode = $_chIdToChannelCode');
+      notifyListeners();
       return _cachedAccounts;
     }
     debugPrint('ChatProvider: getCachedAccounts soft-fail: ${response.error}');
     return null;
+  }
+
+  /// Mencocokkan percakapan (ChatModel) ke akun yang sesuai dari API Account/List
+  Map<String, dynamic>? getAccountForChat(ChatModel chat) {
+    final accounts = _cachedAccounts ?? _chatService.cachedAccounts;
+    if (accounts == null || accounts.isEmpty) return null;
+
+    final rawAccountId = chat.accountId.trim();
+    if (rawAccountId.isNotEmpty &&
+        rawAccountId != '0' &&
+        rawAccountId != 'null') {
+      final matchById = accounts.where((acc) {
+        final id = (acc['Id'] ?? acc['id'] ?? acc['AccountId'] ?? acc['acc_id'])
+            ?.toString()
+            .trim();
+        return id != null && id.isNotEmpty && id == rawAccountId;
+      }).firstOrNull;
+      if (matchById != null) return matchById;
+    }
+
+    final cleanChName = chat.channelName.trim().toLowerCase();
+    if (cleanChName.isNotEmpty && cleanChName != 'not found') {
+      final matchByName = accounts.where((acc) {
+        final candidates = [
+          acc['Name'],
+          acc['Nm'],
+          acc['AccountName'],
+          acc['account_name'],
+          acc['Account'],
+          acc['Username'],
+          acc['DisplayName'],
+          acc['Phone'],
+          acc['PhoneNumber'],
+        ];
+        for (final cand in candidates) {
+          final s = cand?.toString().trim().toLowerCase();
+          if (s != null && s.isNotEmpty && s == cleanChName) return true;
+        }
+        return false;
+      }).firstOrNull;
+      if (matchByName != null) return matchByName;
+    }
+
+    final cleanChId = chat.chId.trim();
+    if (cleanChId.isNotEmpty && cleanChId != '0' && cleanChId != 'null') {
+      final matchingByChannel = accounts.where((acc) {
+        final ch = (acc['Channel'] ?? acc['ChId'] ?? acc['channel'])
+            ?.toString()
+            .trim();
+        return ch != null && ch == cleanChId;
+      }).toList();
+      if (matchingByChannel.length == 1) {
+        return matchingByChannel.first;
+      }
+    }
+
+    if (accounts.length == 1) {
+      return accounts.first;
+    }
+
+    return null;
+  }
+
+  /// Mengecek apakah teks NoteCondition mengindikasikan akun terhubung (connected).
+  /// Pengecekan case-insensitive dan mendeteksi kondisi diskoneksi (disconnect / not connected).
+  static bool checkNoteConditionIsConnected(String? noteCondition) {
+    if (noteCondition == null) return false;
+    final note = noteCondition.trim().toLowerCase();
+    if (note.isEmpty) return false;
+    // Jika mengandung kata pemutus seperti 'disconnect' atau 'not connect' -> tidak connected
+    if (note.contains('disconnect') ||
+        note.contains('not connect') ||
+        note.contains('unconnect')) {
+      return false;
+    }
+    return note.contains('connected');
+  }
+
+  /// Mengambil nilai NoteCondition akun untuk sebuah percakapan (ChatModel).
+  String? getAccountNoteCondition(ChatModel chat) {
+    if (chat.accountNoteCondition != null &&
+        chat.accountNoteCondition!.isNotEmpty) {
+      return chat.accountNoteCondition;
+    }
+    final acc = getAccountForChat(chat);
+    if (acc == null) return null;
+    final note =
+        acc['NoteCondition'] ??
+        acc['noteCondition'] ??
+        acc['Note_Condition'] ??
+        acc['note_condition'];
+    return note?.toString();
+  }
+
+  /// Menentukan apakah akun percakapan berstatus connected berdasarkan kolom NoteCondition API Account/List.
+  /// - Jika NoteCondition mengandung 'connected' (case-insensitive) -> true (warna normal)
+  /// - Jika NoteCondition tidak mengandung 'connected' -> false (warna merah)
+  /// - Jika data akun belum tersedia / sedang dimuat -> true (tampilan aman / normal)
+  bool isAccountConnected(ChatModel chat) {
+    // 1. Cek langsung jika ChatModel sudah memiliki noteCondition dari API Chatrooms/List
+    if (chat.accountNoteCondition != null &&
+        chat.accountNoteCondition!.isNotEmpty) {
+      return checkNoteConditionIsConnected(chat.accountNoteCondition);
+    }
+
+    // 2. Cek via cached accounts dari Account/List API
+    final accounts = _cachedAccounts ?? _chatService.cachedAccounts;
+    // Aturan 5: Jika data akun belum tersedia atau proses pemuatan masih berlangsung,
+    // pertahankan tampilan sementara yang aman (normal)
+    if (accounts == null || accounts.isEmpty) {
+      return true;
+    }
+
+    final acc = getAccountForChat(chat);
+    // Jika tidak dapat dicocokkan ke akun spesifik mana pun, tetap tampilkan normal (aman)
+    if (acc == null) {
+      return true;
+    }
+
+    final note =
+        acc['NoteCondition'] ??
+        acc['noteCondition'] ??
+        acc['Note_Condition'] ??
+        acc['note_condition'];
+
+    if (note == null || note.toString().trim().isEmpty) {
+      return false;
+    }
+
+    return checkNoteConditionIsConnected(note.toString());
   }
 
   /// Resolves ChId → Channel Code menggunakan [_chIdToChannelCode].
@@ -5051,6 +8271,8 @@ class ChatProvider with ChangeNotifier {
     final response = await _chatService.getLinks();
     if (!response.isError && response.data != null) {
       _cachedLinks = response.data;
+      _lastDirectorySyncSuccessAt = DateTime.now();
+      _applyDirectoryContactNamesToChats();
       return _cachedLinks;
     }
     // Soft-fail: links bersifat opsional untuk filtering, jangan propagate error
@@ -5079,8 +8301,9 @@ class ChatProvider with ChangeNotifier {
     }
   }
 
-  /// Memperbarui State Chat di memori agar sinkron dengan yang ada di DetailPage
+  ///Memperbarui State Chat di memori agar sinkron dengan yang ada di DetailPage
   void updateLocalChat(ChatModel updatedChat) {
+    bool changed = false;
     final index = _chats.indexWhere(
       (c) =>
           c.id == updatedChat.id ||
@@ -5088,6 +8311,18 @@ class ChatProvider with ChangeNotifier {
     );
     if (index != -1) {
       _chats[index] = updatedChat;
+      changed = true;
+    }
+    final masterIndex = _allMasterChats.indexWhere(
+      (c) =>
+          c.id == updatedChat.id ||
+          (c.id.isEmpty && c.contactId == updatedChat.contactId),
+    );
+    if (masterIndex != -1) {
+      _allMasterChats[masterIndex] = updatedChat;
+      changed = true;
+    }
+    if (changed) {
       notifyListeners();
     }
   }
@@ -5111,6 +8346,154 @@ class ChatProvider with ChangeNotifier {
       orElse: () => <String, dynamic>{},
     );
     return matched['Name']?.toString() ?? matched['Nm']?.toString();
+  }
+
+  /// Mencari percakapan aktif yang BELUM selesai (belum Resolved) untuk kontak / link / grup / nomor tertentu.
+  /// Digunakan pada fitur Tambah Percakapan Baru agar tidak membuat ruang duplikat
+  /// dan langsung menggunakan serta membuka percakapan sebelumnya jika belum resolved.
+  ChatModel? findExistingUnresolvedChat({
+    String? contactId,
+    String? linkId,
+    String? phone,
+    String? senderName,
+    String? groupId,
+    String? groupName,
+    bool isGroup = false,
+    String? channelId,
+    String? accountId,
+  }) {
+    // Kumpulkan seluruh data percakapan dari _chats dan _allMasterChats
+    final Set<String> seenIds = {};
+    final List<ChatModel> candidatePool = [];
+    for (final c in [..._chats, ..._allMasterChats]) {
+      if (c.id.isNotEmpty && seenIds.add(c.id)) {
+        candidatePool.add(c);
+      }
+    }
+
+    // Normalisasi input
+    final cleanContactId = contactId?.trim();
+    final cleanLinkId = linkId?.trim();
+    final cleanPhone = phone != null ? _normalizePhoneDigits(phone) : null;
+    final cleanSenderName = senderName?.toLowerCase().trim();
+    final cleanGroupId = groupId?.trim();
+    final cleanGroupName = groupName?.toLowerCase().trim();
+    final cleanChId = channelId?.trim();
+    final cleanAccId = accountId?.trim();
+
+    ChatModel? bestMatch;
+    int bestScore = 0;
+
+    for (final c in candidatePool) {
+      if (c.isArchived) continue;
+
+      // Cek apakah chat sudah berstatus Resolved / Selesai
+      final statusLower = c.status.toLowerCase().trim();
+      final isResolved =
+          statusLower == 'resolved' ||
+          c.status == '3' ||
+          statusLower == 'selesai';
+      if (isResolved) continue; // HANYA gunakan percakapan yang BELUM resolved!
+
+      if (isGroup) {
+        if (!c.isGroup) continue;
+        bool grpMatch = false;
+        if (cleanGroupId != null &&
+            cleanGroupId.isNotEmpty &&
+            cleanGroupId != '0') {
+          if (c.groupId == cleanGroupId || c.id == cleanGroupId) {
+            grpMatch = true;
+          }
+        }
+        if (!grpMatch && cleanGroupName != null && cleanGroupName.isNotEmpty) {
+          if (c.groupName.toLowerCase().trim() == cleanGroupName ||
+              c.sender.toLowerCase().trim() == cleanGroupName) {
+            grpMatch = true;
+          }
+        }
+        if (grpMatch) {
+          int score = 20;
+          if (cleanChId != null &&
+              cleanChId.isNotEmpty &&
+              c.chId == cleanChId) {
+            score += 5;
+          }
+          if (cleanAccId != null &&
+              cleanAccId.isNotEmpty &&
+              cleanAccId != '0' &&
+              c.accountId == cleanAccId) {
+            score += 5;
+          }
+          if (score > bestScore) {
+            bestScore = score;
+            bestMatch = c;
+          }
+        }
+      } else {
+        if (c.isGroup) continue;
+
+        int score = 0;
+
+        // 1. Pencocokan Link ID
+        if (cleanLinkId != null &&
+            cleanLinkId.isNotEmpty &&
+            cleanLinkId != '0') {
+          if (c.link == cleanLinkId) {
+            score += 50;
+          }
+        }
+
+        // 2. Pencocokan Contact ID (CtId / CtRealId)
+        if (cleanContactId != null &&
+            cleanContactId.isNotEmpty &&
+            cleanContactId != '0') {
+          if (c.contactId == cleanContactId || c.ctRealId == cleanContactId) {
+            score += 40;
+          }
+        }
+
+        // 3. Pencocokan Nomor Telepon / IDEXT (dinormalisasi 08... <-> 628...)
+        if (cleanPhone != null && cleanPhone.isNotEmpty) {
+          final cPhone = _normalizePhoneDigits(c.ctRealId);
+          final cIdExt = _normalizePhoneDigits(c.idExt);
+          final cCtId = _normalizePhoneDigits(c.contactId);
+          if ((cPhone.isNotEmpty && cPhone == cleanPhone) ||
+              (cIdExt.isNotEmpty && cIdExt == cleanPhone) ||
+              (cCtId.isNotEmpty && cCtId == cleanPhone)) {
+            score += 30;
+          }
+        }
+
+        // 4. Pencocokan Nama Pengirim / Kontak
+        if (cleanSenderName != null && cleanSenderName.isNotEmpty) {
+          if (c.sender.toLowerCase().trim() == cleanSenderName) {
+            score += 15;
+          }
+        }
+
+        if (score > 0) {
+          // Bonus jika Channel dan Akun juga sesuai
+          if (cleanChId != null &&
+              cleanChId.isNotEmpty &&
+              c.chId == cleanChId) {
+            score += 5;
+          }
+          if (cleanAccId != null &&
+              cleanAccId.isNotEmpty &&
+              cleanAccId != '0' &&
+              c.accountId == cleanAccId) {
+            score += 5;
+          }
+
+          if (score > bestScore) {
+            bestScore = score;
+            bestMatch = c;
+          }
+        }
+      }
+    }
+
+    return bestMatch;
   }
 
   @override

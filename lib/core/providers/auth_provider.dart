@@ -11,6 +11,9 @@ import '../services/auth_service.dart';
 import '../model/api_response.dart';
 import '../model/login_request.dart';
 import '../services/api_client.dart';
+import '../services/chat_service.dart';
+import '../services/signalr_service.dart';
+import '../services/background_service_manager.dart';
 import '../app_config.dart';
 import '../utils/globals.dart';
 import '../utils/app_routes.dart';
@@ -22,6 +25,8 @@ import '../utils/app_routes.dart';
 // FUNGSI: Mengelola state login, logout, penyimpanan token, dan sesi pengguna
 // =====================================================================
 class AuthProvider with ChangeNotifier {
+  static VoidCallback? onLogout;
+
   String? _currentUser;
   bool _isLoading = true;
   bool _isAuthenticating = false;
@@ -191,10 +196,12 @@ class AuthProvider with ChangeNotifier {
         // Simpan token di secure storage & SharedPreferences (sebagai fallback di OS tertentu)
         try {
           await _secureStorage.write(key: _secureTokenKey, value: response.data!);
+          await _secureStorage.write(key: AppConfig.tokenKey, value: response.data!);
         } catch (e) {
           debugPrint('AuthProvider: SecureStorage write token error: $e');
         }
         await prefs.setString(_secureTokenKey, response.data!);
+        await prefs.setString(AppConfig.tokenKey, response.data!);
         
         // Simpan credentials untuk auto re-login saat token expired
         try {
@@ -209,6 +216,13 @@ class AuthProvider with ChangeNotifier {
         
         _currentUser = email;
         _token = response.data;
+        ApiClient().setToken(_token);
+
+        try {
+          await BackgroundServiceManager.updateToken(_token!);
+        } catch (e) {
+          debugPrint('AuthProvider: Background service token update error: $e');
+        }
         
         _isAuthenticating = false;
         notifyListeners();
@@ -293,21 +307,35 @@ class AuthProvider with ChangeNotifier {
     }
     await prefs.remove(_userEmailKey);
     
-    // Hapus token dari secure storage & fallback
+    // Hapus token dan data sesi dari secure storage & fallback
     try {
       await _secureStorage.delete(key: _secureTokenKey);
+      await _secureStorage.delete(key: AppConfig.tokenKey);
+      await _secureStorage.delete(key: AppConfig.lastPasswordKey);
+      await _secureStorage.delete(key: 'tenant_id');
+      await _secureStorage.delete(key: 'tenantId');
     } catch (e) {
-      debugPrint('AuthProvider: SecureStorage delete token error in logout: $e');
+      debugPrint('AuthProvider: SecureStorage delete error in logout: $e');
     }
     await prefs.remove(_secureTokenKey);
-    
-    // JANGAN hapus last_username & last_password saat logout
-    // agar user bisa auto re-login saat buka app lagi
-    // (credentials dihapus hanya jika user ganti akun)
+    await prefs.remove(AppConfig.tokenKey);
+    await prefs.remove(AppConfig.lastPasswordKey);
+    await prefs.remove(AppConfig.userDataKey);
+    await prefs.remove('tenant_id');
+    await prefs.remove('tenantId');
     
     _currentUser = null;
     _token = null;
     ApiClient().setToken(null);
+    ChatService.clearCaches();
+    await SignalRService().disconnectAndReset();
+
+    try {
+      onLogout?.call();
+    } catch (e) {
+      debugPrint('AuthProvider: onLogout callback error: $e');
+    }
+
     notifyListeners();
 
     // Arahkan kembali ke layar login secara otomatis

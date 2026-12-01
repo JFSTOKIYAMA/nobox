@@ -1,6 +1,14 @@
 import 'dart:async';
+import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:video_player/video_player.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:dio/dio.dart';
+import 'package:path_provider/path_provider.dart';
+import '../../../core/app_config.dart';
+import '../../../core/services/api_client.dart';
+import '../../../core/services/share_service.dart';
 
 // =====================================================================
 // FITUR: Pemutar Video Layar Penuh
@@ -13,6 +21,52 @@ class VideoPlayerScreen extends StatefulWidget {
   final String? caption;
 
   const VideoPlayerScreen({super.key, required this.videoUrl, this.caption});
+
+  static final Map<String, String> _knownLocalVideos = {};
+
+  /// Daftarkan mapping dari nama file / remote url ke path file lokal di perangkat
+  static void registerLocalVideo(String key, String localPath) {
+    if (key.trim().isEmpty || localPath.trim().isEmpty) return;
+    _knownLocalVideos[key.trim()] = localPath.trim();
+    final clean = key.split('?').first.split('/').last.trim();
+    if (clean.isNotEmpty) {
+      _knownLocalVideos[clean] = localPath.trim();
+    }
+  }
+
+  /// Cari path file lokal yang masih ada di perangkat berdasarkan url atau nama file
+  static String? findLocalVideo(String? urlOrName) {
+    if (urlOrName == null) return null;
+    final raw = urlOrName.trim();
+    if (raw.isEmpty) return null;
+
+    // Check direct file path or file:// uri
+    final sanitizedPath = raw.startsWith('file://') ? raw.substring(7) : raw;
+    if (!sanitizedPath.startsWith('http://') && !sanitizedPath.startsWith('https://')) {
+      final directFile = File(sanitizedPath);
+      if (directFile.existsSync() && directFile.lengthSync() > 0) {
+        return directFile.path;
+      }
+    }
+
+    // Check registered map directly
+    if (_knownLocalVideos.containsKey(raw)) {
+      final p = _knownLocalVideos[raw]!;
+      if (File(p).existsSync() && File(p).lengthSync() > 0) {
+        return p;
+      }
+    }
+
+    // Check registered map by clean filename
+    final clean = raw.split('?').first.split('/').last.trim();
+    if (clean.isNotEmpty && _knownLocalVideos.containsKey(clean)) {
+      final p = _knownLocalVideos[clean]!;
+      if (File(p).existsSync() && File(p).lengthSync() > 0) {
+        return p;
+      }
+    }
+    return null;
+  }
 
   @override
   State<VideoPlayerScreen> createState() => _VideoPlayerScreenState();
@@ -54,11 +108,226 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
 
   Future<void> _initializePlayer() async {
     try {
-      _controller = VideoPlayerController.networkUrl(
-        Uri.parse(widget.videoUrl),
+      final raw = widget.videoUrl.trim();
+      if (raw.isEmpty) {
+        if (mounted) setState(() => _hasError = true);
+        return;
+      }
+
+      // 0. Cek registri lokal apakah URL atau nama file ini merujuk ke file lokal yang valid
+      final knownLocal = VideoPlayerScreen.findLocalVideo(raw);
+      if (knownLocal != null) {
+        final localFile = File(knownLocal);
+        if (localFile.existsSync() && localFile.lengthSync() > 0) {
+          _controller = VideoPlayerController.file(localFile);
+          await _controller.initialize();
+          if (!mounted) return;
+          setState(() {
+            _isInitialized = true;
+            _totalDuration = _controller.value.duration;
+          });
+          _controller.play();
+          _startProgressTimer();
+          _startHideTimer();
+          _controller.addListener(_onPlayerUpdate);
+          return;
+        }
+      }
+
+      // 1. Cek apakah path adalah file lokal di perangkat yang sudah ada
+      final sanitizedLocal = raw.startsWith('file://') ? raw.substring(7) : raw;
+      final isLocalPath = !sanitizedLocal.startsWith('http://') && !sanitizedLocal.startsWith('https://');
+      if (isLocalPath) {
+        final localFile = File(sanitizedLocal);
+        if (localFile.existsSync() && localFile.lengthSync() > 0) {
+          _controller = VideoPlayerController.file(localFile);
+          await _controller.initialize();
+          if (!mounted) return;
+          setState(() {
+            _isInitialized = true;
+            _totalDuration = _controller.value.duration;
+          });
+          _controller.play();
+          _startProgressTimer();
+          _startHideTimer();
+          _controller.addListener(_onPlayerUpdate);
+          return;
+        }
+      }
+
+      // 2. Normalisasi URL remote
+      String effectiveUrl = raw.replaceAll('\\', '/');
+      if (effectiveUrl.startsWith('//')) {
+        effectiveUrl = 'https:$effectiveUrl';
+      } else if (effectiveUrl.toLowerCase().startsWith('http://') &&
+          RegExp(r'^http://([a-z0-9-]+\.)*nobox\.ai/', caseSensitive: false)
+              .hasMatch(effectiveUrl)) {
+        effectiveUrl = 'https://${effectiveUrl.substring(7)}';
+      } else if (!effectiveUrl.startsWith('http://') &&
+          !effectiveUrl.startsWith('https://')) {
+        if (effectiveUrl.startsWith('~/')) {
+          effectiveUrl = effectiveUrl.substring(2);
+        }
+        final cleanPath = effectiveUrl.startsWith('/')
+            ? effectiveUrl.substring(1)
+            : effectiveUrl;
+        if (cleanPath.toLowerCase().startsWith('id.nobox.ai/')) {
+          effectiveUrl = 'https://$cleanPath';
+        } else if (cleanPath.toLowerCase().startsWith('upload/')) {
+          effectiveUrl = 'https://id.nobox.ai/$cleanPath';
+        } else {
+          effectiveUrl = 'https://id.nobox.ai/upload/$cleanPath';
+        }
+      }
+      while (effectiveUrl.contains('/upload/upload/')) {
+        effectiveUrl = effectiveUrl.replaceAll('/upload/upload/', '/upload/');
+      }
+
+      // 3. Cek apakah file sudah pernah di-cache di direktori temporary
+      final tempDir = await getTemporaryDirectory();
+      final cleanUrl = effectiveUrl.split('?').first;
+      final fileName = cleanUrl.split('/').last;
+      final safeFileName = fileName.isNotEmpty ? fileName : 'video_${DateTime.now().millisecondsSinceEpoch}.mp4';
+
+      final candidateLocalPaths = [
+        '${tempDir.path}/video_cache_$safeFileName',
+        '${tempDir.path}/video_cache_$fileName',
+        '${tempDir.path}/$safeFileName',
+        '${tempDir.path}/$fileName',
+      ];
+
+      File? foundLocalCached;
+      for (final p in candidateLocalPaths) {
+        final f = File(p);
+        if (f.existsSync() && f.lengthSync() > 0) {
+          foundLocalCached = f;
+          break;
+        }
+      }
+
+      if (foundLocalCached != null) {
+        try {
+          _controller = VideoPlayerController.file(foundLocalCached);
+          await _controller.initialize();
+          if (!mounted) return;
+          setState(() {
+            _isInitialized = true;
+            _totalDuration = _controller.value.duration;
+          });
+          _controller.play();
+          _startProgressTimer();
+          _startHideTimer();
+          _controller.addListener(_onPlayerUpdate);
+          return;
+        } catch (e) {
+          debugPrint('Video Player: Cache file corrupted, will re-download: $e');
+          try { foundLocalCached.deleteSync(); } catch (_) {}
+        }
+      }
+
+      final cachedPath = '${tempDir.path}/video_cache_$safeFileName';
+      final cachedFile = File(cachedPath);
+
+      // 4. Download video ke local cache menggunakan Dio
+      // Mengatasi masalah streaming ExoPlayer (MOOV atom at end, HTTP 206 partial header, SSL, dsb.)
+      String? token = ApiClient().token;
+      if (token == null || token.isEmpty) {
+        const storage = FlutterSecureStorage();
+        token = await storage.read(key: AppConfig.tokenKey) ??
+            await storage.read(key: 'auth_token');
+      }
+
+      final List<String> candidateUrls = [effectiveUrl];
+      if (effectiveUrl.contains('/upload/temporary/')) {
+        candidateUrls.add(effectiveUrl.replaceAll('/upload/temporary/', '/upload/'));
+      } else if (effectiveUrl.contains('/upload/')) {
+        candidateUrls.add(effectiveUrl.replaceAll('/upload/', '/upload/temporary/'));
+      }
+
+      final downloadDio = Dio(
+        BaseOptions(
+          connectTimeout: const Duration(seconds: 15),
+          receiveTimeout: const Duration(seconds: 45),
+        ),
       );
 
-      await _controller.initialize();
+      bool isValidMediaResponse(Response resp, File file) {
+        if (resp.statusCode != 200 || !file.existsSync() || file.lengthSync() < 256) {
+          return false;
+        }
+        final ct = (resp.headers.value('content-type') ?? '').toLowerCase();
+        if (ct.contains('text/html') || ct.contains('application/json')) {
+          return false;
+        }
+        return true;
+      }
+
+      bool downloadSuccess = false;
+      for (final candidateUrl in candidateUrls) {
+        // Coba dengan header auth
+        try {
+          final headers = <String, dynamic>{
+            'Accept': '*/*',
+            if (token != null && token.isNotEmpty) 'Authorization': 'Bearer $token',
+          };
+          final resp = await downloadDio.download(
+            candidateUrl,
+            cachedPath,
+            options: Options(headers: headers),
+          );
+          if (isValidMediaResponse(resp, cachedFile)) {
+            downloadSuccess = true;
+            break;
+          }
+          try { if (cachedFile.existsSync()) cachedFile.deleteSync(); } catch (_) {}
+        } catch (dioErr) {
+          debugPrint('Video download candidate with auth error: $dioErr');
+          try { if (cachedFile.existsSync()) cachedFile.deleteSync(); } catch (_) {}
+        }
+
+        // Coba tanpa auth jika server melarang auth header
+        if (!downloadSuccess) {
+          try {
+            final resp = await downloadDio.download(
+              candidateUrl,
+              cachedPath,
+              options: Options(headers: {'Accept': '*/*'}),
+            );
+            if (isValidMediaResponse(resp, cachedFile)) {
+              downloadSuccess = true;
+              break;
+            }
+            try { if (cachedFile.existsSync()) cachedFile.deleteSync(); } catch (_) {}
+          } catch (dioErr2) {
+            debugPrint('Video download candidate without auth error: $dioErr2');
+            try { if (cachedFile.existsSync()) cachedFile.deleteSync(); } catch (_) {}
+          }
+        }
+      }
+
+      // 5. Inisialisasi controller dari file yang berhasil di-cache
+      if (downloadSuccess && cachedFile.existsSync() && cachedFile.lengthSync() > 0) {
+        _controller = VideoPlayerController.file(cachedFile);
+        await _controller.initialize();
+      } else {
+        // Fallback: Streaming langsung via network URL
+        final Map<String, String> headers = {
+          if (token != null && token.isNotEmpty) 'Authorization': 'Bearer $token',
+        };
+        try {
+          _controller = VideoPlayerController.networkUrl(
+            Uri.parse(effectiveUrl),
+            httpHeaders: headers,
+          );
+          await _controller.initialize();
+        } catch (netErr) {
+          debugPrint('Video Player: Network streaming fallback without headers...');
+          _controller = VideoPlayerController.networkUrl(
+            Uri.parse(effectiveUrl),
+          );
+          await _controller.initialize();
+        }
+      }
 
       if (!mounted) return;
 
@@ -70,7 +339,6 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
       _controller.play();
       _startProgressTimer();
       _startHideTimer();
-
       _controller.addListener(_onPlayerUpdate);
     } catch (e) {
       debugPrint('Video Player Initialization Error: $e');
@@ -137,6 +405,41 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
       if (_controller.value.isPlaying) {
         _startHideTimer();
       }
+    }
+  }
+
+  void _handleDownload() {
+    if (widget.videoUrl.trim().isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Video tidak tersedia untuk diunduh')),
+      );
+      return;
+    }
+    ShareService.downloadMedia(
+      context: context,
+      mediaSource: widget.videoUrl,
+      isImage: false,
+    );
+  }
+
+  Future<void> _handleShare() async {
+    if (widget.videoUrl.trim().isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Video tidak tersedia untuk dibagikan')),
+      );
+      return;
+    }
+    final localPath = await ShareService.getLocalFilePath(widget.videoUrl);
+    if (localPath != null && mounted) {
+      await ShareService.shareFile(
+        filePath: localPath,
+        text: widget.caption,
+        mimeType: 'video/mp4',
+      );
+    } else if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Gagal menyiapkan video untuk dibagikan')),
+      );
     }
   }
 
@@ -277,13 +580,24 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
                                 ),
                                 IconButton(
                                   icon: const Icon(
-                                    Icons.share,
+                                    Icons.file_download_outlined,
                                     color: Colors.white,
                                     size: 24,
                                   ),
-                                  onPressed: () {
-                                    // Share action placeholder
-                                  },
+                                  tooltip: 'Simpan ke Galeri',
+                                  onPressed: _handleDownload,
+                                ),
+                                IconButton(
+                                  icon: Transform.flip(
+                                    flipX: true,
+                                    child: const Icon(
+                                      Icons.reply,
+                                      color: Colors.white,
+                                      size: 24,
+                                    ),
+                                  ),
+                                  tooltip: 'Bagikan Video',
+                                  onPressed: _handleShare,
                                 ),
                               ],
                             ),

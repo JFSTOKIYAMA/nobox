@@ -19,6 +19,7 @@ import '../../../core/services/chat_service.dart';
 import '../../../core/utils/app_routes.dart';
 import '../../../core/model/filter_data_item.dart';
 import 'chat_detail_page.dart';
+import 'contact_info_page.dart';
 import 'archive_list_page.dart';
 import '../profile/profile_page.dart' as profile;
 import '../profile/user_profile_page.dart' as user_profile;
@@ -28,6 +29,9 @@ import '../../widgets/connection_status_banner.dart';
 import '../../widgets/authenticated_avatar.dart';
 import '../../widgets/channel_icon.dart';
 import '../../widgets/top_notification.dart';
+import '../../widgets/add_contact_dialog.dart';
+import '../../widgets/profile_photo_dialog.dart';
+import '../media/image_viewer_screen.dart';
 import '../../../core/utils/date_time_helper.dart';
 import '../../../core/utils/string_helper.dart';
 import '../../../core/providers/chat_settings_provider.dart';
@@ -63,6 +67,8 @@ class _ChatListPageState extends State<ChatListPage>
 
   // Debounce for search
   Timer? _debounce;
+  // Background safety-net polling jika event SignalR terlewat
+  Timer? _bgSyncTimer;
 
   @override
   void initState() {
@@ -71,7 +77,19 @@ class _ChatListPageState extends State<ChatListPage>
     _tabController.addListener(_onTabChanged);
     _scrollController.addListener(_onScroll);
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      context.read<ChatProvider>().fetchChats();
+      if (!mounted) return;
+      final chatProvider = context.read<ChatProvider>();
+      chatProvider.setActiveFilter(_tabs[_tabController.index]);
+      chatProvider.fetchChats();
+      chatProvider.getCachedAccounts();
+    });
+
+    _bgSyncTimer = Timer.periodic(const Duration(seconds: 3), (_) {
+      if (!mounted) return;
+      final chatProvider = context.read<ChatProvider>();
+      if (!chatProvider.isLoading && !chatProvider.isLoadingMore) {
+        chatProvider.refreshFirstPage(showLoading: false);
+      }
     });
   }
 
@@ -105,6 +123,7 @@ class _ChatListPageState extends State<ChatListPage>
   @override
   void dispose() {
     _debounce?.cancel();
+    _bgSyncTimer?.cancel();
     _tabController.removeListener(_onTabChanged);
     _tabController.dispose();
     _searchController.dispose();
@@ -457,6 +476,8 @@ class _ChatListPageState extends State<ChatListPage>
                                     const user_profile.UserProfilePage(),
                               ),
                             );
+                          } else if (value == 'add_contact') {
+                            _showAddContactDialog();
                           } else if (value == 'profile') {
                             Navigator.push(
                               context,
@@ -508,6 +529,25 @@ class _ChatListPageState extends State<ChatListPage>
                                 const SizedBox(width: 16),
                                 const Text(
                                   'User Profile',
+                                  style: TextStyle(fontSize: 16),
+                                ),
+                              ],
+                            ),
+                          ),
+                          PopupMenuItem(
+                            value: 'add_contact',
+                            child: Row(
+                              children: [
+                                Icon(
+                                  Icons.person_add_outlined,
+                                  size: 24,
+                                  color: isDark
+                                      ? Colors.white70
+                                      : Colors.black87,
+                                ),
+                                const SizedBox(width: 16),
+                                const Text(
+                                  'Add Contact',
                                   style: TextStyle(fontSize: 16),
                                 ),
                               ],
@@ -1029,33 +1069,30 @@ class _ChatListPageState extends State<ChatListPage>
                 contact['Telp'] ??
                 '')
             .toString();
-    final photo =
-        (contact['Photo'] ??
-                contact['Img'] ??
-                contact['AvatarUrl'] ??
-                contact['Picture'] ??
-                '')
-            .toString();
+    final photo = (contact['Photo'] ??
+            contact['photo'] ??
+            contact['CtImg'] ??
+            contact['Img'] ??
+            contact['img'] ??
+            contact['AvatarUrl'] ??
+            contact['avatar_url'] ??
+            contact['Avatar'] ??
+            contact['avatar'] ??
+            contact['Picture'] ??
+            contact['picture'] ??
+            contact['UserImage'] ??
+            contact['user_image'] ??
+            '')
+        .toString();
     final contactId = (contact['Id'] ?? contact['id'] ?? '').toString();
 
     return InkWell(
       onTap: () {
-        // Cek apakah kontak ini sudah memiliki obrolan aktif
-        final allChats = chatProvider.allChats;
-        ChatModel? existingChat;
-        for (final c in allChats) {
-          if (c.isArchived)
-            continue; // PENTING: Jangan pilih chat yang sudah diarsip!
-          final isSameId =
-              contactId.isNotEmpty &&
-              (c.contactId == contactId || c.ctRealId == contactId);
-          final isSameName =
-              name.trim().toLowerCase() == c.sender.trim().toLowerCase();
-          if (isSameId || isSameName) {
-            existingChat = c;
-            break;
-          }
-        }
+        // Cek apakah kontak ini sudah memiliki obrolan aktif yang belum resolved
+        final existingChat = chatProvider.findExistingUnresolvedChat(
+          contactId: contactId,
+          senderName: name,
+        );
 
         if (existingChat != null) {
           if (widget.onChatSelected != null) {
@@ -1064,7 +1101,7 @@ class _ChatListPageState extends State<ChatListPage>
             Navigator.push(
               context,
               MaterialPageRoute(
-                builder: (_) => ChatDetailPage(chat: existingChat!),
+                builder: (_) => ChatDetailPage(chat: existingChat),
               ),
             );
           }
@@ -1091,7 +1128,24 @@ class _ChatListPageState extends State<ChatListPage>
         ),
         child: Row(
           children: [
-            AuthenticatedAvatar(imageUrl: photo, size: 44, isGroup: false),
+            GestureDetector(
+              onTap: () {
+                final formatted = AuthenticatedAvatar.formatAvatarUrl(photo);
+                if (formatted.isNotEmpty) {
+                  Navigator.push(
+                    context,
+                    MaterialPageRoute(
+                      builder: (_) => ImageViewerScreen(
+                        imageUrl: formatted,
+                        title: name,
+                        isProfilePhoto: true,
+                      ),
+                    ),
+                  );
+                }
+              },
+              child: AuthenticatedAvatar(imageUrl: photo, size: 44, isGroup: false),
+            ),
             const SizedBox(width: 12),
             Expanded(
               child: Column(
@@ -1608,7 +1662,8 @@ class _ChatListPageState extends State<ChatListPage>
                       if (isChannelMatch) return true;
                     }
                   }
-                  return false;
+                  // Jika tidak ada LeadLink yang cocok, jangan langsung return false;
+                  // periksa juga root ct['Channel'] dan nomor telepon di bawah.
                 }
 
                 // Kontak tanpa LeadLinks: cek properti Channel di root bila ada
@@ -1622,7 +1677,12 @@ class _ChatListPageState extends State<ChatListPage>
                     ctChId.isNotEmpty &&
                     (ctChId == selectedChannelId ||
                         (channelPlatformId != null &&
-                            ctChId == channelPlatformId))) {
+                            ctChId == channelPlatformId) ||
+                        (isSelectedChannelWhatsApp &&
+                            (ctChId == '1' ||
+                                ctChId == '1557' ||
+                                ctChId == '1561')) ||
+                        (isSelectedChannelTelegram && ctChId == '2'))) {
                   return true;
                 }
 
@@ -1674,13 +1734,20 @@ class _ChatListPageState extends State<ChatListPage>
               'nm',
               'GroupName',
             ]);
-            final linkNames = _toUniqueNames(links, [
-              'Name',
-              'DisplayName',
-              'Nm',
-              'Title',
-              'LinkTmp',
-            ]);
+            final linkNames = links.map((l) {
+              final raw =
+                  (l['Name'] ?? l['DisplayName'] ?? l['Title'] ?? l['Nm'])
+                      ?.toString()
+                      .trim();
+              if (raw != null &&
+                  raw.isNotEmpty &&
+                  !raw.startsWith('http://') &&
+                  !raw.startsWith('https://')) {
+                return raw;
+              }
+              final id = l['Id']?.toString() ?? '';
+              return id.isNotEmpty ? 'Link #$id' : 'Data Link';
+            }).toList();
 
             final isDark = Theme.of(context).brightness == Brightness.dark;
             return Dialog(
@@ -2010,20 +2077,50 @@ class _ChatListPageState extends State<ChatListPage>
                             ),
                           )
                         else if (selectedTo == 'Link')
-                          buildDropdownRow(
-                            'Link',
-                            selectedLink,
-                            linkNames,
-                            (val) {
+                          if (linkNames.isEmpty)
+                            Container(
+                              width: double.infinity,
+                              padding: const EdgeInsets.all(12),
+                              decoration: BoxDecoration(
+                                color: isDark
+                                    ? const Color(0xFF263238)
+                                    : const Color(0xFFF0F4F8),
+                                borderRadius: BorderRadius.circular(8),
+                                border: Border.all(
+                                  color: isDark
+                                      ? Colors.grey[700]!
+                                      : const Color(0xFFCFD8DC),
+                                ),
+                              ),
+                              child: Row(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  const Icon(
+                                    Icons.info_outline,
+                                    color: Colors.blue,
+                                    size: 20,
+                                  ),
+                                  const SizedBox(width: 8),
+                                  Expanded(
+                                    child: Text(
+                                      'Tenant ini belum memiliki data Link terdaftar. Silakan pilih opsi Kontak atau Manual untuk membuat percakapan.',
+                                      style: TextStyle(
+                                        fontSize: 12,
+                                        color: isDark
+                                            ? Colors.grey[300]
+                                            : Colors.grey[800],
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            )
+                          else
+                            buildDropdownRow('Link', selectedLink, linkNames, (
+                              val,
+                            ) {
                               setDialogState(() => selectedLink = val);
-                            },
-                            enabled: selectedChannel != null,
-                            hintText: selectedChannel == null
-                                ? 'Select Channel first'
-                                : (linkNames.isEmpty
-                                      ? 'No links for this channel'
-                                      : '--select--'),
-                          ),
+                            }, hintText: '-- Pilih Data Link --'),
 
                         const SizedBox(height: 24),
 
@@ -2204,6 +2301,9 @@ class _ChatListPageState extends State<ChatListPage>
                                         int? groupId;
                                         String? groupName;
                                         bool isGroup = selectedChat == 'Group';
+                                        String? contactAvatarUrl;
+                                        String? selectedContactOriginalName;
+                                        String? contactPhoneFallback;
 
                                         if (isGroup) {
                                           if (selectedTo == 'Group' &&
@@ -2232,6 +2332,15 @@ class _ChatListPageState extends State<ChatListPage>
                                                           grp['Title'] ??
                                                           grp['Nm'])
                                                       ?.toString();
+                                              contactAvatarUrl =
+                                                  (grp['Photo'] ??
+                                                          grp['photo'] ??
+                                                          grp['GrpImg'] ??
+                                                          grp['GroupImg'] ??
+                                                          grp['Img'] ??
+                                                          grp['AvatarUrl'] ??
+                                                          grp['Picture'])
+                                                      ?.toString();
                                               receiver = rawGrpId;
                                               debugPrint(
                                                 'ChatList: Receiver (GroupId): $receiver, Parsed GrpId: $groupId, GroupName: $groupName',
@@ -2257,6 +2366,13 @@ class _ChatListPageState extends State<ChatListPage>
                                               );
                                               receiver =
                                                   rawLinkId ?? selectedLink;
+                                              contactAvatarUrl =
+                                                  (l['Photo'] ??
+                                                          l['photo'] ??
+                                                          l['Picture'] ??
+                                                          l['AvatarUrl'] ??
+                                                          l['Img'])
+                                                      ?.toString();
                                             }
                                           }
                                         } else {
@@ -2279,8 +2395,29 @@ class _ChatListPageState extends State<ChatListPage>
                                               contactId = int.tryParse(
                                                 receiver ?? '',
                                               );
+                                              selectedContactOriginalName =
+                                                  (contact['Name'] ??
+                                                          contact['FullName'] ??
+                                                          contact['Nm'] ??
+                                                          contact['DisplayName'])
+                                                      ?.toString();
+                                              contactAvatarUrl =
+                                                  (contact['Photo'] ??
+                                                          contact['photo'] ??
+                                                          contact['Picture'] ??
+                                                          contact['AvatarUrl'] ??
+                                                          contact['Img'])
+                                                      ?.toString();
+                                              contactPhoneFallback =
+                                                  (contact['Hp'] ??
+                                                          contact['Phone'] ??
+                                                          contact['Mobile'] ??
+                                                          contact['Telp'] ??
+                                                          contact['LinkTmp'] ??
+                                                          contact['ExtId'])
+                                                      ?.toString();
                                               debugPrint(
-                                                'ChatList: Receiver (Id): $receiver, Parsed CtId: $contactId',
+                                                'ChatList: Receiver (Id): $receiver, Parsed CtId: $contactId, FallbackPhone: $contactPhoneFallback',
                                               );
 
                                               // CARI LeadLink yang cocok dengan Channel (database/platfom) & Akun
@@ -2371,6 +2508,13 @@ class _ChatListPageState extends State<ChatListPage>
                                               );
                                               receiver =
                                                   rawLinkId ?? selectedLink;
+                                              contactAvatarUrl =
+                                                  (l['Photo'] ??
+                                                          l['photo'] ??
+                                                          l['Picture'] ??
+                                                          l['AvatarUrl'] ??
+                                                          l['Img'])
+                                                      ?.toString();
                                             }
                                           }
                                         }
@@ -2380,6 +2524,80 @@ class _ChatListPageState extends State<ChatListPage>
                                           showValidationToast(
                                             'Kolom Belum Lengkap!',
                                             'Silakan periksa kembali data ${isGroup ? "grup" : "penerima"} yang dipilih.',
+                                          );
+                                          return;
+                                        }
+
+                                        // CEK PERCAKAPAN SEBELUMNYA YANG BELUM RESOLVED:
+                                        // Jika percakapan belum resolved, tidak menambahkan lagi
+                                        // jadi masih menggunakan percakapan sebelumnya dan otomatis membukanya.
+                                        final cp = context.read<ChatProvider>();
+                                        final existingChat =
+                                            cp.findExistingUnresolvedChat(
+                                          contactId: isGroup
+                                              ? null
+                                              : (selectedTo == 'Link'
+                                                    ? null
+                                                    : contactId?.toString()),
+                                          linkId: linkId?.toString(),
+                                          phone: selectedTo == 'Manual'
+                                              ? manualInput
+                                              : (linkId == null
+                                                    ? contactPhoneFallback
+                                                    : null),
+                                          senderName: isGroup
+                                              ? null
+                                              : (selectedContactOriginalName ??
+                                                    selectedContact),
+                                          groupId: isGroup
+                                              ? (groupId?.toString() ??
+                                                    receiver)
+                                              : null,
+                                          groupName: isGroup
+                                              ? (groupName ??
+                                                    selectedGroup ??
+                                                    manualInput)
+                                              : null,
+                                          isGroup: isGroup,
+                                          channelId: channelIdInt > 0
+                                              ? channelIdInt.toString()
+                                              : null,
+                                          accountId: accountIdInt > 0
+                                              ? accountIdInt.toString()
+                                              : null,
+                                        );
+
+                                        if (existingChat != null) {
+                                          Navigator.pop(dialogContext);
+
+                                          if (_scrollController.hasClients) {
+                                            _scrollController.animateTo(
+                                              0,
+                                              duration: const Duration(
+                                                milliseconds: 300,
+                                              ),
+                                              curve: Curves.easeOut,
+                                            );
+                                          }
+
+                                          if (widget.onChatSelected != null) {
+                                            widget.onChatSelected!(
+                                              existingChat,
+                                            );
+                                          } else {
+                                            await Navigator.push(
+                                              context,
+                                              MaterialPageRoute(
+                                                builder: (_) =>
+                                                    ChatDetailPage(
+                                                  chat: existingChat,
+                                                ),
+                                              ),
+                                            );
+                                          }
+
+                                          unawaited(
+                                            cp.refreshFirstPage(),
                                           );
                                           return;
                                         }
@@ -2395,14 +2613,31 @@ class _ChatListPageState extends State<ChatListPage>
                                               channelId: channelIdInt,
                                               contactId: isGroup
                                                   ? null
-                                                  : contactId,
+                                                  : (selectedTo == 'Link'
+                                                        ? null
+                                                        : contactId),
                                               linkId: linkId,
                                               groupId: groupId,
                                               manualNumber:
                                                   selectedTo == 'Manual'
                                                   ? manualInput
-                                                  : null,
+                                                  : (linkId == null &&
+                                                            contactPhoneFallback !=
+                                                                null &&
+                                                            contactPhoneFallback
+                                                                .isNotEmpty
+                                                        ? contactPhoneFallback
+                                                        : null),
                                               isGroup: isGroup,
+                                              toType: selectedTo == 'Link'
+                                                  ? 2
+                                                  : (selectedTo == 'Manual' ||
+                                                            isGroup ||
+                                                            (selectedTo ==
+                                                                    'Contact' &&
+                                                                linkId == null)
+                                                        ? 3
+                                                        : 1),
                                             );
 
                                         if (!mounted) return;
@@ -2437,7 +2672,7 @@ class _ChatListPageState extends State<ChatListPage>
                                             final resolvedCtRealId =
                                                 result['ctRealId']
                                                     ?.toString() ??
-                                                receiver;
+                                                (contactPhoneFallback ?? receiver);
 
                                             final String resolvedSender =
                                                 isGroup
@@ -2451,13 +2686,18 @@ class _ChatListPageState extends State<ChatListPage>
                                                                       .isNotEmpty
                                                                   ? manualInput
                                                                   : 'Group')))
-                                                : (selectedContact
+                                                : (selectedContactOriginalName
                                                               ?.isNotEmpty ==
                                                           true
-                                                      ? selectedContact!
-                                                      : (manualInput.isNotEmpty
-                                                            ? manualInput
-                                                            : 'New Chat'));
+                                                      ? selectedContactOriginalName!
+                                                      : (selectedContact
+                                                                    ?.isNotEmpty ==
+                                                                true
+                                                            ? selectedContact!
+                                                            : (manualInput
+                                                                      .isNotEmpty
+                                                                  ? manualInput
+                                                                  : 'New Chat')));
 
                                             final String normalizedChId =
                                                 isSelectedChannelTelegram
@@ -2467,65 +2707,128 @@ class _ChatListPageState extends State<ChatListPage>
                                                       : channelIdInt
                                                             .toString());
 
-                                            final newChat = ChatModel(
-                                              id: newRoomIdStr,
-                                              contactId: isGroup
-                                                  ? ''
-                                                  : (resolvedCtId.isNotEmpty
-                                                        ? resolvedCtId
-                                                        : receiver),
-                                              sender: resolvedSender,
-                                              lastMessage: '',
-                                              time: DateTime.now()
-                                                  .toIso8601String(),
-                                              unreadCount: 0,
-                                              status: 'Unassigned',
-                                              agentName: '',
-                                              tags: [],
-                                              avatarUrl: null,
-                                              lastMessageType: null,
-                                              channelName:
-                                                  selectedAccount?.isNotEmpty ==
-                                                      true
-                                                  ? selectedAccount!
-                                                  : (selectedChannel ?? ''),
-                                              channelType:
-                                                  selectedChannel ?? '',
-                                              isPinned: false,
-                                              isArchived: false,
-                                              chId: normalizedChId,
-                                              funnel: '',
-                                              isGroup: isGroup,
-                                              isBlocked: false,
-                                              isLastMessageFromMe: true,
-                                              needReply: false,
-                                              accountId: resolvedAccId,
-                                              ctRealId: resolvedCtRealId,
-                                              link: resolvedLinkId,
-                                              campaign: '',
-                                              deal: '',
-                                              groupName: isGroup
-                                                  ? (groupName?.isNotEmpty ==
-                                                            true
-                                                        ? groupName!
-                                                        : (selectedGroup
-                                                                      ?.isNotEmpty ==
-                                                                  true
-                                                              ? selectedGroup!
-                                                              : (manualInput
-                                                                        .isNotEmpty
-                                                                    ? manualInput
-                                                                    : 'Group')))
-                                                  : '',
-                                              groupId: isGroup
-                                                  ? (groupId?.toString() ??
-                                                        receiver)
-                                                  : '',
-                                            );
+                                            final cp = context
+                                                .read<ChatProvider>();
 
-                                            context
-                                                .read<ChatProvider>()
-                                                .insertLocalChat(newChat);
+                                            // Cek apakah room yang dikembalikan server ternyata sudah ada di memori dan belum resolved
+                                            ChatModel? existingById;
+                                            for (final c in cp.allChats) {
+                                              if (c.id == newRoomIdStr) {
+                                                final st = c.status.toLowerCase().trim();
+                                                if (st != 'resolved' &&
+                                                    c.status != '3' &&
+                                                    st != 'selesai') {
+                                                  existingById = c;
+                                                  break;
+                                                }
+                                              }
+                                            }
+
+                                            final ChatModel chatToOpen;
+                                            if (existingById != null) {
+                                              chatToOpen = existingById;
+                                            } else {
+                                              final newChat = ChatModel(
+                                                id: newRoomIdStr,
+                                                contactId: isGroup
+                                                    ? ''
+                                                    : (resolvedCtId.isNotEmpty
+                                                          ? resolvedCtId
+                                                          : receiver),
+                                                sender: resolvedSender,
+                                                lastMessage: '',
+                                                time: DateTime.now()
+                                                    .toIso8601String(),
+                                                unreadCount: 0,
+                                                status: 'Unassigned',
+                                                agentName: '',
+                                                tags: [],
+                                                avatarUrl: contactAvatarUrl,
+                                                lastMessageType: null,
+                                                channelName:
+                                                    selectedAccount?.isNotEmpty ==
+                                                        true
+                                                    ? selectedAccount!
+                                                    : (selectedChannel ?? ''),
+                                                channelType:
+                                                    selectedChannel ?? '',
+                                                isPinned: false,
+                                                isArchived: false,
+                                                chId: normalizedChId,
+                                                funnel: '',
+                                                isGroup: isGroup,
+                                                isBlocked: false,
+                                                isLastMessageFromMe: true,
+                                                needReply: false,
+                                                accountId: resolvedAccId,
+                                                ctRealId: resolvedCtRealId,
+                                                link: resolvedLinkId,
+                                                campaign: '',
+                                                deal: '',
+                                                groupName: isGroup
+                                                    ? (groupName?.isNotEmpty ==
+                                                              true
+                                                          ? groupName!
+                                                          : (selectedGroup
+                                                                        ?.isNotEmpty ==
+                                                                    true
+                                                                ? selectedGroup!
+                                                                : (manualInput
+                                                                          .isNotEmpty
+                                                                      ? manualInput
+                                                                      : 'Group')))
+                                                    : '',
+                                                groupId: isGroup
+                                                    ? (groupId?.toString() ??
+                                                          receiver)
+                                                    : '',
+                                              );
+
+                                              cp.insertLocalChat(newChat);
+
+                                              if (contactAvatarUrl != null &&
+                                                  contactAvatarUrl.isNotEmpty) {
+                                                if (newRoomIdStr.isNotEmpty) {
+                                                  cp.saveCachedAvatarUrl(
+                                                    newRoomIdStr,
+                                                    contactAvatarUrl,
+                                                  );
+                                                }
+                                                if (resolvedCtId.isNotEmpty) {
+                                                  cp.saveCachedAvatarUrl(
+                                                    resolvedCtId,
+                                                    contactAvatarUrl,
+                                                  );
+                                                }
+                                                if (isGroup &&
+                                                    groupId != null &&
+                                                    groupId > 0) {
+                                                  cp.saveCachedAvatarUrl(
+                                                    groupId.toString(),
+                                                    contactAvatarUrl,
+                                                  );
+                                                }
+                                              }
+                                              if (!isGroup &&
+                                                  selectedContactOriginalName !=
+                                                      null &&
+                                                  selectedContactOriginalName
+                                                      .isNotEmpty) {
+                                                if (newRoomIdStr.isNotEmpty) {
+                                                  cp.saveCachedContactName(
+                                                    newRoomIdStr,
+                                                    selectedContactOriginalName,
+                                                  );
+                                                }
+                                                if (resolvedCtId.isNotEmpty) {
+                                                  cp.saveCachedContactName(
+                                                    resolvedCtId,
+                                                    selectedContactOriginalName,
+                                                  );
+                                                }
+                                              }
+                                              chatToOpen = newChat;
+                                            }
 
                                             // Scroll ke atas agar chat baru tampak di posisi teratas.
                                             if (_scrollController.hasClients) {
@@ -2539,14 +2842,14 @@ class _ChatListPageState extends State<ChatListPage>
                                             }
 
                                             if (widget.onChatSelected != null) {
-                                              widget.onChatSelected!(newChat);
+                                              widget.onChatSelected!(chatToOpen);
                                             } else {
                                               await Navigator.push(
                                                 context,
                                                 MaterialPageRoute(
                                                   builder: (_) =>
                                                       ChatDetailPage(
-                                                        chat: newChat,
+                                                        chat: chatToOpen,
                                                       ),
                                                 ),
                                               );
@@ -2642,6 +2945,31 @@ class _ChatListPageState extends State<ChatListPage>
     );
   }
 
+  // FITUR: Dialog Tambah Kontak Baru
+  // FUNGSI: Menampilkan pop-up formulir modal untuk menambahkan kontak baru ke sistem Nobox
+  void _showAddContactDialog() async {
+    final result = await showDialog(
+      context: context,
+      barrierDismissible: true,
+      builder: (context) => const AddContactDialog(),
+    );
+
+    if (!mounted || result == null) return;
+
+    if (result is ChatModel) {
+      if (widget.onChatSelected != null) {
+        widget.onChatSelected!(result);
+      } else {
+        Navigator.push(
+          context,
+          MaterialPageRoute(
+            builder: (_) => ChatDetailPage(chat: result),
+          ),
+        );
+      }
+    }
+  }
+
   // FITUR: Dialog Konfirmasi Keluar (Logout)
   // FUNGSI: Menampilkan popup peringatan dan menghapus cache lokal (provider) sebelum membawa pengguna kembali ke layar login.
   void _showLogoutDialog() {
@@ -2683,6 +3011,8 @@ class _ChatListPageState extends State<ChatListPage>
   // FITUR: Status Badge (Assigned/Resolved/dll)
   // FUNGSI: Merender label kecil di kanan bawah chat tile berdasarkan status tiket obrolan, dengan warna yang disesuaikan.
   Widget _buildStatusBadge(String status) {
+    if (status.isEmpty) return const SizedBox.shrink();
+
     final isDark = Theme.of(context).brightness == Brightness.dark;
     Color color;
     switch (status) {
@@ -2690,7 +3020,7 @@ class _ChatListPageState extends State<ChatListPage>
         color = const Color(0xFF2E7D32); // Green
         break;
       case 'Assigned':
-        color = const Color(0xFF1565C0); // Blue
+        color = const Color(0xFF1F7DCE); // Blue matching Nobox chat
         break;
       case 'Unassigned':
         color = const Color(0xFFE65100); // Orange
@@ -2699,30 +3029,22 @@ class _ChatListPageState extends State<ChatListPage>
         color = Colors.grey.shade700;
     }
 
-    // Ini untuk membuat label Status Tag khusus ('Assigned', 'Resolved', dll) di kanan bawah
+    // Label Status Tag ('Assigned', 'Resolved', dll) di kanan bawah sesuai desain Nobox Chat
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
       decoration: BoxDecoration(
-        color: isDark
-            ? Colors.transparent
-            : (status == 'Assigned' ? Colors.blue.shade50 : Colors.white),
-        border: Border.all(
-          color: status == 'Assigned'
-              ? Colors.blue.shade400
-              : color.withOpacity(0.5),
-        ), // Border warna biru
-        borderRadius: BorderRadius.circular(
-          15,
-        ), // Corner bulat persis 15 sesuai instruksi
+        color: isDark ? Colors.transparent : Colors.white,
+        border: Border.all(color: color, width: 1),
+        borderRadius: BorderRadius.circular(4),
       ),
       child: Text(
         status,
         style: TextStyle(
           color: isDark
-              ? (status == 'Assigned' ? Colors.blue.shade300 : color)
-              : (status == 'Assigned' ? Colors.blue.shade700 : color),
-          fontSize: 10,
-          fontWeight: FontWeight.w600,
+              ? (status == 'Assigned' ? const Color(0xFF42A5F5) : color)
+              : color,
+          fontSize: 10.5,
+          fontWeight: FontWeight.w500,
         ),
       ),
     );
@@ -2758,13 +3080,6 @@ class _ChatListPageState extends State<ChatListPage>
         color: _getTileColor(),
         child: Column(
           children: [
-            Container(
-              margin: const EdgeInsets.symmetric(horizontal: 12),
-              height: 0.5,
-              color: isDark
-                  ? Colors.white.withOpacity(0.1)
-                  : Colors.grey.shade300,
-            ),
             InkWell(
               onTap: () async {
                 if (_selectedChats.isNotEmpty) {
@@ -2832,10 +3147,29 @@ class _ChatListPageState extends State<ChatListPage>
                                   size: 28,
                                 ),
                               )
-                            : AuthenticatedAvatar(
-                                imageUrl: chat.avatarUrl,
-                                size: 48,
-                                isGroup: chat.isGroup,
+                            : GestureDetector(
+                                onTap: () {
+                                  ProfilePhotoDialog.show(
+                                    context,
+                                    chat: chat,
+                                    contactName: chatProvider
+                                            .getSavedContactName(chat) ??
+                                        chat.sender,
+                                    avatarUrl: chatProvider
+                                            .getSavedAvatarUrl(chat) ??
+                                        chat.avatarUrl,
+                                    onChatTap: widget.onChatSelected != null
+                                        ? () => widget.onChatSelected!(chat)
+                                        : null,
+                                  );
+                                },
+                                child: AuthenticatedAvatar(
+                                  imageUrl:
+                                      chatProvider.getSavedAvatarUrl(chat) ??
+                                      chat.avatarUrl,
+                                  size: 48,
+                                  isGroup: chat.isGroupChat,
+                                ),
                               ),
                       ),
                       const SizedBox(width: 12),
@@ -2850,7 +3184,8 @@ class _ChatListPageState extends State<ChatListPage>
                               children: [
                                 Expanded(
                                   child: Text(
-                                    chat.sender,
+                                    chatProvider.getSavedContactName(chat) ??
+                                        chat.sender,
                                     style: TextStyle(
                                       fontWeight: FontWeight.bold,
                                       fontSize: 15,
@@ -2868,7 +3203,40 @@ class _ChatListPageState extends State<ChatListPage>
                             // Row 2: Last message
                             _buildLastMessageRow(chat, isDark),
 
-                            // Row 3: Tags & Funnel (inline)
+                            // Row 3: Channel Icon and Name
+                            if (chat.channelName.isNotEmpty &&
+                                chat.channelName != 'Not Found') ...[
+                              const SizedBox(height: 4),
+                              Row(
+                                children: [
+                                  ChannelIcon(
+                                    chId: chat.chId,
+                                    channelName:
+                                        '${chat.channelType} ${chat.channelName}',
+                                    size: 14,
+                                  ),
+                                  const SizedBox(width: 4),
+                                  Expanded(
+                                    child: Text(
+                                      chat.channelName,
+                                      style: TextStyle(
+                                        fontSize: 13,
+                                        color: chatProvider.isAccountConnected(chat)
+                                            ? (isDark
+                                                ? Colors.grey.shade400
+                                                : Colors.grey.shade600)
+                                            : (isDark
+                                                ? Colors.red.shade400
+                                                : Colors.red),
+                                      ),
+                                      overflow: TextOverflow.ellipsis,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ],
+
+                            // Row 4: Tags & Funnel (inline)
                             Builder(
                               builder: (context) {
                                 final validTags = chat.tags
@@ -2946,35 +3314,6 @@ class _ChatListPageState extends State<ChatListPage>
                                 );
                               },
                             ),
-
-                            // Row 4: Channel Icon and Name
-                            if (chat.channelName.isNotEmpty &&
-                                chat.channelName != 'Not Found') ...[
-                              const SizedBox(height: 4),
-                              Row(
-                                children: [
-                                  ChannelIcon(
-                                    chId: chat.chId,
-                                    channelName:
-                                        '${chat.channelType} ${chat.channelName}',
-                                    size: 14,
-                                  ),
-                                  const SizedBox(width: 4),
-                                  Expanded(
-                                    child: Text(
-                                      chat.channelName,
-                                      style: TextStyle(
-                                        fontSize: 13,
-                                        color: isDark
-                                            ? Colors.grey.shade400
-                                            : Colors.grey.shade600,
-                                      ),
-                                      overflow: TextOverflow.ellipsis,
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ],
                           ],
                         ),
                       ),
@@ -3022,20 +3361,20 @@ class _ChatListPageState extends State<ChatListPage>
                                 ],
                               ),
 
-                              // Badge Unread
+                              // Badge Unread (Bentuk Oval simetris persis Nobox Chat)
                               if (chat.unreadCount > 0) ...[
                                 const SizedBox(height: 6),
                                 Container(
                                   constraints: const BoxConstraints(
-                                    minWidth: 20,
-                                    minHeight: 20,
+                                    minWidth: 28,
+                                    minHeight: 18,
                                   ),
                                   padding: const EdgeInsets.symmetric(
-                                    horizontal: 5,
-                                    vertical: 2,
+                                    horizontal: 6,
+                                    vertical: 1.5,
                                   ),
                                   decoration: BoxDecoration(
-                                    color: Colors.blue,
+                                    color: const Color(0xFF1F7DCE),
                                     borderRadius: BorderRadius.circular(10),
                                   ),
                                   alignment: Alignment.center,
@@ -3045,9 +3384,11 @@ class _ChatListPageState extends State<ChatListPage>
                                         : chat.unreadCount.toString(),
                                     style: const TextStyle(
                                       color: Colors.white,
-                                      fontSize: 10,
+                                      fontSize: 10.5,
                                       fontWeight: FontWeight.bold,
+                                      height: 1.1,
                                     ),
+                                    textAlign: TextAlign.center,
                                   ),
                                 ),
                               ],
@@ -3091,12 +3432,11 @@ class _ChatListPageState extends State<ChatListPage>
     final bool isCustomer =
         chat.sdrMsg.toLowerCase() == 'you' ||
         (!isFromAgent && chat.sdrMsg.isEmpty);
-    final bool isRedText =
-        !isFromAgent && isCustomer && (chat.needReply || hasUnread);
+    final bool isRedText = !isFromAgent && isCustomer && chat.needReply;
 
     final Color messageColor = isRedText
         ? Colors.red
-        : (isDark ? Colors.grey.shade400 : Colors.black87);
+        : (isDark ? Colors.grey.shade400 : Colors.grey.shade600);
 
     String displayMessage = chat.lastMessage;
     bool isDeletedMessage = false;
@@ -4325,20 +4665,18 @@ class _ChatListPageState extends State<ChatListPage>
                                                                                 bool?
                                                                                 value,
                                                                               ) {
-                                                                                setMultiSelectState(
-                                                                                  () {
-                                                                                    if (value ==
-                                                                                        true) {
-                                                                                      selectedAccountIds.add(
-                                                                                        id,
-                                                                                      );
-                                                                                    } else {
-                                                                                      selectedAccountIds.remove(
-                                                                                        id,
-                                                                                      );
-                                                                                    }
-                                                                                  },
-                                                                                );
+                                                                                setMultiSelectState(() {
+                                                                                  if (value ==
+                                                                                      true) {
+                                                                                    selectedAccountIds.add(
+                                                                                      id,
+                                                                                    );
+                                                                                  } else {
+                                                                                    selectedAccountIds.remove(
+                                                                                      id,
+                                                                                    );
+                                                                                  }
+                                                                                });
                                                                                 setDialogState(
                                                                                   () {},
                                                                                 );

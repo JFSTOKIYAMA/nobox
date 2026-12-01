@@ -6,7 +6,9 @@ import '../../../core/providers/theme_provider.dart';
 import '../../../core/model/message.dart';
 import '../../widgets/channel_icon.dart';
 import 'chat_detail_page.dart';
+import 'contact_info_page.dart';
 import '../../widgets/authenticated_avatar.dart';
+import '../../widgets/profile_photo_dialog.dart';
 
 // =====================================================================
 // FITUR: Halaman Daftar Arsip
@@ -63,8 +65,8 @@ class _ArchiveListPageState extends State<ArchiveListPage> {
       ),
       actions: [
         IconButton(
-          icon: const Icon(Icons.archive, color: Colors.white),
-          tooltip: 'Unarchive Selected',
+          icon: const Icon(Icons.restore_outlined, color: Colors.white),
+          tooltip: 'Restore Selected',
           onPressed: () {
             final selectedCount = _selectedChats.length;
             showDialog(
@@ -74,14 +76,14 @@ class _ArchiveListPageState extends State<ArchiveListPage> {
                   borderRadius: BorderRadius.circular(16),
                 ),
                 title: const Text(
-                  'Unarchive Conversation',
+                  'Restore Conversation',
                   textAlign: TextAlign.center,
                   style: TextStyle(fontWeight: FontWeight.bold, fontSize: 18),
                 ),
                 content: Padding(
                   padding: const EdgeInsets.symmetric(vertical: 8),
                   child: Text(
-                    'Are you sure you want to unarchive $selectedCount conversation(s)?',
+                    'Are you sure you want to restore $selectedCount conversation(s)?',
                     textAlign: TextAlign.center,
                     style: const TextStyle(fontSize: 15),
                   ),
@@ -121,7 +123,7 @@ class _ArchiveListPageState extends State<ArchiveListPage> {
                       if (mounted) {
                         ScaffoldMessenger.of(context).showSnackBar(
                           SnackBar(
-                            content: Text('$selectedCount chat(s) unarchived'),
+                            content: Text('$selectedCount chat(s) restored'),
                             backgroundColor: Colors.blue.shade700,
                           ),
                         );
@@ -237,9 +239,14 @@ class _ArchiveListPageState extends State<ArchiveListPage> {
                   if (_searchQuery.isNotEmpty) {
                     chats = chats
                         .where(
-                          (chat) => chat.sender.toLowerCase().contains(
-                            _searchQuery.toLowerCase(),
-                          ),
+                          (chat) {
+                            final displayName =
+                                chatProvider.getSavedContactName(chat) ??
+                                chat.sender;
+                            return displayName.toLowerCase().contains(
+                              _searchQuery.toLowerCase(),
+                            );
+                          },
                         )
                         .toList();
                   }
@@ -706,10 +713,45 @@ class _ArchiveListPageState extends State<ArchiveListPage> {
                                 size: 28,
                               ),
                             )
-                          : AuthenticatedAvatar(
-                              imageUrl: chat.avatarUrl,
-                              size: 48,
-                              isGroup: chat.isGroup,
+                          : GestureDetector(
+                              onTap: () {
+                                ProfilePhotoDialog.show(
+                                  context,
+                                  chat: chat,
+                                  contactName: chatProvider
+                                          .getSavedContactName(chat) ??
+                                      chat.sender,
+                                  avatarUrl: chatProvider
+                                          .getSavedAvatarUrl(chat) ??
+                                      chat.avatarUrl,
+                                  onChatTap: () {
+                                    Navigator.push(
+                                      context,
+                                      MaterialPageRoute(
+                                        builder: (_) => ChatDetailPage(
+                                          chat: chat,
+                                        ),
+                                      ),
+                                    );
+                                  },
+                                  onInfoTap: () {
+                                    Navigator.push(
+                                      context,
+                                      MaterialPageRoute(
+                                        builder: (_) => ContactInfoPage(
+                                          chat: chat,
+                                        ),
+                                      ),
+                                    );
+                                  },
+                                );
+                              },
+                              child: AuthenticatedAvatar(
+                                imageUrl: chatProvider.getSavedAvatarUrl(chat) ??
+                                    chat.avatarUrl,
+                                size: 48,
+                                isGroup: chat.isGroupChat,
+                              ),
                             ),
                     ),
                     const SizedBox(width: 12),
@@ -724,7 +766,8 @@ class _ArchiveListPageState extends State<ArchiveListPage> {
                             children: [
                               Expanded(
                                 child: Text(
-                                  chat.sender,
+                                  chatProvider.getSavedContactName(chat) ??
+                                      chat.sender,
                                   style: TextStyle(
                                     fontWeight: FontWeight.bold,
                                     fontSize: 15,
@@ -814,9 +857,13 @@ class _ArchiveListPageState extends State<ArchiveListPage> {
                                     chat.channelName,
                                     style: TextStyle(
                                       fontSize: 13,
-                                      color: isDark
-                                          ? Colors.grey.shade400
-                                          : Colors.grey.shade600,
+                                      color: chatProvider.isAccountConnected(chat)
+                                          ? (isDark
+                                              ? Colors.grey.shade400
+                                              : Colors.grey.shade600)
+                                          : (isDark
+                                              ? Colors.red.shade400
+                                              : Colors.red),
                                     ),
                                     overflow: TextOverflow.ellipsis,
                                   ),

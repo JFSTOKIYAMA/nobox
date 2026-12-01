@@ -32,8 +32,13 @@ class _SplashPageState extends State<SplashPage> {
   void initState() {
     super.initState();
     debugPrint('SplashPage: initState');
-    // Start initialization immediately but DON'T block the first frame
-    _initializeApp();
+    // Pastikan frame pertama SplashPage selesai di-render ke layar terlebih dahulu
+    // sebelum memulai inisialisasi dan hitung mundur navigasi.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) {
+        _initializeApp();
+      }
+    });
   }
 
   @override
@@ -50,27 +55,30 @@ class _SplashPageState extends State<SplashPage> {
       
       // Pre-warm SharedPreferences instance for faster subsequent access
       _sharedPrefsCache = await SharedPreferences.getInstance();
+      if (!mounted) return;
       
       final auth = context.read<AuthProvider>();
       final theme = context.read<ThemeProvider>();
       final chatSettings = context.read<ChatSettingsProvider>();
 
-      // Run initialization tasks in parallel with a SHORT timeout (3s max for ANR safety)
-      // Android ANR threshold is ~5 seconds, so we must complete well within that
+      // Jalankan inisialisasi secara paralel dengan durasi tampil minimum (3 detik)
+      // agar loading screen benar-benar tampil di layar sebelum masuk ke dashboard utama.
       await Future.wait([
-        auth.checkAuth(),
-        theme.loadTheme(),
-        chatSettings.loadSettings(),
-      ]).timeout(const Duration(seconds: 3), onTimeout: () {
-        debugPrint('SplashPage: ⚠️ Initialization timed out (3s), proceeding anyway');
-        return [];
-      });
+        Future.wait([
+          auth.checkAuth(),
+          theme.loadTheme(),
+          chatSettings.loadSettings(),
+        ]).timeout(const Duration(seconds: 5), onTimeout: () {
+          debugPrint('SplashPage: ⚠️ Initialization timed out (5s), proceeding anyway');
+          return [];
+        }),
+        Future.delayed(const Duration(seconds: 3)),
+      ]);
 
       debugPrint('SplashPage: ✅ Initialization complete, navigating...');
 
       if (!mounted) return;
 
-      // Navigate IMMEDIATELY after init - NO artificial delays!
       _navigateBasedOnAuth(auth);
       
     } catch (e, stack) {
@@ -88,15 +96,10 @@ class _SplashPageState extends State<SplashPage> {
     if (auth.isLoggedIn) {
       _hasNavigated = true;
       
-      // Defer SignalR connection to AFTER navigation + first frame
-      // This ensures the home page renders before heavy SignalR work starts
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (!mounted) return;
-        // Small delay to let home page build first
-        Future.delayed(const Duration(milliseconds: 100), () {
-          if (!mounted) return;
-          _connectSignalRSafely();
-        });
+      // Jalankan koneksi SignalR setelah navigasi ke halaman utama
+      // Tanpa pengecekan `mounted` milik SplashPage karena SplashPage langsung di-dispose saat pushReplacementNamed.
+      Future.delayed(const Duration(milliseconds: 300), () {
+        _connectSignalRSafely();
       });
       
       Navigator.pushReplacementNamed(context, AppRoutes.home);

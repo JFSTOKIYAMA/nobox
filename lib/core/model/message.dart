@@ -41,6 +41,8 @@ class ChatModel {
   final String groupId;
   final String sdrMsg; // "me" (agent), "you" (customer)
   final String extId; // CtIdExt / ExtId - Telegram user ID or phone number
+  final String idExt; // IDEXT berasal dari data Link (Chatlinkcontacts / LeadLinks), bukan Contact
+  final String? accountNoteCondition; // NoteCondition dari API Account/List (Connected, Disconnected, dll)
 
   ChatModel({
     required this.id,
@@ -76,7 +78,33 @@ class ChatModel {
     this.groupId = '',
     this.sdrMsg = '',
     this.extId = '',
+    this.idExt = '',
+    this.accountNoteCondition,
   });
+
+  /// IDEXT efektif yang merepresentasikan identitas eksternal dari Link
+  String get effectiveIdExt => idExt.isNotEmpty ? idExt : extId;
+
+  /// Deteksi apakah obrolan ini berupa grup (dari flag isGroup, JID grup, atau groupId valid)
+  bool get isGroupChat {
+    if (isGroup) return true;
+    // Telegram group memiliki groupId negatif (contoh: -100...)
+    if (groupId.isNotEmpty && groupId.startsWith('-')) return true;
+    if (ctRealId.startsWith('-') || id.startsWith('-') || link.startsWith('-')) return true;
+    // WhatsApp group JID (@g.us atau @group)
+    if (ctRealId.contains('@g.us') || ctRealId.contains('@group')) return true;
+    if (id.contains('@g.us') || id.contains('@group')) return true;
+    if (link.contains('@g.us') || link.contains('@group')) return true;
+    // Jika ada groupId valid DAN groupName valid DAN tidak ada contactId (artinya bukan obrolan kontak individu)
+    if (groupName.isNotEmpty &&
+        groupId.isNotEmpty &&
+        groupId != '0' &&
+        groupId.toLowerCase() != 'null' &&
+        (contactId.isEmpty || contactId == '0')) {
+      return true;
+    }
+    return false;
+  }
 
   // FITUR: Copy With (ChatModel)
   // FUNGSI: Meng-copy objek ChatModel untuk mempermudah perubahan state di provider
@@ -114,6 +142,8 @@ class ChatModel {
     String? groupId,
     String? sdrMsg,
     String? extId,
+    String? idExt,
+    String? accountNoteCondition,
   }) {
     return ChatModel(
       id: id ?? this.id,
@@ -149,6 +179,8 @@ class ChatModel {
       groupId: groupId ?? this.groupId,
       sdrMsg: sdrMsg ?? this.sdrMsg,
       extId: extId ?? this.extId,
+      idExt: idExt ?? this.idExt,
+      accountNoteCondition: accountNoteCondition ?? this.accountNoteCondition,
     );
   }
 }
@@ -179,6 +211,11 @@ bool isUnsupportedWhatsAppContent(String? content) {
   // Server-side markers used for deleted / unsupported protocol payloads.
   if (lower.contains('site.inbox.deletedmessage')) return true;
   if (lower.contains('message.whatsapp') && !_hasReadableText(lower)) return true;
+  if (lower.contains("this message can't be displayed here yet") ||
+      lower.contains("buka whatsapp di ponsel anda") ||
+      lower.contains("please open whatsapp on your phone")) {
+    return true;
+  }
   return false;
 }
 
@@ -215,6 +252,16 @@ class Message {
   final String? fromId;
   final String? toId;
   final String roomId;
+  final bool isEdited;
+  final String? editTargetId;
+  final String? replyId;
+
+  String? get effectiveReplyId =>
+      (replyId != null && replyId!.isNotEmpty && replyId != '0')
+          ? replyId
+          : (repliedMessage?.id.isNotEmpty == true && repliedMessage!.id != '0'
+              ? repliedMessage!.id
+              : null);
 
   Message({
     this.id = '',
@@ -238,7 +285,358 @@ class Message {
     this.fromId,
     this.toId,
     this.roomId = '',
+    this.isEdited = false,
+    this.editTargetId,
+    this.replyId,
   });
+
+  /// Ekstrak info pesan edit atau teks terbaca dari payload Msg (baik plain string maupun JSON string/map)
+  static ({String? targetId, String? text, bool isEdit}) extractEditInfo(dynamic rawMsg) {
+    if (rawMsg == null) return (targetId: null, text: null, isEdit: false);
+
+    dynamic data = rawMsg;
+    if (rawMsg is String) {
+      String trimmed = rawMsg.trim();
+      while ((trimmed.startsWith('"{') && trimmed.endsWith('}"')) ||
+             (trimmed.startsWith('"{\\') && trimmed.endsWith('}"'))) {
+        try {
+          final unescaped = jsonDecode(trimmed);
+          if (unescaped is String) {
+            trimmed = unescaped.trim();
+          } else {
+            data = unescaped;
+            break;
+          }
+        } catch (_) {
+          break;
+        }
+      }
+      if (data is! Map) {
+        if ((trimmed.startsWith('{') && trimmed.endsWith('}')) ||
+            (trimmed.startsWith('[') && trimmed.endsWith(']'))) {
+          try {
+            data = jsonDecode(trimmed);
+            if (data is String &&
+                ((data.trim().startsWith('{') && data.trim().endsWith('}')) ||
+                 (data.trim().startsWith('[') && data.trim().endsWith(']')))) {
+              data = jsonDecode(data.trim());
+            }
+          } catch (_) {
+            return (targetId: null, text: null, isEdit: false);
+          }
+        } else {
+          return (targetId: null, text: null, isEdit: false);
+        }
+      }
+    }
+
+    if (data is Map) {
+      String? cleanTargetId(dynamic v) {
+        if (v == null) return null;
+        final s = v.toString().trim();
+        if (s.isEmpty || s == '0' || s == 'null') return null;
+        return s;
+      }
+
+      // Periksa field inner Msg / msg / Content jika data adalah message Map pembungkus
+      final innerCandidate = data['Msg'] ?? data['msg'] ?? data['Content'] ?? data['content'];
+      if (innerCandidate != null && innerCandidate != rawMsg) {
+        final innerEdit = extractEditInfo(innerCandidate);
+        if (innerEdit.isEdit) {
+          final targetId = innerEdit.targetId ??
+              cleanTargetId(data['EditTargetId']) ??
+              cleanTargetId(data['editTargetId']) ??
+              cleanTargetId(data['EditId']) ??
+              cleanTargetId(data['editId']) ??
+              cleanTargetId(data['key']?['id']) ??
+              cleanTargetId(data['Key']?['Id']) ??
+              cleanTargetId(data['TargetId']) ??
+              cleanTargetId(data['targetId']) ??
+              cleanTargetId(data['OriginalId']) ??
+              cleanTargetId(data['originalId']);
+          return (targetId: targetId, text: innerEdit.text, isEdit: true);
+        }
+      }
+
+      // Helper lokal untuk mengekstrak teks dari berbagai nested format Map
+      String? extractTextDeep(dynamic obj) {
+        if (obj == null) return null;
+        if (obj is String) {
+          final t = obj.trim();
+          if (t.startsWith('{') && t.endsWith('}')) {
+            try {
+              final d = jsonDecode(t);
+              if (d is Map) return extractTextDeep(d);
+            } catch (_) {}
+          }
+          return t;
+        }
+        if (obj is Map) {
+          if (obj['conversation'] != null && obj['conversation'].toString().isNotEmpty) {
+            return obj['conversation'].toString();
+          }
+          if (obj['Conversation'] != null && obj['Conversation'].toString().isNotEmpty) {
+            return obj['Conversation'].toString();
+          }
+          if (obj['text'] != null) {
+            if (obj['text'] is Map) {
+              final nested = extractTextDeep(obj['text']);
+              if (nested != null && nested.isNotEmpty) return nested;
+            } else if (obj['text'].toString().isNotEmpty) {
+              return obj['text'].toString();
+            }
+          }
+          if (obj['Text'] != null) {
+            if (obj['Text'] is Map) {
+              final nested = extractTextDeep(obj['Text']);
+              if (nested != null && nested.isNotEmpty) return nested;
+            } else if (obj['Text'].toString().isNotEmpty) {
+              return obj['Text'].toString();
+            }
+          }
+          final extText = obj['extendedTextMessage'] ?? obj['ExtendedTextMessage'] ?? obj['extended_text_message'];
+          if (extText is Map) {
+            final txt = extText['text']?.toString() ?? extText['Text']?.toString() ?? extText['body']?.toString() ?? extText['Body']?.toString() ?? extText['caption']?.toString();
+            if (txt != null && txt.isNotEmpty) return txt;
+          }
+          final innerMsg = obj['message'] ?? obj['Message'];
+          if (innerMsg is Map) {
+            final nested = extractTextDeep(innerMsg);
+            if (nested != null && nested.isNotEmpty) return nested;
+          }
+          final innerEdit = obj['editedMessage'] ?? obj['EditedMessage'] ?? obj['edited_message'];
+          if (innerEdit != null) {
+            final nested = extractTextDeep(innerEdit);
+            if (nested != null && nested.isNotEmpty) return nested;
+          }
+          if (obj['body'] != null && obj['body'].toString().isNotEmpty) return obj['body'].toString();
+          if (obj['Body'] != null && obj['Body'].toString().isNotEmpty) return obj['Body'].toString();
+          if (obj['msg'] != null && obj['msg'].toString().isNotEmpty) return obj['msg'].toString();
+          if (obj['Msg'] != null && obj['Msg'].toString().isNotEmpty) return obj['Msg'].toString();
+          if (obj['content'] != null && obj['content'].toString().isNotEmpty) return obj['content'].toString();
+          if (obj['Content'] != null && obj['Content'].toString().isNotEmpty) return obj['Content'].toString();
+          if (obj['caption'] != null && obj['caption'].toString().isNotEmpty) return obj['caption'].toString();
+          if (obj['Caption'] != null && obj['Caption'].toString().isNotEmpty) return obj['Caption'].toString();
+        }
+        return null;
+      }
+
+      // 0. Nested message wrapper: {"message": {"protocolMessage": ...}} atau {"Message": ...}
+      final wrapperMsg = (data['message'] is Map)
+          ? data['message'] as Map
+          : ((data['Message'] is Map) ? data['Message'] as Map : null);
+      if (wrapperMsg != null) {
+        final inner = extractEditInfo(wrapperMsg);
+        if (inner.isEdit) {
+          final targetId = inner.targetId ??
+              data['key']?['id']?.toString() ??
+              data['Key']?['Id']?.toString() ??
+              data['TargetId']?.toString() ??
+              data['targetId']?.toString() ??
+              data['OriginalId']?.toString() ??
+              data['originalId']?.toString();
+          final text = inner.text ?? extractTextDeep(wrapperMsg);
+          return (targetId: targetId, text: text, isEdit: true);
+        }
+      }
+
+      // 1. WhatsApp Web / Baileys format: protocolMessage
+      final pm = (data['protocolMessage'] is Map)
+          ? data['protocolMessage'] as Map
+          : ((data['protocol_message'] is Map)
+              ? data['protocol_message'] as Map
+              : ((data['ProtocolMessage'] is Map)
+                  ? data['ProtocolMessage'] as Map
+                  : ((wrapperMsg != null && wrapperMsg['protocolMessage'] is Map)
+                      ? wrapperMsg['protocolMessage'] as Map
+                      : ((wrapperMsg != null && wrapperMsg['ProtocolMessage'] is Map)
+                          ? wrapperMsg['ProtocolMessage'] as Map
+                          : null))));
+      if (pm != null) {
+        final key = (pm['key'] is Map) ? (pm['key'] as Map) : ((pm['Key'] is Map) ? (pm['Key'] as Map) : null);
+        final targetId = key?['id']?.toString() ??
+            key?['Id']?.toString() ??
+            data['key']?['id']?.toString() ??
+            data['Key']?['Id']?.toString() ??
+            data['TargetId']?.toString() ??
+            data['targetId']?.toString() ??
+            data['EditTargetId']?.toString() ??
+            data['editTargetId']?.toString() ??
+            data['OriginalId']?.toString() ??
+            pm['TargetId']?.toString() ??
+            pm['targetId']?.toString();
+
+        final String? editedText = extractTextDeep(pm['editedMessage']) ??
+            extractTextDeep(pm['EditedMessage']) ??
+            extractTextDeep(pm['message']) ??
+            extractTextDeep(pm['Message']) ??
+            extractTextDeep(pm['edited_message']) ??
+            extractTextDeep(pm['ExtendedTextMessage']) ??
+            extractTextDeep(pm['extendedTextMessage']);
+
+        final pmType = pm['type']?.toString() ?? pm['Type']?.toString() ?? '';
+        final bool isPmEdit = pmType == '14' ||
+            (editedText != null && editedText.isNotEmpty) ||
+            pm['editedMessage'] != null ||
+            pm['EditedMessage'] != null ||
+            pm['edited_message'] != null;
+
+        if (isPmEdit) {
+          return (targetId: targetId, text: editedText, isEdit: true);
+        }
+      }
+
+      // 2. Direct editedMessage at root: {"editedMessage": {"conversation": "..."}}
+      final emAtRoot = data['editedMessage'] ?? data['EditedMessage'] ?? data['edited_message'];
+      if (emAtRoot is Map || (emAtRoot is String && emAtRoot.isNotEmpty)) {
+        final targetId = data['key']?['id']?.toString() ??
+            data['Key']?['Id']?.toString() ??
+            data['TargetId']?.toString() ??
+            data['targetId']?.toString() ??
+            data['EditTargetId']?.toString() ??
+            data['editTargetId']?.toString() ??
+            data['OriginalId']?.toString() ??
+            data['originalId']?.toString();
+        final text = extractTextDeep(emAtRoot);
+        return (targetId: targetId, text: text, isEdit: true);
+      }
+
+      // 3. Telegram format: {"edited_message": {"message_id": 123, "text": "..."}}
+      final tgEdit = data['edited_message'] ?? data['EditedMessage'] ?? data['editedMessage'];
+      if (tgEdit is Map) {
+        final targetId = tgEdit['message_id']?.toString() ??
+            tgEdit['MessageId']?.toString() ??
+            tgEdit['id']?.toString() ??
+            tgEdit['Id']?.toString();
+        final text = extractTextDeep(tgEdit);
+        return (targetId: targetId, text: text, isEdit: true);
+      }
+
+      // 3b. Telegram update with edit_date: {"message": {"message_id": 123, "edit_date": ..., "text": "..."}}
+      final tgDate = data['edit_date'] ?? data['EditDate'] ?? data['editedAt'] ?? data['EditedAt'];
+      final tgMsg = (data['message'] is Map) ? (data['message'] as Map) : ((data['Message'] is Map) ? (data['Message'] as Map) : null);
+      if (tgDate != null || (tgMsg != null && (tgMsg['edit_date'] != null || tgMsg['EditDate'] != null))) {
+        final m = tgMsg ?? data;
+        final targetId = m['message_id']?.toString() ??
+            m['MessageId']?.toString() ??
+            m['id']?.toString() ??
+            m['Id']?.toString() ??
+            data['message_id']?.toString() ??
+            data['MessageId']?.toString() ??
+            data['id']?.toString() ??
+            data['Id']?.toString();
+        final text = extractTextDeep(m);
+        return (targetId: targetId, text: text, isEdit: true);
+      }
+
+      // 4. WhatsApp Cloud API / Meta context format: {"context": {"id": "..."}, "text": {"body": "..."}}
+      if (data['context'] is Map && (data['type'] == 'edit' || data['type'] == 'edited' || data['isEdit'] == true || data['is_edit'] == true)) {
+        final ctx = data['context'] as Map;
+        final targetId = ctx['id']?.toString();
+        final text = extractTextDeep(data['text']) ?? extractTextDeep(data);
+        return (targetId: targetId, text: text, isEdit: true);
+      }
+
+      // 5. Generic edit flag or Type 14 (WhatsApp Edit) or having explicit EditTargetId:
+      final rawEditTarget = data['EditTargetId']?.toString() ?? data['editTargetId']?.toString();
+      final hasValidEditTarget = rawEditTarget != null &&
+          rawEditTarget.trim().isNotEmpty &&
+          rawEditTarget.trim() != '0' &&
+          rawEditTarget.trim() != 'null';
+
+      final bool isEditFlag = data['isEdit'] == true ||
+          data['is_edit'] == true ||
+          data['IsEdit'] == true ||
+          data['isEdited'] == true ||
+          data['IsEdited'] == true ||
+          data['Edited'] == true ||
+          data['type'] == 'edit' ||
+          data['type'] == 'edited' ||
+          data['Type'] == 14 ||
+          data['Type'] == '14' ||
+          hasValidEditTarget;
+
+      if (isEditFlag) {
+        final targetId = cleanTargetId(data['EditTargetId']) ??
+            cleanTargetId(data['editTargetId']) ??
+            cleanTargetId(data['EditId']) ??
+            cleanTargetId(data['editId']) ??
+            cleanTargetId(data['key']?['id']) ??
+            cleanTargetId(data['Key']?['Id']) ??
+            cleanTargetId(data['TargetId']) ??
+            cleanTargetId(data['targetId']) ??
+            cleanTargetId(data['target_id']) ??
+            cleanTargetId(data['OriginalId']) ??
+            cleanTargetId(data['originalId']) ??
+            cleanTargetId(data['RefId']) ??
+            cleanTargetId(data['refId']) ??
+            cleanTargetId(data['IdAlias']) ??
+            cleanTargetId(data['idAlias']) ??
+            cleanTargetId(data['Id']) ??
+            cleanTargetId(data['id']);
+        final rawText = extractTextDeep(data['text']) ??
+            extractTextDeep(data['Text']) ??
+            extractTextDeep(data['body']) ??
+            extractTextDeep(data['Body']) ??
+            extractTextDeep(data['msg']) ??
+            extractTextDeep(data['Msg']) ??
+            extractTextDeep(data);
+        String? cleanText = rawText;
+        if (cleanText != null && cleanText.startsWith('{')) {
+          final extracted = extractReadableText(cleanText);
+          if (extracted.isNotEmpty && !extracted.startsWith('{')) {
+            cleanText = extracted;
+          }
+        }
+        return (targetId: targetId, text: cleanText, isEdit: true);
+      }
+    }
+
+    return (targetId: null, text: null, isEdit: false);
+  }
+
+  /// Helper untuk mengekstrak teks terbaca dari field 'Msg' (baik plain text maupun JSON string/map)
+  static String extractReadableText(dynamic rawMsg) {
+    if (rawMsg == null) return '';
+    if (rawMsg is String) {
+      final trimmed = rawMsg.trim();
+      if (!trimmed.startsWith('{') && !trimmed.startsWith('[')) {
+        return trimmed;
+      }
+      final editInfo = extractEditInfo(trimmed);
+      if (editInfo.text != null && editInfo.text!.isNotEmpty) {
+        return editInfo.text!;
+      }
+      try {
+        final decoded = jsonDecode(trimmed);
+        if (decoded is Map) {
+          final text = decoded['text']?.toString() ??
+              decoded['Text']?.toString() ??
+              decoded['caption']?.toString() ??
+              decoded['Caption']?.toString() ??
+              decoded['msg']?.toString() ??
+              decoded['Msg']?.toString() ??
+              decoded['body']?.toString() ??
+              decoded['message']?.toString();
+          if (text != null && text.isNotEmpty && !text.startsWith('{')) {
+            return text;
+          }
+        }
+      } catch (_) {}
+      return trimmed;
+    } else if (rawMsg is Map) {
+      final editInfo = extractEditInfo(rawMsg);
+      if (editInfo.text != null && editInfo.text!.isNotEmpty) {
+        return editInfo.text!;
+      }
+      return rawMsg['text']?.toString() ??
+          rawMsg['msg']?.toString() ??
+          rawMsg['body']?.toString() ??
+          rawMsg['caption']?.toString() ??
+          rawMsg.toString();
+    }
+    return rawMsg.toString();
+  }
 
   /// Format ISO timestamp "2026-03-25T05:42:28.107" → "25 Mar, 05:42"
   static String _formatIsoTime(String raw) {
@@ -256,6 +654,80 @@ class Message {
     }
   }
 
+  /// Ekstrak koordinat (latitude, longitude) dari sembarang teks/JSON lokasi
+  static ({double lat, double lng})? parseLocationCoordsStatic(dynamic rawData) {
+    if (rawData == null) return null;
+    final str = rawData.toString().trim();
+    if (str.isEmpty) return null;
+
+    if (str.contains('[-{=||=}-]')) {
+      final parts = str.split('[-{=||=}-]');
+      if (parts.length >= 2) {
+        final lat = double.tryParse(parts[0].trim());
+        final lng = double.tryParse(parts[1].trim());
+        if (lat != null && lng != null) return (lat: lat, lng: lng);
+      }
+    }
+
+    try {
+      final decoded = jsonDecode(str);
+      if (decoded is Map) {
+        final latRaw = decoded['lat'] ?? decoded['latitude'] ?? decoded['Latitude'] ?? decoded['Lat'];
+        final lngRaw = decoded['lng'] ?? decoded['longitude'] ?? decoded['Longitude'] ?? decoded['Lng'] ?? decoded['long'] ?? decoded['Long'];
+        if (latRaw != null && lngRaw != null) {
+          final lat = double.tryParse(latRaw.toString());
+          final lng = double.tryParse(lngRaw.toString());
+          if (lat != null && lng != null) return (lat: lat, lng: lng);
+        }
+      }
+    } catch (_) {}
+
+    final queryRegex = RegExp(r'(?:query|q)=(-?\d+\.?\d*),(-?\d+\.?\d*)');
+    final qMatch = queryRegex.firstMatch(str);
+    if (qMatch != null) {
+      final lat = double.tryParse(qMatch.group(1)!);
+      final lng = double.tryParse(qMatch.group(2)!);
+      if (lat != null && lng != null) return (lat: lat, lng: lng);
+    }
+
+    final atRegex = RegExp(r'@(-?\d+\.?\d*),(-?\d+\.?\d*)');
+    final atMatch = atRegex.firstMatch(str);
+    if (atMatch != null) {
+      final lat = double.tryParse(atMatch.group(1)!);
+      final lng = double.tryParse(atMatch.group(2)!);
+      if (lat != null && lng != null) return (lat: lat, lng: lng);
+    }
+
+    final directCoordRegex = RegExp(r'(-?\d+\.\d{3,}),\s*(-?\d+\.\d{3,})');
+    final dMatch = directCoordRegex.firstMatch(str);
+    if (dMatch != null) {
+      final lat = double.tryParse(dMatch.group(1)!);
+      final lng = double.tryParse(dMatch.group(2)!);
+      if (lat != null && lng != null) return (lat: lat, lng: lng);
+    }
+
+    return null;
+  }
+
+  /// Cek apakah dua konten pesan lokasi merujuk pada titik koordinat yang sama
+  static bool isLocationMatch(String? content1, String? content2) {
+    if (content1 == null || content2 == null) return false;
+    final c1 = content1.trim();
+    final c2 = content2.trim();
+    if (c1.isEmpty || c2.isEmpty) return false;
+
+    // Direct string match
+    if (c1.toLowerCase() == c2.toLowerCase()) return true;
+
+    final coords1 = parseLocationCoordsStatic(c1);
+    final coords2 = parseLocationCoordsStatic(c2);
+    if (coords1 != null && coords2 != null) {
+      return (coords1.lat - coords2.lat).abs() < 0.0001 &&
+          (coords1.lng - coords2.lng).abs() < 0.0001;
+    }
+    return false;
+  }
+
   /// Cek apakah nama file terlihat seperti gambar
   static bool _isImageFile(String fileName) {
     final ext = fileName.contains('.') ? fileName.split('.').last.toLowerCase() : '';
@@ -267,7 +739,46 @@ class Message {
   factory Message.fromJson(Map<String, dynamic> json, String currentUserEmail, {String? tenantId, String? contactId}) {
     String id = json['Id']?.toString() ?? '';
     final rawIdAlias = json['IdAlias']?.toString() ?? '';
-    final parsedIdAlias = (rawIdAlias.isNotEmpty && rawIdAlias != '0') ? rawIdAlias : null;
+    String? parsedIdAlias = (rawIdAlias.isNotEmpty && rawIdAlias != '0') ? rawIdAlias : null;
+
+    if (parsedIdAlias == null || parsedIdAlias.isEmpty) {
+      final altAlias = json['idAlias']?.toString() ??
+          json['id_alias']?.toString() ??
+          json['MsgId']?.toString() ??
+          json['msgId']?.toString() ??
+          json['Wamid']?.toString() ??
+          json['wamid']?.toString() ??
+          json['KeyId']?.toString() ??
+          json['keyId']?.toString() ??
+          json['ExternalId']?.toString() ??
+          json['extId']?.toString() ??
+          json['ExtId']?.toString();
+      if (altAlias != null && altAlias.isNotEmpty && altAlias != '0') {
+        parsedIdAlias = altAlias;
+      }
+    }
+
+    // Ekstrak WhatsApp key.id atau Telegram message_id dari payload Msg jika ada
+    if (parsedIdAlias == null || parsedIdAlias.isEmpty) {
+      try {
+        final m = json['Msg'];
+        dynamic decoded = m;
+        if (m is String && m.trim().startsWith('{')) {
+          decoded = jsonDecode(m.trim());
+        }
+        if (decoded is Map) {
+          if (decoded['key'] is Map && decoded['key']['id'] != null) {
+            parsedIdAlias = decoded['key']['id'].toString();
+          } else if (decoded['message'] is Map && decoded['message']['message_id'] != null) {
+            parsedIdAlias = decoded['message']['message_id'].toString();
+          } else if (decoded['edited_message'] is Map && decoded['edited_message']['message_id'] != null) {
+            parsedIdAlias = decoded['edited_message']['message_id'].toString();
+          } else if (decoded['message_id'] != null) {
+            parsedIdAlias = decoded['message_id'].toString();
+          }
+        }
+      } catch (_) {}
+    }
 
     if (id == '0' || id.isEmpty) {
       id = json['IdAlias']?.toString() ?? json['IdAccount']?.toString() ?? json['id']?.toString() ?? '';
@@ -308,7 +819,39 @@ class Message {
     // Tangani format String maupun Map untuk 'Msg'
     String content = '';
     final rawMsg = json['Msg'];
-    if (rawMsg is String) {
+    // Ekstrak info edit dari json secara menyeluruh atau dari rawMsg
+    final editInfoFromMsg = extractEditInfo(rawMsg);
+    final editInfoFromJson = extractEditInfo(json);
+    final editInfo = editInfoFromJson.isEdit ? editInfoFromJson : editInfoFromMsg;
+
+    bool isEditedMsg = editInfo.isEdit ||
+        json['IsEdited'] == true ||
+        json['IsEdited'] == 1 ||
+        json['IsEdited'] == 'true' ||
+        json['isEdited'] == true ||
+        json['isEdited'] == 1 ||
+        json['isEdited'] == 'true' ||
+        json['is_edited'] == true ||
+        json['is_edited'] == 1 ||
+        json['Edited'] == true ||
+        json['Edited'] == 1 ||
+        json['edited'] == true ||
+        json['Type'] == 14 ||
+        json['Type'] == '14';
+    String? editTargetId = editInfo.targetId;
+    if (editTargetId == null || editTargetId.isEmpty) {
+      final rawTarget = json['EditTargetId']?.toString() ?? json['editTargetId']?.toString();
+      if (rawTarget != null && rawTarget.trim().isNotEmpty && rawTarget.trim() != '0' && rawTarget.trim() != 'null') {
+        editTargetId = rawTarget.trim();
+      }
+    }
+    if (editTargetId != null && (editTargetId.isEmpty || editTargetId == '0' || editTargetId == 'null' || editTargetId == id)) {
+      editTargetId = null;
+    }
+
+    if (editInfo.text != null && editInfo.text!.isNotEmpty) {
+      content = editInfo.text!;
+    } else if (rawMsg is String) {
       content = rawMsg;
     } else if (rawMsg is Map) {
       content = rawMsg['msg']?.toString() ??
@@ -318,6 +861,46 @@ class Message {
           rawMsg['caption']?.toString() ??
           rawMsg['Caption']?.toString() ??
           rawMsg.toString();
+    }
+
+    if (!isEditedMsg &&
+        (json['Edited'] == true ||
+            json['Edited'] == 1 ||
+            json['edited'] == true ||
+            json['edited'] == 1 ||
+            json['IsEdit'] == true ||
+            json['IsEdit'] == 1 ||
+            json['isEdit'] == true ||
+            json['isEdit'] == 1 ||
+            (json['EditDate'] != null &&
+                json['EditDate'].toString().isNotEmpty &&
+                json['EditDate'].toString() != '0' &&
+                json['EditDate'].toString() != 'null') ||
+            (json['edit_date'] != null &&
+                json['edit_date'].toString().isNotEmpty &&
+                json['edit_date'].toString() != '0' &&
+                json['edit_date'].toString() != 'null') ||
+            (json['EditedAt'] != null &&
+                json['EditedAt'].toString().isNotEmpty &&
+                json['EditedAt'].toString() != 'null') ||
+            (json['editedAt'] != null &&
+                json['editedAt'].toString().isNotEmpty &&
+                json['editedAt'].toString() != 'null'))) {
+      isEditedMsg = true;
+    }
+
+    if (editTargetId == null || editTargetId.isEmpty) {
+      final fallbackTarget = json['TargetId']?.toString() ??
+          json['targetId']?.toString() ??
+          json['OriginalId']?.toString() ??
+          json['originalId']?.toString();
+      if (fallbackTarget != null &&
+          fallbackTarget.isNotEmpty &&
+          fallbackTarget != '0' &&
+          fallbackTarget != 'null' &&
+          fallbackTarget != id) {
+        editTargetId = fallbackTarget;
+      }
     }
     
     // Jika content masih kosong atau hanya berupa string object/array kosong, coba ambil dari field lain
@@ -337,22 +920,29 @@ class Message {
 
     // Jika content adalah string JSON (misal bot response dari Telegram/WhatsApp), ekstrak teks aslinya
     if (content.startsWith('{') && !content.contains('"File"') && !content.contains('"Filename"')) {
-      try {
-        final decoded = jsonDecode(content);
-        if (decoded is Map) {
-          final extracted = decoded['text']?.toString() ??
-              decoded['Text']?.toString() ??
-              decoded['caption']?.toString() ??
-              decoded['Caption']?.toString() ??
-              decoded['msg']?.toString() ??
-              decoded['Msg']?.toString() ??
-              decoded['body']?.toString() ??
-              decoded['message']?.toString();
-          if (extracted != null && extracted.isNotEmpty && !extracted.startsWith('{')) {
-            content = extracted;
+      final innerEditInfo = extractEditInfo(content);
+      if (innerEditInfo.text != null && innerEditInfo.text!.isNotEmpty) {
+        content = innerEditInfo.text!;
+        isEditedMsg = true;
+        editTargetId ??= innerEditInfo.targetId;
+      } else {
+        try {
+          final decoded = jsonDecode(content);
+          if (decoded is Map) {
+            final extracted = decoded['text']?.toString() ??
+                decoded['Text']?.toString() ??
+                decoded['caption']?.toString() ??
+                decoded['Caption']?.toString() ??
+                decoded['msg']?.toString() ??
+                decoded['Msg']?.toString() ??
+                decoded['body']?.toString() ??
+                decoded['message']?.toString();
+            if (extracted != null && extracted.isNotEmpty && !extracted.startsWith('{')) {
+              content = extracted;
+            }
           }
-        }
-      } catch (_) {}
+        } catch (_) {}
+      }
     }
 
     final isSystem = json['IsSystemMessage'] == true || 
@@ -407,7 +997,10 @@ class Message {
       final dirVal = json['Dir'] ?? json['Direction'] ?? json['dir'];
       final dirStr = dirVal?.toString().toLowerCase() ?? '';
       
-      if (agentIdVal != null && agentIdVal != 0 && agentIdVal.toString() != '0') {
+      if (dirStr == '1' || dirStr == 'in' || dirStr == 'inbound') {
+        // Dir 1 = Inbound (Pesan masuk dari pelanggan/customer)
+        isMe = false;
+      } else if (agentIdVal != null && agentIdVal != 0 && agentIdVal.toString() != '0') {
         // AgentId ada dan bukan 0 -> pesan dikirim oleh agen (kita)
         isMe = true;
       } else if (json['IsMe'] == true || json['IsOutbound'] == true || json['IsOutBound'] == true || json['Outbound'] == true || json['isOutbound'] == true) {
@@ -415,7 +1008,8 @@ class Message {
       } else if (json['IsNobox'] == 1 || json['IsNobox'] == true || json['IsNobox']?.toString() == '1') {
         // Dari log aktual, NoBox menandai pesan outbound channel dengan IsNobox: 1
         isMe = true;
-      } else if (dirStr == '1' || dirStr == '2' || dirStr == 'out' || dirStr == 'outbound' || dirStr == 'true') {
+      } else if (dirStr == '2' || dirStr == 'out' || dirStr == 'outbound') {
+        // Dir 2 = Outbound (Pesan keluar dari bisnis ke customer)
         isMe = true;
       } else {
         // Deteksi kuat: Jika pengirim sama dengan ID Akun Channel (ChAccId), maka ini pesan dari KITA (agen/bisnis)
@@ -427,7 +1021,7 @@ class Message {
           isMe = true;
         } else if (extSenderId.isNotEmpty && extChAccId.isNotEmpty && extSenderId == extChAccId) {
           isMe = true;
-        } else if (extSenderId.isNotEmpty && extFrom.isNotEmpty && extSenderId == extFrom && (dirStr == 'out' || dirStr == 'outbound' || dirStr == '1' || dirStr == '2')) {
+        } else if (extSenderId.isNotEmpty && extFrom.isNotEmpty && extSenderId == extFrom && (dirStr == 'out' || dirStr == 'outbound' || dirStr == '2')) {
           isMe = true;
         } else {
           // Fallback: cek kecocokan email
@@ -563,9 +1157,15 @@ class Message {
           final fileMap = decoded is List ? (decoded.isNotEmpty ? decoded.first : {}) : decoded;
           if (fileMap is Map) {
             if (fileMap['Filename'] != null) filePath = fileMap['Filename'].toString();
+            else if (fileMap['File'] != null) filePath = fileMap['File'].toString();
+            else if (fileMap['file'] != null) filePath = fileMap['file'].toString();
+            else if (fileMap['Path'] != null) filePath = fileMap['Path'].toString();
+            else if (fileMap['path'] != null) filePath = fileMap['path'].toString();
             else if (fileMap['url'] != null) filePath = fileMap['url'].toString();
             else if (fileMap['Url'] != null) filePath = fileMap['Url'].toString();
             else if (fileMap['URL'] != null) filePath = fileMap['URL'].toString();
+            else if (fileMap['Src'] != null) filePath = fileMap['Src'].toString();
+            else if (fileMap['src'] != null) filePath = fileMap['src'].toString();
             else if (fileMap['link'] != null) filePath = fileMap['link'].toString();
             else if (fileMap['Link'] != null) filePath = fileMap['Link'].toString();
             else {
@@ -582,12 +1182,14 @@ class Message {
         } catch (_) {}
       }
       
-      // Bersihkan tipe MIME atau parameter query (misal: .ogg; codecs=opus)
-      if (filePath.contains(';')) {
-        filePath = filePath.split(';').first;
-      }
-      if (filePath.contains('?')) {
-        filePath = filePath.split('?').first;
+      // Bersihkan tipe MIME (; codecs=opus) tanpa merusak query parameter signed URL (?oh=...)
+      if (!filePath.startsWith('http://') && !filePath.startsWith('https://')) {
+        if (filePath.contains(';')) {
+          filePath = filePath.split(';').first;
+        }
+        if (filePath.contains('?')) {
+          filePath = filePath.split('?').first;
+        }
       }
       return filePath.trim();
     }
@@ -595,8 +1197,24 @@ class Message {
     String formatMediaUrl(String path) {
       if (path.isEmpty) return path;
       var raw = path.replaceAll('\\', '/').trim();
-      if (raw.startsWith('http://') || raw.startsWith('https://')) return raw;
-      if (raw.startsWith('/')) raw = raw.substring(1);
+      if (raw.startsWith('//')) return 'https:$raw';
+      if (raw.startsWith('http://') || raw.startsWith('https://')) {
+        if (raw.toLowerCase().startsWith('http://') &&
+            RegExp(r'^http://([a-z0-9-]+\.)*nobox\.ai/', caseSensitive: false).hasMatch(raw)) {
+          return 'https://${raw.substring(7)}';
+        }
+        return raw;
+      }
+      if (raw.startsWith('~/')) raw = raw.substring(2);
+      while (raw.contains('/upload/upload/')) {
+        raw = raw.replaceAll('/upload/upload/', '/upload/');
+      }
+      if (raw.toLowerCase().startsWith('id.nobox.ai/')) {
+        return 'https://$raw';
+      }
+      while (raw.startsWith('/')) {
+        raw = raw.substring(1);
+      }
       if (raw.toLowerCase().startsWith('upload/')) {
         return 'https://id.nobox.ai/$raw';
       }
@@ -684,21 +1302,45 @@ class Message {
     String? docName;
     String? docUrl;
 
+    String parseLocationCoordinates(dynamic rawData) {
+      if (rawData == null) return '';
+      final str = rawData.toString().trim();
+      if (str.isEmpty) return '';
+      if (str.contains('[-{=||=}-]')) return str;
+
+      final coords = Message.parseLocationCoordsStatic(str);
+      if (coords != null) {
+        return '${coords.lat}[-{=||=}-]${coords.lng}';
+      }
+      return str;
+    }
+
     final bool isLocation = content.contains('[-{=||=}-]') ||
         (json['Msg'] != null && json['Msg'].toString().contains('[-{=||=}-]')) ||
         (json['Content'] != null && json['Content'].toString().contains('[-{=||=}-]')) ||
         typeVal == '15' ||
         typeVal == '11' ||
-        (json['Msg'] != null && json['Msg'].toString().toLowerCase().contains('"lat":'));
+        (json['Msg'] != null && json['Msg'].toString().toLowerCase().contains('"lat":')) ||
+        content.contains('maps.google.com') ||
+        content.contains('google.com/maps') ||
+        content.contains('maps.app.goo.gl');
 
     if (isLocation) {
       msgType = MessageType.text;
-      final rawCoord = (json['Msg']?.toString().contains('[-{=||=}-]') == true)
+      final rawCoordSource = (json['Msg']?.toString().isNotEmpty == true && json['Msg'].toString() != 'null')
           ? json['Msg'].toString()
-          : ((json['Content']?.toString().contains('[-{=||=}-]') == true)
+          : ((json['Content']?.toString().isNotEmpty == true && json['Content'].toString() != 'null')
               ? json['Content'].toString()
               : content);
-      content = rawCoord;
+      if (rawCoordSource.contains('google.com/maps') ||
+          rawCoordSource.contains('maps.google.com') ||
+          rawCoordSource.contains('maps.app.goo.gl') ||
+          rawCoordSource.contains('📍 Lokasi')) {
+        content = rawCoordSource;
+      } else {
+        final parsedCoord = parseLocationCoordinates(rawCoordSource);
+        content = parsedCoord.isNotEmpty ? parsedCoord : (content.isNotEmpty ? content : '📍 Location');
+      }
     } else if (json['Files'] != null && json['Files'] is List && (json['Files'] as List).isNotEmpty) {
       final firstFile = (json['Files'] as List).first;
       final filePath = extractFilePath(firstFile);
@@ -748,8 +1390,19 @@ class Message {
         imgUrl = formatMediaUrl(filePath);
       } else if (typeVal == '15' || typeVal == '11' || (json['Msg'] != null && json['Msg'].toString().toLowerCase().contains('"lat":'))) {
         msgType = MessageType.text;
-        if (!content.contains('[-{=||=}-]')) {
-          content = '📍 Location';
+        final rawSource = json['Msg']?.toString() ?? json['Content']?.toString() ?? content;
+        if (rawSource.contains('google.com/maps') ||
+            rawSource.contains('maps.google.com') ||
+            rawSource.contains('maps.app.goo.gl') ||
+            rawSource.contains('📍 Lokasi')) {
+          content = rawSource;
+        } else {
+          final parsed = parseLocationCoordinates(rawSource);
+          if (parsed.isNotEmpty && parsed.contains('[-{=||=}-]')) {
+            content = parsed;
+          } else if (!content.contains('[-{=||=}-]') && !content.contains('google.com/maps') && !content.contains('maps.google.com')) {
+            content = '📍 Location';
+          }
         }
       } else if (typeVal == '14' || typeVal == '10') {
         msgType = MessageType.text;
@@ -816,8 +1469,19 @@ class Message {
         imgUrl = formatMediaUrl(filePath);
       } else if (typeVal == '15' || typeVal == '11' || (json['Msg'] != null && json['Msg'].toString().toLowerCase().contains('"lat":'))) {
         msgType = MessageType.text;
-        if (!content.contains('[-{=||=}-]')) {
-          content = '📍 Location';
+        final rawSource = json['Msg']?.toString() ?? json['Content']?.toString() ?? content;
+        if (rawSource.contains('google.com/maps') ||
+            rawSource.contains('maps.google.com') ||
+            rawSource.contains('maps.app.goo.gl') ||
+            rawSource.contains('📍 Lokasi')) {
+          content = rawSource;
+        } else {
+          final parsed = parseLocationCoordinates(rawSource);
+          if (parsed.isNotEmpty && parsed.contains('[-{=||=}-]')) {
+            content = parsed;
+          } else if (!content.contains('[-{=||=}-]') && !content.contains('google.com/maps') && !content.contains('maps.google.com')) {
+            content = '📍 Location';
+          }
         }
       } else if (typeVal == '14' || typeVal == '10') {
         msgType = MessageType.text;
@@ -902,12 +1566,30 @@ class Message {
       }
     } else if (typeVal == '15' || typeVal == '11') {
       msgType = MessageType.text;
-      if (!content.contains('[-{=||=}-]')) {
-        content = '📍 Location';
+      final rawSource = json['Msg']?.toString() ?? json['Content']?.toString() ?? content;
+      if (rawSource.contains('google.com/maps') ||
+          rawSource.contains('maps.google.com') ||
+          rawSource.contains('maps.app.goo.gl') ||
+          rawSource.contains('📍 Lokasi')) {
+        content = rawSource;
+      } else {
+        final parsed = parseLocationCoordinates(rawSource);
+        if (parsed.isNotEmpty && parsed.contains('[-{=||=}-]')) {
+          content = parsed;
+        } else if (!content.contains('[-{=||=}-]') && !content.contains('google.com/maps') && !content.contains('maps.google.com')) {
+          content = '📍 Location';
+        }
       }
     } else if (typeVal == '14' || typeVal == '10') {
       msgType = MessageType.text;
-      content = '👤 Contact';
+      if (isEditedMsg || editInfo.isEdit) {
+        // WhatsApp / Baileys edit protocol message (Type 14)
+        if (editInfo.text != null && editInfo.text!.isNotEmpty) {
+          content = editInfo.text!;
+        }
+      } else if (content.contains('BEGIN:VCARD') || content.contains('vcard') || typeVal == '10') {
+        content = '👤 Contact';
+      }
     } else if (typeVal != null && typeVal.isNotEmpty) {
       // FIX: Catch-all untuk tipe pesan tidak dikenal (misal pesan edit WhatsApp dengan type baru)
       // Coba ekstrak teks readable sebelum fallback ke error
@@ -1043,9 +1725,14 @@ class Message {
       documentUrl: docUrl,
       ack: parsedAck,
       repliedMessage: parsedRepliedMsg,
+      replyId: (rawReplyId != null && rawReplyId.toString().isNotEmpty && rawReplyId.toString() != '0')
+          ? rawReplyId.toString()
+          : null,
       fromId: json['From']?.toString() ?? json['FromId']?.toString() ?? json['IdAccount']?.toString(),
       toId: json['To']?.toString() ?? json['ToId']?.toString() ?? json['ChAccId']?.toString(),
       roomId: json['RoomId']?.toString() ?? '',
+      isEdited: isEditedMsg,
+      editTargetId: editTargetId,
     );
 
       return parsedMsg;
@@ -1053,6 +1740,7 @@ class Message {
 
   Message copyWith({
     String? id,
+    String? idAlias,
     String? content,
     bool? isMe,
     String? time,
@@ -1071,9 +1759,14 @@ class Message {
     int? ack,
     String? fromId,
     String? toId,
+    String? roomId,
+    bool? isEdited,
+    String? editTargetId,
+    String? replyId,
   }) {
     return Message(
       id: id ?? this.id,
+      idAlias: idAlias ?? this.idAlias,
       content: content ?? this.content,
       isMe: isMe ?? this.isMe,
       time: time ?? this.time,
@@ -1092,12 +1785,17 @@ class Message {
       ack: ack ?? this.ack,
       fromId: fromId ?? this.fromId,
       toId: toId ?? this.toId,
+      roomId: roomId ?? this.roomId,
+      isEdited: isEdited ?? this.isEdited,
+      editTargetId: editTargetId ?? this.editTargetId,
+      replyId: replyId ?? this.replyId,
     );
   }
 
   Map<String, dynamic> toMap() {
     return {
       'id': id,
+      'idAlias': idAlias,
       'content': content,
       'isMe': isMe,
       'time': time,
@@ -1117,12 +1815,16 @@ class Message {
       'fromId': fromId,
       'toId': toId,
       'roomId': roomId,
+      'isEdited': isEdited,
+      'editTargetId': editTargetId,
+      'replyId': replyId ?? effectiveReplyId,
     };
   }
 
   factory Message.fromMap(Map<String, dynamic> map) {
     return Message(
       id: map['id']?.toString() ?? '',
+      idAlias: map['idAlias']?.toString(),
       content: map['content']?.toString() ?? '',
       isMe: map['isMe'] == true,
       time: map['time']?.toString() ?? '',
@@ -1148,6 +1850,9 @@ class Message {
       fromId: map['fromId']?.toString(),
       toId: map['toId']?.toString(),
       roomId: map['roomId']?.toString() ?? '',
+      isEdited: map['isEdited'] == true,
+      editTargetId: map['editTargetId']?.toString(),
+      replyId: map['replyId']?.toString() ?? map['ReplyId']?.toString(),
     );
   }
 }

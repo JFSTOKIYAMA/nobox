@@ -7,8 +7,9 @@ import '../../core/providers/chat_provider.dart';
 // =====================================================================
 // FITUR: Dialog Ubah Status Funnel
 // FILE: lib/presentation/widgets/add_funnel_dialog.dart
-// BARIS AWAL: 5 (setelah komentar ini)
-// FUNGSI: Menampilkan pop-up untuk memilih dan mengubah status pipeline/funnel pelanggan.
+// FUNGSI: Menampilkan pop-up model Select/Dropdown (Single Select)
+//         untuk memilih atau membuat status pipeline/funnel pelanggan
+//         sesuai referensi desain Nobox.
 // =====================================================================
 class AddFunnelDialog extends StatefulWidget {
   final String roomId;
@@ -36,53 +37,59 @@ class _AddFunnelDialogState extends State<AddFunnelDialog> {
   bool _isSaving = false;
   String? _errorMessage;
 
-  final TextEditingController _newFunnelController = TextEditingController();
-  bool _isCreateMode = false; // Toggle antara pilih yang ada vs buat baru
-
   @override
   void initState() {
     super.initState();
     _fetchFunnels();
   }
 
-  @override
-  void dispose() {
-    _newFunnelController.dispose();
-    super.dispose();
+  List<Map<String, String>> _parseFunnelItems(List<dynamic> rawItems) {
+    final List<Map<String, String>> parsed = [];
+    for (final item in rawItems) {
+      final String name =
+          item['Name']?.toString() ??
+          item['Nm']?.toString() ??
+          item['name']?.toString() ??
+          '';
+      final String id =
+          item['Id']?.toString() ?? item['id']?.toString() ?? '';
+      if (name.isNotEmpty && id.isNotEmpty) {
+        if (!parsed.any((p) => p['id'] == id)) {
+          parsed.add({'name': name, 'id': id});
+        }
+      }
+    }
+    return parsed;
   }
 
-  Future<void> _fetchFunnels() async {
+  String? _matchInitialSelection(List<Map<String, String>> options) {
+    final targetSelection = _selectedFunnelId ?? widget.initialFunnel;
+    if (targetSelection != null && targetSelection.isNotEmpty) {
+      for (final option in options) {
+        if (option['name'] == targetSelection ||
+            option['id'] == targetSelection) {
+          return option['id'];
+        }
+      }
+    }
+    return null;
+  }
+
+  Future<void> _fetchFunnels({bool forceRefresh = false}) async {
     setState(() {
       _isLoading = true;
       _errorMessage = null;
     });
 
     try {
-      final response = await _filterApiService.getFunnels();
+      final chatProvider = Provider.of<ChatProvider>(context, listen: false);
+      final funnelData =
+          await chatProvider.getFunnels(forceRefresh: forceRefresh);
       if (!mounted) return;
 
-      if (!response.isError && response.data != null) {
-        final List<Map<String, String>> parsed = [];
-        for (final item in response.data!) {
-          final String name =
-              item['Name']?.toString() ?? item['Nm']?.toString() ?? '';
-          final String id = item['Id']?.toString() ?? '';
-          if (name.isNotEmpty && id.isNotEmpty) {
-            parsed.add({'name': name, 'id': id});
-          }
-        }
-
-        // Match initialFunnel to pre-select the correct dropdown value
-        String? matchedId;
-        if (widget.initialFunnel != null && widget.initialFunnel!.isNotEmpty) {
-          for (final option in parsed) {
-            if (option['name'] == widget.initialFunnel ||
-                option['id'] == widget.initialFunnel) {
-              matchedId = option['id'];
-              break;
-            }
-          }
-        }
+      if (funnelData != null && funnelData.isNotEmpty) {
+        final parsed = _parseFunnelItems(funnelData);
+        final matchedId = _matchInitialSelection(parsed);
 
         setState(() {
           _funnelOptions = parsed;
@@ -90,10 +97,24 @@ class _AddFunnelDialogState extends State<AddFunnelDialog> {
           _isLoading = false;
         });
       } else {
-        setState(() {
-          _errorMessage = response.error ?? 'Failed to load funnel stages';
-          _isLoading = false;
-        });
+        final response = await _filterApiService.getFunnels();
+        if (!mounted) return;
+
+        if (!response.isError && response.data != null) {
+          final parsed = _parseFunnelItems(response.data!);
+          final matchedId = _matchInitialSelection(parsed);
+
+          setState(() {
+            _funnelOptions = parsed;
+            _selectedFunnelId = matchedId;
+            _isLoading = false;
+          });
+        } else {
+          setState(() {
+            _errorMessage = response.error ?? 'Failed to load funnel stages';
+            _isLoading = false;
+          });
+        }
       }
     } catch (e) {
       debugPrint('AddFunnelDialog: Error fetching funnels: $e');
@@ -101,6 +122,84 @@ class _AddFunnelDialogState extends State<AddFunnelDialog> {
       setState(() {
         _errorMessage = 'An error occurred while loading funnel stages.';
         _isLoading = false;
+      });
+    }
+  }
+
+  void _showCreateFunnelDialog() {
+    final nameController = TextEditingController();
+    showDialog(
+      context: context,
+      builder: (ctx) {
+        final isDark = Theme.of(ctx).brightness == Brightness.dark;
+        return AlertDialog(
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+          backgroundColor: isDark ? const Color(0xFF1F2C34) : Colors.white,
+          title: Text(
+            'Buat Funnel Baru',
+            style: TextStyle(
+              fontSize: 18,
+              fontWeight: FontWeight.bold,
+              color: isDark ? Colors.white : const Color(0xFF1E88E5),
+            ),
+          ),
+          content: TextField(
+            controller: nameController,
+            autofocus: true,
+            style: TextStyle(color: isDark ? Colors.white : Colors.black87),
+            decoration: InputDecoration(
+              hintText: 'Nama Funnel Stage',
+              hintStyle: TextStyle(
+                color: isDark ? Colors.grey.shade500 : Colors.grey.shade400,
+              ),
+              border: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(12),
+              ),
+              contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('Batal'),
+            ),
+            ElevatedButton(
+              onPressed: () {
+                final newName = nameController.text.trim();
+                if (newName.isEmpty) return;
+                Navigator.pop(ctx);
+                _addNewFunnelOption(newName);
+              },
+              style: ElevatedButton.styleFrom(
+                backgroundColor: const Color(0xFF1E88E5),
+                foregroundColor: Colors.white,
+                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+              ),
+              child: const Text('Tambah'),
+            ),
+          ],
+        );
+      },
+    );
+  }
+
+  void _addNewFunnelOption(String newName) {
+    final existingIndex = _funnelOptions.indexWhere(
+      (f) => (f['name'] ?? '').toLowerCase() == newName.toLowerCase(),
+    );
+    if (existingIndex != -1) {
+      setState(() {
+        _selectedFunnelId = _funnelOptions[existingIndex]['id'];
+      });
+    } else {
+      final tempId = '__new__:$newName';
+      setState(() {
+        _funnelOptions.insert(0, {
+          'id': tempId,
+          'name': newName,
+          'isNew': 'true',
+        });
+        _selectedFunnelId = tempId;
       });
     }
   }
@@ -118,16 +217,47 @@ class _AddFunnelDialogState extends State<AddFunnelDialog> {
     setState(() => _isSaving = true);
 
     try {
+      String funnelIdToSave = selectedOption['id']!;
+      String funnelNameToSave = selectedOption['name']!;
+
+      if (selectedOption['isNew'] == 'true') {
+        // 1. Panggil API NoBox Server untuk membuat Master Funnel baru
+        final createRes = await _chatService.createFunnel(funnelNameToSave);
+        if (!mounted) return;
+
+        if (createRes.isError || createRes.data == null) {
+          setState(() => _isSaving = false);
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text(createRes.error ?? 'Gagal membuat funnel baru'),
+              backgroundColor: Colors.red.shade700,
+            ),
+          );
+          return;
+        }
+
+        funnelIdToSave = createRes.data!['id']!.toString();
+        funnelNameToSave = createRes.data!['name']!.toString();
+
+        final chatProvider = Provider.of<ChatProvider>(context, listen: false);
+        chatProvider.registerNewFunnel(
+          id: funnelIdToSave,
+          name: funnelNameToSave,
+        );
+        chatProvider.getFunnels(forceRefresh: true);
+      }
+
+      // 2. Terapkan funnel ke kontak chatroom
       final response = await _chatService.updateContactFunnel(
         widget.roomId,
-        _selectedFunnelId!,
+        funnelIdToSave,
       );
       if (!mounted) return;
 
       if (!response.isError && response.data == true) {
         if (!context.mounted) return;
         Navigator.pop(context);
-        widget.onSave(selectedOption['name']!, selectedOption['id']!);
+        widget.onSave(funnelNameToSave, funnelIdToSave);
 
         ScaffoldMessenger.of(context).hideCurrentSnackBar();
         ScaffoldMessenger.of(context).showSnackBar(
@@ -137,7 +267,7 @@ class _AddFunnelDialogState extends State<AddFunnelDialog> {
                 Icon(Icons.check_circle, color: Colors.white, size: 20),
                 SizedBox(width: 10),
                 Text(
-                  'Funnel successfully make it',
+                  'Funnel successfully updated',
                   style: TextStyle(
                     color: Colors.white,
                     fontWeight: FontWeight.w600,
@@ -172,294 +302,220 @@ class _AddFunnelDialogState extends State<AddFunnelDialog> {
     }
   }
 
-  Future<void> _handleCreateNewFunnel() async {
-    final newName = _newFunnelController.text.trim();
-    if (newName.isEmpty) {
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(const SnackBar(content: Text('Masukkan nama funnel')));
-      return;
-    }
-
-    setState(() => _isSaving = true);
-
-    try {
-      // 1. Panggil API NoBox Server untuk membuat Master Funnel baru
-      final createRes = await _chatService.createFunnel(newName);
-      if (!mounted) return;
-
-      if (createRes.isError || createRes.data == null) {
-        setState(() => _isSaving = false);
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(createRes.error ?? 'Gagal membuat funnel baru'),
-          ),
-        );
-        return;
-      }
-
-      final newFunnelId = createRes.data!['id']!.toString();
-      final newFunnelName = createRes.data!['name']!.toString();
-
-      // 2. Daftarkan ke ChatProvider cache
-      Provider.of<ChatProvider>(
-        context,
-        listen: false,
-      ).registerNewFunnel(id: newFunnelId, name: newFunnelName);
-
-      // 3. Terapkan funnel baru ini ke kontak chatroom
-      await _chatService.updateContactFunnel(widget.roomId, newFunnelId);
-
-      if (!mounted) return;
-      Navigator.pop(context);
-      widget.onSave(newFunnelName, newFunnelId);
-
-      ScaffoldMessenger.of(context).hideCurrentSnackBar();
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Row(
-            children: [
-              Icon(Icons.check_circle, color: Colors.white, size: 20),
-              SizedBox(width: 10),
-              Text(
-                'Funnel successfully make it',
-                style: TextStyle(
-                  color: Colors.white,
-                  fontWeight: FontWeight.w600,
-                ),
-              ),
-            ],
-          ),
-          backgroundColor: Color(0xFF10B981),
-          behavior: SnackBarBehavior.floating,
-        ),
-      );
-    } catch (e) {
-      debugPrint('Error creating funnel: $e');
-      if (!mounted) return;
-      setState(() => _isSaving = false);
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Terjadi kesalahan saat membuat funnel')),
-      );
-    }
-  }
-
   @override
   Widget build(BuildContext context) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
+    final bool hasSelectedInOptions =
+        _funnelOptions.any((f) => f['id'] == _selectedFunnelId);
+    final String? dropdownValue =
+        hasSelectedInOptions ? _selectedFunnelId : null;
+    final bool canSave =
+        dropdownValue != null && !_isLoading && !_isSaving;
 
     return Dialog(
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
       backgroundColor: isDark ? const Color(0xFF1F2C34) : Colors.white,
-      child: Padding(
-        padding: const EdgeInsets.all(20),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-              children: [
-                const Text(
-                  'Set Funnel Stage',
-                  style: TextStyle(
-                    fontSize: 18,
-                    fontWeight: FontWeight.bold,
-                    color: Colors.blue,
+      insetPadding: const EdgeInsets.symmetric(horizontal: 24, vertical: 24),
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 380),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 20),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              // Header: Judul "Set Funnel Stage" & Tombol Tutup (X)
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  const Text(
+                    'Set Funnel Stage',
+                    style: TextStyle(
+                      fontSize: 18,
+                      fontWeight: FontWeight.bold,
+                      color: Color(0xFF1E88E5),
+                    ),
+                  ),
+                  InkWell(
+                    onTap: () => Navigator.pop(context),
+                    borderRadius: BorderRadius.circular(16),
+                    child: const Padding(
+                      padding: EdgeInsets.all(4),
+                      child: Icon(Icons.close, color: Color(0xFF1E88E5), size: 22),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 18),
+
+              // Tombol "+  + Buat Funnel Baru" (rata tengah)
+              Center(
+                child: InkWell(
+                  onTap: (_isLoading || _isSaving) ? null : _showCreateFunnelDialog,
+                  borderRadius: BorderRadius.circular(8),
+                  child: const Padding(
+                    padding: EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(Icons.add, size: 16, color: Color(0xFF1E88E5)),
+                        SizedBox(width: 4),
+                        Text(
+                          '+ Buat Funnel Baru',
+                          style: TextStyle(
+                            color: Color(0xFF1E88E5),
+                            fontSize: 14,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ],
+                    ),
                   ),
                 ),
-                InkWell(
-                  onTap: () => Navigator.pop(context),
-                  child: const Icon(Icons.close, color: Colors.blue),
-                ),
-              ],
-            ),
-            const SizedBox(height: 24),
-            _buildContent(isDark),
-            const SizedBox(height: 24),
-            _buildActions(),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _buildContent(bool isDark) {
-    return Column(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        // Toggle button: pilih dari daftar vs buat baru
-        TextButton.icon(
-          onPressed: () {
-            setState(() {
-              _isCreateMode = !_isCreateMode;
-            });
-          },
-          icon: Icon(_isCreateMode ? Icons.list : Icons.add, size: 18),
-          label: Text(
-            _isCreateMode ? 'Pilih dari daftar funnel' : '+ Buat Funnel Baru',
-          ),
-          style: TextButton.styleFrom(foregroundColor: Colors.blue),
-        ),
-        const SizedBox(height: 12),
-        if (_isCreateMode)
-          // Mode: Buat Funnel Baru
-          TextField(
-            controller: _newFunnelController,
-            style: TextStyle(color: isDark ? Colors.white : Colors.black87),
-            decoration: InputDecoration(
-              labelText: 'Nama Funnel Baru',
-              hintText: 'Contoh: Prospecting, Follow Up, Deal Closed',
-              border: OutlineInputBorder(
-                borderRadius: BorderRadius.circular(12),
               ),
-              prefixIcon: const Icon(Icons.add_task, color: Colors.blue),
-            ),
-            autofocus: true,
-          )
-        else ...[
-          // Mode: Pilih Funnel yang Ada
-          if (_isLoading)
-            const SizedBox(
-              height: 56,
-              child: Center(child: CircularProgressIndicator()),
-            )
-          else if (_errorMessage != null)
-            Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
+              const SizedBox(height: 18),
+
+              // Dropdown / Select Funnel Stage (Single Select)
+              Container(
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(
+                    color: isDark ? Colors.grey.shade700 : const Color(0xFFE0E0E0),
+                    width: 1.2,
+                  ),
+                  color: isDark ? const Color(0xFF263238) : Colors.white,
+                ),
+                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 2),
+                child: DropdownButtonHideUnderline(
+                  child: DropdownButton<String>(
+                    value: dropdownValue,
+                    isExpanded: true,
+                    dropdownColor: isDark ? const Color(0xFF1F2C34) : Colors.white,
+                    hint: Text(
+                      _isLoading ? 'Loading stages...' : 'Funnel Stage',
+                      style: TextStyle(
+                        color: isDark ? Colors.grey.shade400 : const Color(0xFF757575),
+                        fontSize: 15,
+                      ),
+                    ),
+                    icon: _isLoading
+                        ? const SizedBox(
+                            width: 18,
+                            height: 18,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        : const Icon(
+                            Icons.arrow_drop_down,
+                            color: Color(0xFF616161),
+                            size: 28,
+                          ),
+                    items: _funnelOptions.map((funnel) {
+                      return DropdownMenuItem<String>(
+                        value: funnel['id'],
+                        child: Text(
+                          funnel['name'] ?? '',
+                          style: TextStyle(
+                            color: isDark ? Colors.white : Colors.black87,
+                            fontSize: 15,
+                          ),
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      );
+                    }).toList(),
+                    onChanged: (_isLoading || _isSaving)
+                        ? null
+                        : (String? newValue) {
+                            setState(() {
+                              _selectedFunnelId = newValue;
+                            });
+                          },
+                  ),
+                ),
+              ),
+
+              if (_errorMessage != null) ...[
+                const SizedBox(height: 8),
                 Text(
                   _errorMessage!,
-                  style: const TextStyle(color: Colors.red),
+                  style: const TextStyle(color: Colors.red, fontSize: 12),
                   textAlign: TextAlign.center,
                 ),
-                const SizedBox(height: 8),
-                TextButton(
-                  onPressed: _fetchFunnels,
-                  child: const Text('Retry'),
-                ),
               ],
-            )
-          else if (_funnelOptions.isEmpty)
-            const SizedBox(
-              height: 56,
-              child: Center(
-                child: Text(
-                  'No funnel stages available.',
-                  style: TextStyle(color: Colors.grey),
-                ),
-              ),
-            )
-          else
-            DropdownButtonFormField<String>(
-              value: _selectedFunnelId,
-              isExpanded: true,
-              dropdownColor: isDark ? const Color(0xFF1F2C34) : Colors.white,
-              style: TextStyle(
-                color: isDark ? Colors.white : Colors.black87,
-                fontSize: 15,
-              ),
-              decoration: InputDecoration(
-                labelText: 'Funnel Stage',
-                labelStyle: TextStyle(
-                  color: isDark ? Colors.grey.shade400 : Colors.grey.shade600,
-                ),
-                border: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(12),
-                  borderSide: BorderSide(
-                    color: isDark ? Colors.grey.shade700 : Colors.grey.shade300,
-                  ),
-                ),
-                enabledBorder: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(12),
-                  borderSide: BorderSide(
-                    color: isDark ? Colors.grey.shade700 : Colors.grey.shade300,
-                  ),
-                ),
-                focusedBorder: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(12),
-                  borderSide: const BorderSide(color: Colors.blue, width: 2),
-                ),
-                contentPadding: const EdgeInsets.symmetric(
-                  horizontal: 16,
-                  vertical: 14,
-                ),
-              ),
-              items: _funnelOptions.map((funnel) {
-                return DropdownMenuItem(
-                  value: funnel['id'],
-                  child: Text(
-                    funnel['name']!,
-                    overflow: TextOverflow.ellipsis,
-                    maxLines: 1,
-                  ),
-                );
-              }).toList(),
-              onChanged: _isSaving
-                  ? null
-                  : (value) {
-                      setState(() {
-                        _selectedFunnelId = value;
-                      });
-                    },
-            ),
-        ],
-      ],
-    );
-  }
 
-  Widget _buildActions() {
-    return Row(
-      children: [
-        Expanded(
-          child: OutlinedButton(
-            onPressed: _isSaving ? null : () => Navigator.pop(context),
-            style: OutlinedButton.styleFrom(
-              side: const BorderSide(color: Colors.blue),
-              shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(24),
-              ),
-              padding: const EdgeInsets.symmetric(vertical: 12),
-            ),
-            child: const Text(
-              'Cancel',
-              style: TextStyle(color: Colors.blue, fontWeight: FontWeight.w600),
-            ),
-          ),
-        ),
-        const SizedBox(width: 12),
-        Expanded(
-          child: ElevatedButton(
-            onPressed: _isCreateMode
-                ? (_isSaving ? null : _handleCreateNewFunnel)
-                : (_selectedFunnelId == null || _isLoading || _isSaving)
-                ? null
-                : _handleSave,
-            style: ElevatedButton.styleFrom(
-              backgroundColor: Colors.blue,
-              foregroundColor: Colors.white,
-              shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(24),
-              ),
-              elevation: 0,
-              padding: const EdgeInsets.symmetric(vertical: 12),
-            ),
-            child: _isSaving
-                ? const SizedBox(
-                    width: 20,
-                    height: 20,
-                    child: CircularProgressIndicator(
-                      strokeWidth: 2,
-                      color: Colors.white,
+              const SizedBox(height: 24),
+
+              // Tombol Aksi: Cancel dan Save
+              Row(
+                children: [
+                  Expanded(
+                    child: OutlinedButton(
+                      onPressed: _isSaving ? null : () => Navigator.pop(context),
+                      style: OutlinedButton.styleFrom(
+                        backgroundColor: isDark ? Colors.transparent : Colors.white,
+                        side: const BorderSide(color: Color(0xFF1E88E5), width: 1.5),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(24),
+                        ),
+                        padding: const EdgeInsets.symmetric(vertical: 12),
+                      ),
+                      child: const Text(
+                        'Cancel',
+                        style: TextStyle(
+                          color: Color(0xFF1E88E5),
+                          fontSize: 15,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
                     ),
-                  )
-                : Text(
-                    _isCreateMode ? 'Buat & Terapkan' : 'Save',
-                    style: const TextStyle(fontWeight: FontWeight.w600),
                   ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: ElevatedButton(
+                      onPressed: canSave ? _handleSave : null,
+                      style: ElevatedButton.styleFrom(
+                        backgroundColor: canSave
+                            ? const Color(0xFF1E88E5)
+                            : (isDark ? Colors.grey.shade800 : const Color(0xFFE0E0E0)),
+                        foregroundColor: canSave
+                            ? Colors.white
+                            : (isDark ? Colors.grey.shade600 : const Color(0xFF9E9E9E)),
+                        disabledBackgroundColor: isDark
+                            ? Colors.grey.shade800
+                            : const Color(0xFFE0E0E0),
+                        disabledForegroundColor: isDark
+                            ? Colors.grey.shade600
+                            : const Color(0xFF9E9E9E),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(24),
+                        ),
+                        elevation: 0,
+                        padding: const EdgeInsets.symmetric(vertical: 12),
+                      ),
+                      child: _isSaving
+                          ? const SizedBox(
+                              height: 18,
+                              width: 18,
+                              child: CircularProgressIndicator(
+                                strokeWidth: 2,
+                                valueColor:
+                                    AlwaysStoppedAnimation<Color>(Colors.white),
+                              ),
+                            )
+                          : const Text(
+                              'Save',
+                              style: TextStyle(
+                                fontSize: 15,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                    ),
+                  ),
+                ],
+              ),
+            ],
           ),
         ),
-      ],
+      ),
     );
   }
 }

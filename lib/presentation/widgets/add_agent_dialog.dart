@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../../core/providers/chat_provider.dart';
+import 'authenticated_avatar.dart';
 
 // =====================================================================
 // FITUR: Dialog Tambah Agen
@@ -337,21 +338,38 @@ class _AddAgentDialogState extends State<AddAgentDialog> {
                               ),
                               child: Row(
                                 children: [
-                                  CircleAvatar(
-                                    radius: 22,
-                                    backgroundColor: isDark
-                                        ? const Color(0xFF26384A)
-                                        : const Color(0xFFE5F0FF),
-                                    child: Text(
-                                      initial,
-                                      style: TextStyle(
-                                        color: isDark
-                                            ? const Color(0xFF60A5FA)
-                                            : const Color(0xFF3B82F6),
-                                        fontWeight: FontWeight.bold,
-                                        fontSize: 18,
-                                      ),
-                                    ),
+                                  Builder(
+                                    builder: (_) {
+                                      final agentPhoto = (agent['UserImage'] ??
+                                              agent['Photo'] ??
+                                              agent['AvatarUrl'] ??
+                                              agent['Img'])
+                                          ?.toString();
+                                      if (agentPhoto != null &&
+                                          agentPhoto.isNotEmpty &&
+                                          agentPhoto != 'null') {
+                                        return AuthenticatedAvatar(
+                                          imageUrl: agentPhoto,
+                                          size: 44,
+                                        );
+                                      }
+                                      return CircleAvatar(
+                                        radius: 22,
+                                        backgroundColor: isDark
+                                            ? const Color(0xFF26384A)
+                                            : const Color(0xFFE5F0FF),
+                                        child: Text(
+                                          initial,
+                                          style: TextStyle(
+                                            color: isDark
+                                                ? const Color(0xFF60A5FA)
+                                                : const Color(0xFF3B82F6),
+                                            fontWeight: FontWeight.bold,
+                                            fontSize: 18,
+                                          ),
+                                        ),
+                                      );
+                                    },
                                   ),
                                   const SizedBox(width: 12),
                                   Expanded(

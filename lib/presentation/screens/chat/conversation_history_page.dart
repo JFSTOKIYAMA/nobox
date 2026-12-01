@@ -4,6 +4,7 @@ import 'package:font_awesome_flutter/font_awesome_flutter.dart';
 import '../../../core/model/conversation.dart';
 import '../../../core/services/chat_service.dart';
 import '../../../core/theme/app_theme.dart';
+import '../../widgets/authenticated_avatar.dart';
 import '../../widgets/channel_icon.dart';
 import 'chat_detail_page.dart';
 
@@ -248,19 +249,10 @@ class _ConversationHistoryPageState extends State<ConversationHistoryPage> {
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               // ── Left: Avatar ──
-              CircleAvatar(
-                radius: 22,
-                backgroundColor: isDarkMode ? Colors.grey.shade700 : Colors.grey.shade300,
-                backgroundImage: (avatarUrl != null && avatarUrl.isNotEmpty)
-                    ? CachedNetworkImageProvider(avatarUrl)
-                    : null,
-                child: (avatarUrl == null || avatarUrl.isEmpty)
-                    ? Icon(
-                        conv.isGroup ? Icons.group : Icons.person,
-                        color: isDarkMode ? Colors.grey.shade400 : Colors.grey.shade500,
-                        size: 22,
-                      )
-                    : null,
+              AuthenticatedAvatar(
+                imageUrl: avatarUrl,
+                size: 44,
+                isGroup: conv.isGroup,
               ),
               const SizedBox(width: 12),
 

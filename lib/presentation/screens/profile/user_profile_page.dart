@@ -12,6 +12,8 @@ import '../../../core/app_config.dart';
 import '../../../core/services/api_client.dart';
 import '../../../core/utils/date_time_helper.dart';
 import '../../widgets/searchable_dropdown.dart';
+import '../../widgets/authenticated_avatar.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 class UserProfilePage extends StatefulWidget {
   const UserProfilePage({Key? key}) : super(key: key);
@@ -800,37 +802,67 @@ class _UserProfilePageState extends State<UserProfilePage> {
       // Tambahkan print ini agar Anda bisa melihat JSON persis yang dikirim
       debugPrint('>>> FINAL JSON PAYLOAD: ${jsonEncode(payload)}');
 
-      final response = await ApiClient().dio.post(
-        'Services/Administration/User/Update',
-        data: payload,
-      );
-
-      if (response.statusCode == 200) {
-        if (mounted) {
-          final dFormat = entity['FormatDate']?.toString() ?? 'DD/MM/YYYY';
-          final tFormat = entity['FormatTime']?.toString() ?? 'HH:mm';
-          context.read<ChatSettingsProvider>().setDateTimeFormat(dFormat, tFormat);
-          _showTopNotification('Profile saved successfully.', isError: false);
-          _cachedProfile = entity;
-          setState(() {
-            _userProfile = entity;
-            _isLoadingProfile = false;
-          });
-        }
-        // Sinkronisasi data profile dari server di background tanpa menahan UI
-        _fetchUserProfile(
-          int.tryParse(entity['EntityId'].toString()) ?? 0,
-          silent: true,
-        );
-        return;
-      } else {
-        if (mounted) {
-          _showTopNotification(
-            'Failed to save profile. Status: ${response.statusCode}',
-            durationSeconds: 5,
-          );
-        }
+      // ── STEP 1: NOTIFIKASI REALTIME — tampilkan langsung SEBELUM request server ──
+      if (mounted) {
+        final dFormat = entity['FormatDate']?.toString() ?? 'DD/MM/YYYY';
+        final tFormat = entity['FormatTime']?.toString() ?? 'HH:mm';
+        context.read<ChatSettingsProvider>().setDateTimeFormat(dFormat, tFormat);
+        _cachedProfile = entity;
+        setState(() {
+          _userProfile = entity;
+          _isLoadingProfile = false;
+        });
+        _showTopNotification('Profile saved successfully.', isError: false);
       }
+
+      // ── STEP 2: Sinkronisasi server di background, tidak menahan UI ──
+      final entityId = int.tryParse(entity['EntityId']?.toString() ?? '') ?? 0;
+      unawaited(() async {
+        try {
+          final response = await ApiClient().dio.post(
+            'Services/Administration/User/Update',
+            data: payload,
+          );
+
+          if (response.statusCode != 200 && mounted) {
+            _showTopNotification(
+              'Sync failed. Status: ${response.statusCode}',
+              durationSeconds: 5,
+            );
+          }
+        } catch (e) {
+          if (mounted) {
+            String errorMsg = e.toString();
+            if (e is DioException && e.response != null) {
+              errorMsg =
+                  'Status: ${e.response?.statusCode}\nBody: ${e.response?.data}';
+            }
+            _showTopNotification(
+              'Error saving profile:\n$errorMsg',
+              durationSeconds: 8,
+            );
+          }
+        }
+
+        // Simpan pembaruan user profile ke SharedPreferences
+        try {
+          final prefs = await SharedPreferences.getInstance();
+          final existingJson = prefs.getString(AppConfig.userDataKey);
+          Map<String, dynamic> mergedUser = {};
+          if (existingJson != null && existingJson.isNotEmpty) {
+            try {
+              mergedUser = jsonDecode(existingJson);
+            } catch (_) {}
+          }
+          mergedUser['UserImage'] = entity['UserImage'];
+          mergedUser['DisplayName'] =
+              entity['DisplayName'] ?? entity['Nm'] ?? mergedUser['DisplayName'];
+          await prefs.setString(AppConfig.userDataKey, jsonEncode(mergedUser));
+        } catch (_) {}
+
+        // Sinkronisasi data profile dari server di background tanpa menahan UI
+        _fetchUserProfile(entityId, silent: true);
+      }());
     } catch (e) {
       if (mounted) {
         String errorMsg = e.toString();
@@ -842,9 +874,9 @@ class _UserProfilePageState extends State<UserProfilePage> {
           'Error saving profile:\n$errorMsg',
           durationSeconds: 8,
         );
+        setState(() => _isLoadingProfile = false);
       }
     }
-    if (mounted) setState(() => _isLoadingProfile = false);
   }
 
   @override
@@ -1254,7 +1286,13 @@ class _UserProfilePageState extends State<UserProfilePage> {
   }
 
   Widget _buildUserImageArea(Color cardColor, Color borderColor) {
-    final String? serverImage = _userProfile?['UserImage']?.toString();
+    final String? serverImage = _userProfile?['UserImage']?.toString() ??
+        _userProfile?['userImage']?.toString() ??
+        _userProfile?['Photo']?.toString() ??
+        _userProfile?['photo']?.toString() ??
+        _userProfile?['AvatarUrl']?.toString() ??
+        _userProfile?['avatarUrl']?.toString() ??
+        _userProfile?['Img']?.toString();
     final bool hasLocalImage = _selectedImage != null;
     final bool hasServerImage = serverImage != null && serverImage.isNotEmpty;
     final bool hasImage = hasLocalImage || hasServerImage;
@@ -1367,16 +1405,12 @@ class _UserProfilePageState extends State<UserProfilePage> {
                                 InteractiveViewer(
                                   child: hasLocalImage
                                       ? Image.file(_selectedImage!)
-                                      : Image.network(
-                                          serverImage!.startsWith('http')
-                                              ? serverImage
-                                              : '${AppConfig.uploadUrl}$serverImage',
-                                          errorBuilder: (_, __, ___) =>
-                                              const Icon(
-                                            Icons.broken_image,
-                                            size: 64,
-                                            color: Colors.white,
-                                          ),
+                                      : AuthenticatedAvatar(
+                                          imageUrl: serverImage,
+                                          size: 280,
+                                          shape: BoxShape.rectangle,
+                                          borderRadius:
+                                              BorderRadius.circular(8),
                                         ),
                                 ),
                                 Positioned(
@@ -1404,18 +1438,11 @@ class _UserProfilePageState extends State<UserProfilePage> {
                               _selectedImage!,
                               fit: BoxFit.contain,
                             )
-                          : Image.network(
-                              serverImage!.startsWith('http')
-                                  ? serverImage
-                                  : '${AppConfig.uploadUrl}$serverImage',
-                              fit: BoxFit.contain,
-                              errorBuilder: (_, __, ___) => const Center(
-                                child: Icon(
-                                  Icons.broken_image,
-                                  size: 40,
-                                  color: Colors.grey,
-                                ),
-                              ),
+                          : AuthenticatedAvatar(
+                              imageUrl: serverImage,
+                              size: 80,
+                              shape: BoxShape.rectangle,
+                              borderRadius: BorderRadius.circular(4),
                             ),
                     ),
             ),

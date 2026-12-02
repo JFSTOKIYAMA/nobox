@@ -875,17 +875,25 @@ class Message {
             (json['EditDate'] != null &&
                 json['EditDate'].toString().isNotEmpty &&
                 json['EditDate'].toString() != '0' &&
-                json['EditDate'].toString() != 'null') ||
+                json['EditDate'].toString() != 'null' &&
+                !json['EditDate'].toString().startsWith('0001-') &&
+                !json['EditDate'].toString().startsWith('0000-')) ||
             (json['edit_date'] != null &&
                 json['edit_date'].toString().isNotEmpty &&
                 json['edit_date'].toString() != '0' &&
-                json['edit_date'].toString() != 'null') ||
+                json['edit_date'].toString() != 'null' &&
+                !json['edit_date'].toString().startsWith('0001-') &&
+                !json['edit_date'].toString().startsWith('0000-')) ||
             (json['EditedAt'] != null &&
                 json['EditedAt'].toString().isNotEmpty &&
-                json['EditedAt'].toString() != 'null') ||
+                json['EditedAt'].toString() != 'null' &&
+                !json['EditedAt'].toString().startsWith('0001-') &&
+                !json['EditedAt'].toString().startsWith('0000-')) ||
             (json['editedAt'] != null &&
                 json['editedAt'].toString().isNotEmpty &&
-                json['editedAt'].toString() != 'null'))) {
+                json['editedAt'].toString() != 'null' &&
+                !json['editedAt'].toString().startsWith('0001-') &&
+                !json['editedAt'].toString().startsWith('0000-')))) {
       isEditedMsg = true;
     }
 

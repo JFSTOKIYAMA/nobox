@@ -2692,16 +2692,19 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
                   final bool isContentChanged = msg.content.isNotEmpty &&
                       msg.content.trim() != oldMsg.content.trim() &&
                       !isUnsupportedWhatsAppContent(msg.content);
-                  final bool isEdited = isContentChanged || oldMsg.isEdited || msg.isEdited;
+                  final bool isEdited = oldMsg.isEdited || msg.isEdited;
+                  final bool shouldTakeServerContent =
+                      msg.isEdited || (!oldMsg.isEdited && isContentChanged);
 
                   _messages[matchIdx] = oldMsg.copyWith(
                     id: msg.id,
-                    content: isContentChanged ? msg.content : oldMsg.content,
+                    content: shouldTakeServerContent ? msg.content : oldMsg.content,
                     ack: msg.ack,
                     status: msg.ack >= 3 ? MessageStatus.delivered : MessageStatus.read,
                     isEdited: isEdited,
                   );
-                  if (isContentChanged) {
+                  if ((shouldTakeServerContent && isContentChanged) ||
+                      isEdited != oldMsg.isEdited) {
                     hasNewMessages = true;
                     debugPrint(
                       'ChatSync: ✏️ Updated incoming message index=$matchIdx ID=${msg.id} with new content: "${msg.content}"',
@@ -2732,7 +2735,9 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
                 final bool isContentChanged = msg.content.isNotEmpty &&
                     msg.content.trim() != oldMsg.content.trim() &&
                     !isUnsupportedWhatsAppContent(msg.content);
-                final bool isEdited = isContentChanged || oldMsg.isEdited || msg.isEdited;
+                final bool isEdited = oldMsg.isEdited || msg.isEdited;
+                final bool shouldTakeServerContent =
+                    msg.isEdited || (!oldMsg.isEdited && isContentChanged);
                 final updatedAck = msg.ack > oldMsg.ack ? msg.ack : oldMsg.ack;
 
                 _messages[existingMatchIdx] = oldMsg.copyWith(
@@ -2740,12 +2745,13 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
                   idAlias: (msg.idAlias != null && msg.idAlias!.isNotEmpty)
                       ? msg.idAlias
                       : oldMsg.idAlias,
-                  content: isContentChanged ? msg.content : oldMsg.content,
+                  content: shouldTakeServerContent ? msg.content : oldMsg.content,
                   isEdited: isEdited,
                   ack: updatedAck,
                   status: updatedAck >= 3 ? MessageStatus.delivered : MessageStatus.sent,
                 );
-                if (isContentChanged || isEdited != oldMsg.isEdited) {
+                if ((shouldTakeServerContent && isContentChanged) ||
+                    isEdited != oldMsg.isEdited) {
                   debugPrint(
                     'AckPolling: ✏️ Updated existing message index=$existingMatchIdx ID=${msg.id} with new content: "${msg.content}"',
                   );
@@ -2774,20 +2780,25 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
                 final bool isContentChanged = msg.content.isNotEmpty &&
                     msg.content.trim() != oldMsg.content.trim() &&
                     !isUnsupportedWhatsAppContent(msg.content);
-                final bool isEdited = isContentChanged || oldMsg.isEdited || msg.isEdited;
+                final bool isEdited = oldMsg.isEdited || msg.isEdited;
+                final bool shouldTakeServerContent =
+                    msg.isEdited || (!oldMsg.isEdited && isContentChanged);
                 final updatedAck = msg.ack > oldMsg.ack ? msg.ack : oldMsg.ack;
 
-                if (isContentChanged || updatedAck != oldMsg.ack || isEdited != oldMsg.isEdited) {
+                if ((shouldTakeServerContent && isContentChanged) ||
+                    updatedAck != oldMsg.ack ||
+                    isEdited != oldMsg.isEdited) {
                   _messages[existingIdx] = oldMsg.copyWith(
                     id: msg.id,
-                    content: isContentChanged ? msg.content : oldMsg.content,
+                    content: shouldTakeServerContent ? msg.content : oldMsg.content,
                     isEdited: isEdited,
                     ack: updatedAck,
                     status: updatedAck >= 3
                         ? MessageStatus.delivered
                         : MessageStatus.sent,
                   );
-                  if (isContentChanged) {
+                  if ((shouldTakeServerContent && isContentChanged) ||
+                      isEdited != oldMsg.isEdited) {
                     debugPrint(
                       'AckPolling: ✏️ Updated edited message ID=${msg.id} with new content: "${msg.content}"',
                     );
@@ -3017,16 +3028,26 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
             ? editInfo.text!
             : Message.extractReadableText(lastMsg);
 
+        bool isValidEditDate(dynamic raw) {
+          if (raw == null) return false;
+          final s = raw.toString().trim();
+          return s.isNotEmpty &&
+              s != '0' &&
+              s != 'null' &&
+              !s.startsWith('0001-') &&
+              !s.startsWith('0000-');
+        }
+
         final bool isSubSpvEdit = editInfo.isEdit ||
             roomData['IsEdited'] == true ||
             roomData['isEdited'] == true ||
             roomData['Edited'] == true ||
             roomData['IsEdit'] == true ||
             roomData['isEdit'] == true ||
-            roomData['EditDate'] != null ||
-            roomData['edit_date'] != null ||
-            roomData['EditedAt'] != null ||
-            roomData['editedAt'] != null ||
+            isValidEditDate(roomData['EditDate']) ||
+            isValidEditDate(roomData['edit_date']) ||
+            isValidEditDate(roomData['EditedAt']) ||
+            isValidEditDate(roomData['editedAt']) ||
             roomData['Type'] == 14 ||
             roomData['Type'] == '14' ||
             (editInfo.targetId != null && editInfo.targetId!.isNotEmpty);
@@ -3125,8 +3146,8 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
             }
           }
 
-          if (timeMatchIdx != -1) {
-            // Pesan dengan timestamp/sender yang sama ditemukan -> Update in-place jika diedit!
+          if (isSubSpvEdit && timeMatchIdx != -1) {
+            // Hanya update in-place sebagai edit jika event memang membawa sinyal edit eksplisit!
             final oldMsg = _messages[timeMatchIdx];
             final bool isContentChanged = readableLastMsg.trim() != oldMsg.content.trim() &&
                 !isUnsupportedWhatsAppContent(readableLastMsg);
@@ -3731,7 +3752,9 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
               final bool isContentChanged = echoMsg.isNotEmpty &&
                   echoMsg.trim() != existingMsg.content.trim() &&
                   !isUnsupportedWhatsAppContent(echoMsg);
-              final bool isEdited = isContentChanged || existingMsg.isEdited || editInfo.isEdit;
+              final bool isEdited = existingMsg.isEdited || editInfo.isEdit;
+              final bool shouldTakeServerContent =
+                  editInfo.isEdit || (!existingMsg.isEdited && isContentChanged);
 
               debugPrint(
                 'SignalR: 🔄 Updating echo message at index $matchIdx | ID: $updatedId | Ack: ${existingMsg.ack} -> $updatedAck | edited=$isEdited',
@@ -3741,14 +3764,15 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
                 idAlias: (echoIdAlias != null && echoIdAlias.isNotEmpty)
                     ? echoIdAlias
                     : existingMsg.idAlias,
-                content: isContentChanged ? echoMsg : existingMsg.content,
+                content: shouldTakeServerContent ? echoMsg : existingMsg.content,
                 isEdited: isEdited,
                 ack: updatedAck,
                 status: updatedAck >= 3
                     ? MessageStatus.delivered
                     : MessageStatus.sent,
               );
-              if (isContentChanged || isEdited != existingMsg.isEdited) {
+              if ((shouldTakeServerContent && isContentChanged) ||
+                  isEdited != existingMsg.isEdited) {
                 echoNeedsPersist = true;
               }
             }
@@ -3826,7 +3850,11 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
         final bool isContentChanged = newContent.isNotEmpty &&
             newContent.trim() != existingMsg.content.trim() &&
             !isUnsupportedWhatsAppContent(newContent);
-        final bool isEdited = isContentChanged || parsedMsg.isEdited || existingMsg.isEdited || editInfo.isEdit;
+        final bool isEdited =
+            parsedMsg.isEdited || existingMsg.isEdited || editInfo.isEdit;
+        final bool shouldTakeServerContent =
+            (parsedMsg.isEdited || editInfo.isEdit) ||
+                (!existingMsg.isEdited && isContentChanged);
 
         debugPrint(
           'SignalR: ⚠️ Pesan ID=$incomingId sudah ada di list. Content changed: $isContentChanged. Updating status/content: "$newContent".',
@@ -3838,7 +3866,7 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
               idAlias: (incomingIdAlias != null && incomingIdAlias.isNotEmpty)
                   ? incomingIdAlias
                   : existingMsg.idAlias,
-              content: isContentChanged ? newContent : existingMsg.content,
+              content: shouldTakeServerContent ? newContent : existingMsg.content,
               isEdited: isEdited,
               ack: updatedAck > existingMsg.ack ? updatedAck : existingMsg.ack,
               status: (updatedAck > existingMsg.ack ? updatedAck : existingMsg.ack) >= 3
@@ -3847,7 +3875,8 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
             );
           });
           _invalidateDisplayMessagesCache();
-          if (isContentChanged || isEdited != existingMsg.isEdited) {
+          if ((shouldTakeServerContent && isContentChanged) ||
+              isEdited != existingMsg.isEdited) {
             _savePersistentMessages();
             _syncLastMessageToProvider();
           }
@@ -4186,18 +4215,21 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
               final bool isContentChanged = newMessage.content.isNotEmpty &&
                   newMessage.content.trim() != existingMsg.content.trim() &&
                   !isUnsupportedWhatsAppContent(newMessage.content);
-              final bool isEdited = isContentChanged || existingMsg.isEdited || newMessage.isEdited;
+              final bool isEdited = existingMsg.isEdited || newMessage.isEdited;
+              final bool shouldTakeServerContent =
+                  newMessage.isEdited || (!existingMsg.isEdited && isContentChanged);
 
               _messages[matchIdx] = existingMsg.copyWith(
                 id: updatedId.isNotEmpty ? updatedId : null,
-                content: isContentChanged ? newMessage.content : existingMsg.content,
+                content: shouldTakeServerContent ? newMessage.content : existingMsg.content,
                 isEdited: isEdited,
                 ack: updatedAck,
                 status: updatedAck >= 3
                     ? MessageStatus.delivered
                     : MessageStatus.sent,
               );
-              if (isContentChanged || isEdited != existingMsg.isEdited) {
+              if ((shouldTakeServerContent && isContentChanged) ||
+                  isEdited != existingMsg.isEdited) {
                 _savePersistentMessages();
                 _syncLastMessageToProvider();
               }

@@ -404,6 +404,7 @@ class _AddContactDialogState extends State<AddContactDialog> {
           needReply: false,
           accountId: resolvedAccId,
           ctRealId: resolvedCtRealId,
+          extId: cleanPhone,
           link: resolvedLinkId,
           campaign: '',
           deal: '',
@@ -411,18 +412,39 @@ class _AddContactDialogState extends State<AddContactDialog> {
           groupId: '',
         );
 
-        // 3. Cek jika newRoomIdStr ternyata sudah ada di daftar chat (server mengembalikan room eksisting)
-        final serverExistingIdx = chatProvider.chats.indexWhere((c) => c.id == newRoomIdStr);
-        if (serverExistingIdx != -1) {
-          final existingServerChat = chatProvider.chats[serverExistingIdx];
-          targetChat = existingServerChat.copyWith(
+        // 3. Cek jika newRoomIdStr atau kontak/nomor yang sama ternyata sudah ada di daftar chat
+        final allChats = chatProvider.allChats;
+        final serverExistingIdx =
+            allChats.indexWhere((c) => c.id == newRoomIdStr);
+        final fallbackExisting = serverExistingIdx != -1
+            ? allChats[serverExistingIdx]
+            : chatProvider.findExistingUnresolvedChat(
+                contactId: hasServerEntityId ? serverEntityId : null,
+                phone: cleanPhone,
+                channelId: channelIdStr,
+                accountId: accountIdStr,
+              );
+        if (fallbackExisting != null) {
+          final resolvedId = (newRoomIdStr.isNotEmpty &&
+                  !RegExp(r'^1[6-9]\d{11}$').hasMatch(newRoomIdStr))
+              ? newRoomIdStr
+              : fallbackExisting.id;
+          targetChat = fallbackExisting.copyWith(
+            id: resolvedId,
             sender: name,
-            ctRealId: resolvedCtRealId.isNotEmpty ? resolvedCtRealId : existingServerChat.ctRealId,
+            ctRealId: resolvedCtRealId.isNotEmpty
+                ? resolvedCtRealId
+                : fallbackExisting.ctRealId,
+            extId: cleanPhone.isNotEmpty ? cleanPhone : fallbackExisting.extId,
             isGroup: false,
             groupId: '',
             groupName: '',
           );
-          chatProvider.updateLocalChat(targetChat);
+          if (resolvedId != fallbackExisting.id) {
+            chatProvider.insertLocalChat(targetChat);
+          } else {
+            chatProvider.updateLocalChat(targetChat);
+          }
         } else {
           // Sisipkan obrolan baru langsung ke daftar chat lokal (top of inbox)
           chatProvider.insertLocalChat(newChat);

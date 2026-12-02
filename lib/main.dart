@@ -26,9 +26,11 @@ import 'presentation/screens/chat/archive_list_page.dart';
 import 'core/utils/globals.dart';
 import 'presentation/screens/home/responsive_chat_home.dart';
 import 'core/model/message.dart';
+import 'presentation/widgets/authenticated_avatar.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
+  unawaited(AuthenticatedAvatar.ensureInitialized());
 
   // ANR FIX: Pada mode release, debugPrint() menulis log secara SINKRON ke
   // logcat. Log payload besar (JSON conversation, isi pesan, media) dapat

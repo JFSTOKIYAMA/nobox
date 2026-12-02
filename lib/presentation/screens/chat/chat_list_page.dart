@@ -1099,6 +1099,7 @@ class _ChatListPageState extends State<ChatListPage>
         // Cek apakah kontak ini sudah memiliki obrolan aktif yang belum resolved
         final existingChat = chatProvider.findExistingUnresolvedChat(
           contactId: contactId,
+          phone: phone,
           senderName: name,
         );
 
@@ -2662,9 +2663,13 @@ class _ChatListPageState extends State<ChatListPage>
                                             // dari data form + roomId, sisipkan ke daftar lokal, lalu
                                             // langsung navigasi (target <500ms). Sinkronisasi dilakukan
                                             // di latar belakang tanpa menghambat navigasi.
-                                            final String newRoomIdStr =
-                                                result['roomId']?.toString() ??
+                                            final String rawNewRoomId =
+                                                result['roomId']?.toString().trim() ??
                                                 '';
+                                            final String newRoomIdStr =
+                                                rawNewRoomId.isNotEmpty
+                                                ? rawNewRoomId
+                                                : '${DateTime.now().millisecondsSinceEpoch}';
 
                                             final resolvedCtId =
                                                 result['contactId']

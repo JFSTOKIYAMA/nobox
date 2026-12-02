@@ -127,6 +127,8 @@ class AuthenticatedCacheManager extends CacheManager with ImageCacheManager {
   AuthenticatedCacheManager._internal(String token)
       : super(Config(
           key,
+          stalePeriod: const Duration(days: 365),
+          maxNrOfCacheObjects: 2000,
           fileService: AuthFileService(token),
         ));
 }
@@ -148,6 +150,11 @@ class AuthenticatedAvatar extends StatefulWidget {
     this.shape = BoxShape.circle,
     this.borderRadius,
   });
+
+  /// Pre-inisialisasi cache manager lebih awal (misalnya saat startup di main.dart)
+  /// agar foto profil langsung tampil tanpa delay saat halaman chat pertama kali dibuka.
+  static Future<void> ensureInitialized() =>
+      _AuthenticatedAvatarState.ensureInitialized();
 
   /// Cek apakah path merupakan file lokal di penyimpanan perangkat.
   /// URL http/https harus dicek lebih dulu agar URL remote yang kebetulan
@@ -410,17 +417,8 @@ class AuthenticatedAvatar extends StatefulWidget {
           cleanUrl.replaceFirst('http://', 'https://'),
       };
 
-      PaintingBinding.instance.imageCache.clear();
-      PaintingBinding.instance.imageCache.clearLiveImages();
-
       if (_AuthenticatedAvatarState._sharedCacheManager == null) {
-        final token =
-            _AuthenticatedAvatarState._cachedToken ??
-            await _AuthenticatedAvatarState._storage.read(key: 'auth_token') ??
-            '';
-        _AuthenticatedAvatarState._cachedToken = token;
-        _AuthenticatedAvatarState._sharedCacheManager =
-            AuthenticatedCacheManager.forToken(token);
+        await ensureInitialized();
       }
 
       for (final target in variants) {
@@ -444,7 +442,28 @@ class _AuthenticatedAvatarState extends State<AuthenticatedAvatar> {
   static const _storage = FlutterSecureStorage();
   static String? _cachedToken;
   static AuthenticatedCacheManager? _sharedCacheManager;
+  static Future<void>? _initFuture;
   bool _isLoading = _sharedCacheManager == null;
+
+  static Future<void> ensureInitialized() {
+    if (_sharedCacheManager != null) return Future.value();
+    return _initFuture ??= () async {
+      try {
+        var token = (await _storage.read(key: 'auth_token') ?? '').trim();
+        if (token.isEmpty) {
+          final prefs = await SharedPreferences.getInstance();
+          token = (prefs.getString('auth_token') ?? '').trim();
+        }
+        _cachedToken = token;
+        _sharedCacheManager = AuthenticatedCacheManager.forToken(token);
+      } catch (_) {
+        _cachedToken ??= '';
+        _sharedCacheManager ??= AuthenticatedCacheManager.forToken('');
+      } finally {
+        _initFuture = null;
+      }
+    }();
+  }
 
   @override
   void initState() {
@@ -459,9 +478,7 @@ class _AuthenticatedAvatarState extends State<AuthenticatedAvatar> {
       if (mounted && _isLoading) setState(() => _isLoading = false);
       return;
     }
-    final token = await _storage.read(key: 'auth_token') ?? '';
-    _cachedToken = token;
-    _sharedCacheManager = AuthenticatedCacheManager.forToken(token);
+    await ensureInitialized();
     if (mounted) {
       setState(() {
         _isLoading = false;
@@ -532,7 +549,6 @@ class _AuthenticatedAvatarState extends State<AuthenticatedAvatar> {
 
     return clip(
       CachedNetworkImage(
-        key: ValueKey(effectiveUrl),
         imageUrl: effectiveUrl,
         cacheKey: effectiveUrl,
         cacheManager: _sharedCacheManager,
@@ -543,6 +559,9 @@ class _AuthenticatedAvatarState extends State<AuthenticatedAvatar> {
         maxWidthDiskCache: 200,
         maxHeightDiskCache: 200,
         fit: BoxFit.cover,
+        useOldImageOnUrlChange: true,
+        fadeInDuration: Duration.zero,
+        fadeOutDuration: Duration.zero,
         placeholder: (context, url) => Container(
           width: widget.size,
           height: widget.size,
@@ -563,7 +582,12 @@ class _AuthenticatedAvatarState extends State<AuthenticatedAvatar> {
                 height: widget.size,
                 memCacheWidth: memDimension,
                 memCacheHeight: memDimension,
+                maxWidthDiskCache: 200,
+                maxHeightDiskCache: 200,
                 fit: BoxFit.cover,
+                useOldImageOnUrlChange: true,
+                fadeInDuration: Duration.zero,
+                fadeOutDuration: Duration.zero,
                 placeholder: (_, __) => Container(
                   width: widget.size,
                   height: widget.size,

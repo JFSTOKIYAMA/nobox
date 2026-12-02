@@ -1380,45 +1380,57 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
                 }
 
                 // Lakukan sorting lokal untuk memastikan urutan sesuai waktu
+                String normDigits(String raw) {
+                  final d = raw.replaceAll(RegExp(r'[^0-9]'), '');
+                  if (d.startsWith('08')) return '628${d.substring(2)}';
+                  if (d.startsWith('8') && d.length >= 9 && d.length <= 13) {
+                    return '62$d';
+                  }
+                  return d;
+                }
+
+                final customerIdentifiers = <String>{
+                  for (final raw in [
+                    chat.effectiveIdExt,
+                    chat.extId,
+                    chat.ctRealId,
+                    chat.contactId,
+                    chat.link,
+                  ])
+                    if (raw.trim().isNotEmpty && raw.trim() != '0') ...[
+                      raw.replaceAll(RegExp(r'[^0-9]'), ''),
+                      normDigits(raw),
+                    ],
+                }..removeWhere((s) => s.isEmpty);
+
                 final sortedList = List<Message>.from(response.data!).map((m) {
-                  if (chat.ctRealId.isNotEmpty && chat.ctRealId != '0') {
-                    final cleanCtRealId = chat.ctRealId.replaceAll(
+                  if (!m.isSystemMessage && customerIdentifiers.isNotEmpty) {
+                    final rawTo = (m.toId ?? '').replaceAll(
                       RegExp(r'[^0-9]'),
                       '',
                     );
-                    final cleanContactId = chat.contactId.replaceAll(
+                    final normTo = normDigits(m.toId ?? '');
+                    final rawFrom = (m.fromId ?? '').replaceAll(
                       RegExp(r'[^0-9]'),
                       '',
                     );
-                    final cleanExtTo = (m.toId ?? '').replaceAll(
-                      RegExp(r'[^0-9]'),
-                      '',
-                    );
-                    final cleanExtFrom = (m.fromId ?? '').replaceAll(
-                      RegExp(r'[^0-9]'),
-                      '',
-                    );
+                    final normFrom = normDigits(m.fromId ?? '');
 
-                    if (cleanCtRealId.isNotEmpty) {
-                      bool matched = false;
-                      if (cleanExtTo.isNotEmpty &&
-                          (cleanExtTo == cleanCtRealId ||
-                              cleanExtTo == cleanContactId)) {
-                        m = m.copyWith(isMe: true);
-                        matched = true;
-                      } else if (cleanExtFrom.isNotEmpty &&
-                          (cleanExtFrom == cleanCtRealId ||
-                              (cleanContactId.isNotEmpty &&
-                                  cleanExtFrom == cleanContactId))) {
-                        m = m.copyWith(isMe: false);
-                        matched = true;
-                      }
+                    final bool toCustomer =
+                        (rawTo.isNotEmpty &&
+                            customerIdentifiers.contains(rawTo)) ||
+                        (normTo.isNotEmpty &&
+                            customerIdentifiers.contains(normTo));
+                    final bool fromCustomer =
+                        (rawFrom.isNotEmpty &&
+                            customerIdentifiers.contains(rawFrom)) ||
+                        (normFrom.isNotEmpty &&
+                            customerIdentifiers.contains(normFrom));
 
-                      if (!matched &&
-                          cleanExtFrom.isNotEmpty &&
-                          chat.groupId.isEmpty) {
-                        m = m.copyWith(isMe: true);
-                      }
+                    if (toCustomer && !fromCustomer) {
+                      m = m.copyWith(isMe: true);
+                    } else if (fromCustomer && !toCustomer) {
+                      m = m.copyWith(isMe: false);
                     }
                   }
                   return m;
@@ -1528,20 +1540,45 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
                         s.content.contains('Sticker');
 
                     if (isLocalVideoOrSticker && isServerVideoOrSticker) {
-                      final localUrl =
-                          localMsg.videoUrl ?? localMsg.imageUrl ?? '';
-                      final localFileName = localUrl.split('/').last;
-                      final serverUrl = s.videoUrl ?? s.imageUrl ?? '';
-
-                      if (localUrl.isNotEmpty &&
-                          serverUrl.isNotEmpty &&
-                          (localUrl == serverUrl ||
-                              serverUrl.contains(localFileName))) {
-                        return true;
+                      final serverUrl =
+                          s.videoUrl ?? s.imageUrl ?? s.documentUrl ?? '';
+                      for (final localCandidate in [
+                        localMsg.videoUrl,
+                        localMsg.imageUrl,
+                        localMsg.imagePath,
+                      ]) {
+                        if (localCandidate == null || localCandidate.isEmpty) {
+                          continue;
+                        }
+                        final localFileName =
+                            localCandidate.split('?').first.split('/').last;
+                        if (serverUrl.isNotEmpty &&
+                            (localCandidate == serverUrl ||
+                                (localFileName.isNotEmpty &&
+                                    serverUrl.contains(localFileName)))) {
+                          return true;
+                        }
                       }
 
                       if (s.isMe == localMsg.isMe && s.time == localMsg.time) {
                         return true;
+                      }
+                      if (s.isMe == localMsg.isMe &&
+                          s.rawTime.isNotEmpty &&
+                          localMsg.rawTime.isNotEmpty) {
+                        try {
+                          final ta = DateTime.parse(
+                            s.rawTime.replaceFirst(' ', 'T').replaceAll('ZZ', 'Z'),
+                          );
+                          final tb = DateTime.parse(
+                            localMsg.rawTime
+                                .replaceFirst(' ', 'T')
+                                .replaceAll('ZZ', 'Z'),
+                          );
+                          if (ta.difference(tb).inSeconds.abs() <= 90) {
+                            return true;
+                          }
+                        } catch (_) {}
                       }
                     }
 
@@ -2131,7 +2168,9 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
 
           for (var i = 0; i < _messages.length; i++) {
             final oldMsg = _messages[i];
-            if (oldMsg.isMe && oldMsg.id.isEmpty && oldMsg.ack != 4) {
+            if (oldMsg.isMe &&
+                (oldMsg.id.isEmpty || oldMsg.id.startsWith('temp_')) &&
+                oldMsg.ack != 4) {
               final newMsgIdx = newMessages.indexWhere((m) {
                 if (!m.isMe)
                   return false; // Harus sama-sama dari pengirim (isMe)
@@ -2214,14 +2253,34 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
                   }
                 } else if (oldMsg.messageType == MessageType.video ||
                     oldMsg.messageType == MessageType.sticker) {
-                  final checkUrl = oldMsg.videoUrl ?? oldMsg.imageUrl;
-                  if (checkUrl != null) {
-                    final localFileName = checkUrl.split('/').last;
-                    if (m.videoUrl?.contains(localFileName) == true ||
-                        m.imageUrl?.contains(localFileName) == true ||
-                        m.documentUrl?.contains(localFileName) == true) {
+                  for (final rawCheck in [
+                    oldMsg.videoUrl,
+                    oldMsg.imageUrl,
+                    oldMsg.imagePath,
+                  ]) {
+                    if (rawCheck == null || rawCheck.isEmpty) continue;
+                    final localFileName = rawCheck.split('?').first.split('/').last;
+                    if (localFileName.isNotEmpty &&
+                        (m.videoUrl?.contains(localFileName) == true ||
+                            m.imageUrl?.contains(localFileName) == true ||
+                            m.documentUrl?.contains(localFileName) == true)) {
                       return true;
                     }
+                  }
+                  if (m.messageType == oldMsg.messageType &&
+                      oldMsg.rawTime.isNotEmpty &&
+                      m.rawTime.isNotEmpty) {
+                    try {
+                      final tOld = DateTime.parse(
+                        oldMsg.rawTime.replaceFirst(' ', 'T').replaceAll('ZZ', 'Z'),
+                      );
+                      final tNew = DateTime.parse(
+                        m.rawTime.replaceFirst(' ', 'T').replaceAll('ZZ', 'Z'),
+                      );
+                      if (tNew.difference(tOld).inSeconds.abs() <= 90) {
+                        return true;
+                      }
+                    } catch (_) {}
                   }
                 }
 
@@ -2337,7 +2396,7 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
           // Juga kumpulkan konten dari pesan lokal yang BELUM punya ID (masih pending)
           // Ini mencegah duplikasi saat pesan lokal gagal dicocokkan di Step 1
           final pendingLocalContents = _messages
-              .where((m) => m.isMe && m.id.isEmpty)
+              .where((m) => m.isMe && (m.id.isEmpty || m.id.startsWith('temp_')))
               .map((m) => m.content.trim().toLowerCase())
               .toSet();
 
@@ -3891,10 +3950,34 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
                       return true;
                     }
 
-                    // 2. FIX: Untuk lampiran (Gambar, Dokumen, Voice Note), teks lokal ('📷 Photo')
-                    // TIDAK AKAN COCOK dengan JSON/URL dari server. Cocokkan berdasarkan tipe media + waktu toleransi 2 detik.
+                    // 2. FIX: Untuk lampiran (Gambar, Dokumen, Voice Note, Video), teks lokal ('📷 Photo' / '🎬 Video')
+                    // TIDAK AKAN COCOK dengan JSON/URL dari server. Cocokkan berdasarkan URL/nama file + waktu toleransi.
                     if (newMessage.messageType != MessageType.text &&
                         m.messageType == newMessage.messageType) {
+                      for (final localCandidate in [
+                        m.imageUrl,
+                        m.videoUrl,
+                        m.imagePath,
+                      ]) {
+                        if (localCandidate == null || localCandidate.isEmpty) {
+                          continue;
+                        }
+                        final fileName =
+                            localCandidate.split('?').first.split('/').last;
+                        if (fileName.isNotEmpty &&
+                            (newMessage.videoUrl?.contains(fileName) == true ||
+                                newMessage.imageUrl?.contains(fileName) ==
+                                    true ||
+                                newMessage.documentUrl?.contains(fileName) ==
+                                    true)) {
+                          return true;
+                        }
+                      }
+                      final int maxToleranceSec =
+                          (m.messageType == MessageType.video ||
+                                  m.messageType == MessageType.sticker)
+                              ? 60
+                              : 2;
                       if (m.rawTime.isNotEmpty && newMessage.rawTime.isNotEmpty) {
                         try {
                           final timeM = DateTime.parse(
@@ -3903,7 +3986,8 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
                           final timeNew = DateTime.parse(
                             newMessage.rawTime.replaceAll('ZZ', 'Z'),
                           );
-                          if (timeNew.difference(timeM).inSeconds.abs() <= 2) {
+                          if (timeNew.difference(timeM).inSeconds.abs() <=
+                              maxToleranceSec) {
                             return true;
                           }
                         } catch (_) {}
@@ -3916,7 +4000,8 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
                           final timeNew = DateTime.parse(
                             newMessage.time.replaceAll('ZZ', 'Z'),
                           );
-                          if (timeNew.difference(timeM).inSeconds.abs() <= 2) {
+                          if (timeNew.difference(timeM).inSeconds.abs() <=
+                              maxToleranceSec) {
                             return true;
                           }
                         } catch (_) {}
@@ -5598,8 +5683,6 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
       isFromMe: true,
     );
 
-    final messageIndex = _messages.indexOf(newMessage);
-
     final response = await _chatService.sendImageMessage(
       chat.id,
       pickedFile.path,
@@ -5620,7 +5703,30 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
                 : null),
     );
 
-    if (mounted && messageIndex < _messages.length) {
+    if (mounted) {
+      int messageIndex = _messages.indexWhere((m) => m.id == tempId);
+      if (messageIndex == -1 && !response.isError) {
+        final serverUrl = response.data?.toString() ?? '';
+        final serverFileName = serverUrl.split('?').first.split('/').last;
+        if (serverUrl.isNotEmpty) {
+          messageIndex = _messages.indexWhere(
+            (m) =>
+                m.isMe &&
+                (m.messageType == MessageType.video ||
+                    m.messageType == MessageType.sticker) &&
+                ((m.videoUrl != null &&
+                        (m.videoUrl == serverUrl ||
+                            (serverFileName.isNotEmpty &&
+                                m.videoUrl!.contains(serverFileName)))) ||
+                    (m.imageUrl != null &&
+                        (m.imageUrl == serverUrl ||
+                            (serverFileName.isNotEmpty &&
+                                m.imageUrl!.contains(serverFileName))))),
+          );
+        }
+      }
+      if (messageIndex == -1) return;
+
       if (!response.isError) {
         _autoAssignAgentIfUnassigned();
         final serverUrl = response.data?.toString();
@@ -5634,23 +5740,26 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
         final resolvedVideoUrl = (File(pickedFile.path).existsSync())
             ? pickedFile.path
             : (serverUrl ?? pickedFile.path);
-        final updatedMsg = _messages[messageIndex].copyWith(
+        final currentMsg = _messages[messageIndex];
+        final updatedMsg = currentMsg.copyWith(
           status: MessageStatus.delivered,
           videoUrl: resolvedVideoUrl,
           imagePath: pickedFile.path,
           imageUrl: serverUrl,
-          ack: 2,
+          ack: currentMsg.ack > 2 ? currentMsg.ack : 2,
         );
         setState(() {
           _messages[messageIndex] = updatedMsg;
         });
 
-        // Simpan ke cache lokal dan disk agar status delivered tersimpan permanen
-        _localSentCache.putIfAbsent(chat.id, () => []);
-        _localSentCache[chat.id]!.add(
-          _CachedSentMessage(updatedMsg, DateTime.now()),
-        );
-        _savePersistentMessages();
+        // Hanya simpan ke _localSentCache jika pesan belum dikonfirmasi dengan ID server asli
+        if (updatedMsg.id.isEmpty || updatedMsg.id.startsWith('temp_')) {
+          _localSentCache.putIfAbsent(chat.id, () => []);
+          _localSentCache[chat.id]!.add(
+            _CachedSentMessage(updatedMsg, DateTime.now()),
+          );
+          _savePersistentMessages();
+        }
       } else {
         // GAGAL KIRIM: Update status pesan jadi ack 4
         setState(() {

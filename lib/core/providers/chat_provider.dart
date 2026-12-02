@@ -4303,6 +4303,110 @@ class ChatProvider with ChangeNotifier {
     return null;
   }
 
+  /// Menyelesaikan nama kontak yang paling akurat untuk notifikasi pesan masuk
+  /// berdasarkan data SignalR (`TerimaSubSpv`), dengan memprioritaskan nama
+  /// kontak yang sudah disimpan di aplikasi / direktori kontak.
+  String? resolveNotificationContactName(Map<String, dynamic> roomData) {
+    final roomId = roomData['Id']?.toString().trim() ?? '';
+    String? pickClean(dynamic raw) {
+      final s = raw?.toString().trim();
+      if (s == null || s.isEmpty || s == 'null') return null;
+      return s;
+    }
+
+    final rawExplicitRealName = pickClean(roomData['CtRealNm']);
+    final rawName = pickClean(roomData['Name']);
+    final rawCtNm = pickClean(roomData['CtNm']);
+    final rawLinkNm = pickClean(roomData['LinkNm']);
+    final rawGrp = pickClean(roomData['Grp']);
+    final rawCt = pickClean(roomData['Ct']);
+
+    final candidates = <String?>[
+      rawExplicitRealName,
+      rawName,
+      rawCtNm,
+      rawLinkNm,
+      rawGrp,
+      rawCt,
+    ];
+    String? candidateIncoming;
+    for (final c in candidates) {
+      if (c != null && !_isRawPhoneNumber(c)) {
+        candidateIncoming = c;
+        break;
+      }
+    }
+    candidateIncoming ??= candidates.firstWhere(
+      (c) => c != null,
+      orElse: () => null,
+    );
+
+    ChatModel? findMatch(List<ChatModel> list) {
+      if (roomId.isNotEmpty) {
+        final exactIdx = list.indexWhere((c) => c.id == roomId);
+        if (exactIdx >= 0) return list[exactIdx];
+
+        final strippedIncoming = roomId.replaceAll(RegExp(r'^[0-9]+_'), '');
+        if (strippedIncoming.isNotEmpty) {
+          final strippedIdx = list.indexWhere(
+            (c) =>
+                c.id.replaceAll(RegExp(r'^[0-9]+_'), '') == strippedIncoming,
+          );
+          if (strippedIdx >= 0) return list[strippedIdx];
+        }
+      }
+
+      final ctRealId = pickClean(roomData['CtRealId']);
+      final ctId = pickClean(roomData['CtId']);
+      final extId = pickClean(roomData['ExtId']) ?? rawCt;
+      final normExt = extId != null ? _normalizePhoneDigits(extId) : '';
+
+      for (final c in list) {
+        if (ctRealId != null && c.ctRealId == ctRealId) return c;
+        if (ctId != null && c.contactId == ctId) return c;
+        if (extId != null && (c.extId == extId || c.link == extId)) return c;
+        if (normExt.length >= 8 &&
+            (_normalizePhoneDigits(c.extId) == normExt ||
+                _normalizePhoneDigits(c.link) == normExt)) {
+          return c;
+        }
+      }
+      return null;
+    }
+
+    final existing = findMatch(_chats) ?? findMatch(_allMasterChats);
+    if (existing != null) {
+      if (existing.isGroup) {
+        final sender = existing.sender.trim();
+        if (sender.isNotEmpty && sender != 'null') return sender;
+        return rawGrp ?? candidateIncoming;
+      }
+      final resolved = resolveEffectiveContactName(
+        existing,
+        incomingServerName: candidateIncoming,
+      ).trim();
+      if (resolved.isNotEmpty && resolved != 'null') return resolved;
+    }
+
+    final tempChat = ChatModel(
+      id: roomId,
+      sender: candidateIncoming ?? '',
+      lastMessage: '',
+      time: '',
+      contactId: pickClean(roomData['CtId']) ?? '',
+      ctRealId: pickClean(roomData['CtRealId']) ?? '',
+      extId: pickClean(roomData['ExtId']) ?? rawCt ?? '',
+      link: pickClean(roomData['LinkId']) ?? '',
+      isGroup: rawGrp != null,
+    );
+    final resolved = resolveEffectiveContactName(
+      tempChat,
+      incomingServerName: candidateIncoming,
+    ).trim();
+    if (resolved.isNotEmpty && resolved != 'null') return resolved;
+    return candidateIncoming;
+  }
+
   /// Mengambil nama kontak yang tersimpan berdasarkan RoomId, Phone (ExtId), ContactId, CtRealId, atau Link.
   /// Menjamin nama kontak yang telah disimpan oleh pengguna SELALU diprioritaskan.
   String? getSavedContactName(ChatModel chat) {

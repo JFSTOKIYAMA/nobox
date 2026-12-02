@@ -9,6 +9,85 @@ import 'package:path_provider/path_provider.dart';
 
 import 'api_client.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+Future<String?> _resolveSavedContactNameFromPrefs({
+  String? roomId,
+  Map<String, dynamic>? data,
+  String? fallbackSender,
+  String? fallbackRoomName,
+}) async {
+  try {
+    final prefs = await SharedPreferences.getInstance();
+    final raw = prefs.getString('saved_contact_names');
+    if (raw == null || raw.isEmpty) return null;
+
+    final decoded = jsonDecode(raw);
+    if (decoded is! Map) return null;
+
+    String? lookup(String? key) {
+      if (key == null) return null;
+      final k = key.trim();
+      if (k.isEmpty || k == '0' || k == 'null') return null;
+      final val = decoded[k]?.toString().trim();
+      if (val != null && val.isNotEmpty && val != 'null') return val;
+      return null;
+    }
+
+    String? lookupWithDigits(String? rawVal) {
+      final direct = lookup(rawVal);
+      if (direct != null) return direct;
+      if (rawVal == null) return null;
+      final digits = rawVal.replaceAll(RegExp(r'[^0-9]'), '');
+      if (digits.isEmpty) return null;
+      final byDigits = lookup(digits);
+      if (byDigits != null) return byDigits;
+      if (digits.startsWith('08')) {
+        return lookup('628${digits.substring(2)}');
+      }
+      if (digits.startsWith('628')) {
+        return lookup('08${digits.substring(3)}');
+      }
+      if (digits.startsWith('8') && digits.length >= 9 && digits.length <= 13) {
+        return lookup('62$digits');
+      }
+      return null;
+    }
+
+    if (roomId != null && roomId.isNotEmpty) {
+      final byRoom = lookup(roomId);
+      if (byRoom != null) return byRoom;
+      if (roomId.contains('_')) {
+        final bySuffix = lookup(roomId.split('_').last);
+        if (bySuffix != null) return bySuffix;
+      }
+      final byRoomDigits = lookupWithDigits(roomId);
+      if (byRoomDigits != null) return byRoomDigits;
+    }
+
+    if (data != null) {
+      for (final field in [
+        'ctRealId',
+        'CtRealId',
+        'contactId',
+        'CtId',
+        'extId',
+        'ExtId',
+        'link',
+        'LinkId',
+      ]) {
+        final found = lookupWithDigits(data[field]?.toString());
+        if (found != null) return found;
+      }
+    }
+
+    return lookupWithDigits(fallbackSender) ??
+        lookupWithDigits(fallbackRoomName);
+  } catch (e) {
+    debugPrint('⚠️ Failed to resolve saved contact name from prefs: $e');
+    return null;
+  }
+}
 
 // FITUR: Tangani Pesan Latar Belakang (Background)
 @pragma('vm:entry-point')
@@ -28,10 +107,29 @@ Future<void> _firebaseMessagingBackgroundHandler(RemoteMessage message) async {
     final data = message.data;
     if (data.isEmpty) return;
 
-    final roomId = data['roomId'] ?? data['id'] ?? data['room_id'];
-    final senderName = data['senderName'] ?? data['sender_name'] ?? data['sender'] ?? 'Pesan Baru';
-    final messageText = data['message'] ?? data['body'] ?? data['text'] ?? 'Kamu menerima pesan baru';
-    final roomName = data['roomName'] ?? data['room_name'] ?? senderName;
+    final roomId = (data['roomId'] ?? data['id'] ?? data['room_id'])?.toString();
+    final rawSenderName =
+        (data['senderName'] ?? data['sender_name'] ?? data['sender'])
+            ?.toString()
+            .trim();
+    final rawRoomName =
+        (data['roomName'] ?? data['room_name'])?.toString().trim();
+    final savedName = await _resolveSavedContactNameFromPrefs(
+      roomId: roomId,
+      data: data,
+      fallbackSender: rawSenderName,
+      fallbackRoomName: rawRoomName,
+    );
+    final senderName = savedName ??
+        ((rawSenderName != null && rawSenderName.isNotEmpty && rawSenderName != 'null')
+            ? rawSenderName
+            : 'Pesan Baru');
+    final messageText =
+        data['message'] ?? data['body'] ?? data['text'] ?? 'Kamu menerima pesan baru';
+    final roomName = savedName ??
+        ((rawRoomName != null && rawRoomName.isNotEmpty && rawRoomName != 'null')
+            ? rawRoomName
+            : senderName);
 
     if (roomId != null) {
       // Inisialisasi plugin khusus untuk background isolate ini

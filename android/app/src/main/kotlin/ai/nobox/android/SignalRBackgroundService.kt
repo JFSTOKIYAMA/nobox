@@ -324,7 +324,52 @@ class SignalRBackgroundService : Service() {
         }
 
         if (msgText.length > 250) msgText = msgText.take(250) + "…"
-        showChatNotification(roomId, senderName, msgText)
+        val resolvedName = resolveSavedContactName(roomId, senderName)
+        showChatNotification(roomId, resolvedName, msgText)
+    }
+
+    private fun resolveSavedContactName(roomId: String, rawSender: String): String {
+        try {
+            val flutterPrefs = getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
+            val savedJson = flutterPrefs.getString("flutter.saved_contact_names", null)
+            if (!savedJson.isNullOrBlank()) {
+                val map = JSONObject(savedJson)
+
+                fun lookup(key: String?): String? {
+                    val k = key?.trim() ?: return null
+                    if (k.isEmpty() || k == "0" || k == "null") return null
+                    val v = map.optString(k, "").trim()
+                    return if (v.isNotEmpty() && v != "null") v else null
+                }
+
+                fun lookupWithDigits(raw: String?): String? {
+                    lookup(raw)?.let { return it }
+                    val digits = raw?.replace(Regex("[^0-9]"), "") ?: ""
+                    if (digits.isEmpty()) return null
+                    lookup(digits)?.let { return it }
+                    if (digits.startsWith("08")) {
+                        lookup("628" + digits.substring(2))?.let { return it }
+                    } else if (digits.startsWith("628")) {
+                        lookup("08" + digits.substring(3))?.let { return it }
+                    } else if (digits.startsWith("8") && digits.length in 9..13) {
+                        lookup("62$digits")?.let { return it }
+                    }
+                    return null
+                }
+
+                if (roomId.isNotEmpty()) {
+                    lookup(roomId)?.let { return it }
+                    if (roomId.contains('_')) {
+                        lookup(roomId.substringAfterLast('_'))?.let { return it }
+                    }
+                    lookupWithDigits(roomId)?.let { return it }
+                }
+                lookupWithDigits(rawSender)?.let { return it }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "resolveSavedContactName failed: ${e.message}")
+        }
+        return rawSender
     }
 
     private fun showChatNotification(

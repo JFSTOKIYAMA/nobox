@@ -962,6 +962,7 @@ class _ChatListPageState extends State<ChatListPage>
   }
 
   List<Widget> _buildTabsWithBadges(BuildContext context) {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
     final chatProvider = context.watch<ChatProvider>();
     final counts = {
       'All': chatProvider.totalUnreadCount,
@@ -981,21 +982,28 @@ class _ChatListPageState extends State<ChatListPage>
           children: [
             Text(tabName),
             if (unreadCount > 0 && tabName == 'Unassigned') ...[
-              const SizedBox(width: 6),
+              const SizedBox(width: 5),
               Container(
-                padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 2),
+                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
                 decoration: BoxDecoration(
-                  color: Colors.redAccent,
-                  borderRadius: BorderRadius.circular(10),
+                  color: isDark
+                      ? const Color(0xFF4C1D1D)
+                      : const Color(0xFFFDE8E8),
+                  borderRadius: BorderRadius.circular(12),
                 ),
-                constraints: const BoxConstraints(minWidth: 16, minHeight: 16),
+                constraints: const BoxConstraints(minWidth: 18, minHeight: 18),
                 child: Center(
+                  widthFactor: 1.0,
+                  heightFactor: 1.0,
                   child: Text(
                     unreadCount > 99 ? '99+' : unreadCount.toString(),
-                    style: const TextStyle(
-                      color: Colors.white,
-                      fontSize: 10,
-                      fontWeight: FontWeight.bold,
+                    style: TextStyle(
+                      color: isDark
+                          ? const Color(0xFFFCA5A5)
+                          : const Color(0xFFEF4444),
+                      fontSize: 11,
+                      fontWeight: FontWeight.w600,
+                      height: 1.1,
                     ),
                     textAlign: TextAlign.center,
                   ),

@@ -316,6 +316,16 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
     });
 
     // ── TerimaSubSpv: room data update → update chat list directly ──
+    signalR.onResolveContactName = (roomData) {
+      try {
+        return context.read<ChatProvider>().resolveNotificationContactName(
+          roomData,
+        );
+      } catch (_) {
+        return null;
+      }
+    };
+
     _terimaSubSpvSub = signalR.onTerimaSubSpv.listen((data) {
       final roomData = data['room'] as Map<String, dynamic>? ?? {};
       debugPrint('Main: TerimaSubSpv | room=${roomData['Id']}');

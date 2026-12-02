@@ -75,6 +75,9 @@ class SignalRService {
   Stream<Map<String, dynamic>> get onBlockUnblock =>
       _blockUnblockController.stream;
 
+  // Callback untuk resolve nama kontak yang sudah disimpan saat notifikasi dibuat
+  String? Function(Map<String, dynamic> roomData)? onResolveContactName;
+
   // Cache deduplikasi event TerimaSubSpv & TerimaSubAgent ganda
   String _lastProcessedSubSpvKey = '';
   DateTime _lastProcessedSubSpvTime = DateTime.fromMillisecondsSinceEpoch(0);
@@ -756,10 +759,23 @@ class SignalRService {
       final roomId = roomData['Id']?.toString() ?? '';
       final uc = roomData['Uc'];
       final lastMsg = roomData['LastMsg']?.toString() ?? '';
+      String? pickCleanName(dynamic raw) {
+        final s = raw?.toString().trim();
+        if (s == null || s.isEmpty || s == 'null') return null;
+        return s;
+      }
+
+      final resolvedSavedName = pickCleanName(
+        onResolveContactName?.call(roomData),
+      );
       final contactName =
-          roomData['CtRealNm']?.toString() ??
-          roomData['Ct']?.toString() ??
-          roomData['Grp']?.toString() ??
+          resolvedSavedName ??
+          pickCleanName(roomData['CtRealNm']) ??
+          pickCleanName(roomData['Name']) ??
+          pickCleanName(roomData['CtNm']) ??
+          pickCleanName(roomData['LinkNm']) ??
+          pickCleanName(roomData['Grp']) ??
+          pickCleanName(roomData['Ct']) ??
           'Pesan Baru';
       final upBy = roomData['UpBy'];
 

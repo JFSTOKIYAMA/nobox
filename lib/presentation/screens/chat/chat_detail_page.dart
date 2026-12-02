@@ -1789,20 +1789,44 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
                   int idx = _messages.indexOf(m);
                   if (serverMatchedIndices.contains(idx)) return false;
 
-                  // Pencocokan khusus media Video di LocalSentCache:
-                  if (cached.message.messageType == MessageType.video &&
-                      m.messageType == MessageType.video) {
-                    final cUrl = cached.message.videoUrl ?? '';
-                    final cName = cUrl.split('/').last;
-                    final mUrl = m.videoUrl ?? '';
-                    if (cUrl.isNotEmpty &&
-                        mUrl.isNotEmpty &&
-                        (cUrl == mUrl || mUrl.contains(cName))) {
+                  // Pencocokan khusus media Video / Sticker di LocalSentCache:
+                  if ((cached.message.messageType == MessageType.video ||
+                          cached.message.messageType == MessageType.sticker) &&
+                      (m.messageType == cached.message.messageType ||
+                          m.messageType == MessageType.video) &&
+                      m.isMe == cached.message.isMe) {
+                    final mUrl = m.videoUrl ?? m.imageUrl ?? m.documentUrl ?? '';
+                    for (final cRaw in [
+                      cached.message.imageUrl,
+                      cached.message.videoUrl,
+                      cached.message.imagePath,
+                    ]) {
+                      if (cRaw == null || cRaw.isEmpty) continue;
+                      final cName = cRaw.split('?').first.split('/').last;
+                      if (mUrl.isNotEmpty &&
+                          (cRaw == mUrl ||
+                              (cName.isNotEmpty && mUrl.contains(cName)))) {
+                        return true;
+                      }
+                    }
+                    if (m.time == cTime ||
+                        (cached.message.id.isNotEmpty &&
+                            m.id == cached.message.id)) {
                       return true;
                     }
-                    if (m.isMe &&
-                        (m.time == cTime || m.id == cached.message.id)) {
-                      return true;
+                    if (m.rawTime.isNotEmpty &&
+                        cached.message.rawTime.isNotEmpty) {
+                      try {
+                        final mt = DateTime.parse(
+                          m.rawTime.replaceFirst(' ', 'T').replaceAll('ZZ', 'Z'),
+                        );
+                        final ct = DateTime.parse(
+                          cached.message.rawTime
+                              .replaceFirst(' ', 'T')
+                              .replaceAll('ZZ', 'Z'),
+                        );
+                        if (mt.difference(ct).inMinutes.abs() <= 2) return true;
+                      } catch (_) {}
                     }
                   }
 
@@ -2530,6 +2554,37 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
                   if (msg.messageType != MessageType.text &&
                       m.messageType == msg.messageType) {
                     if (m.time == msg.time) return true;
+                    // FIX: Cocokkan video / stiker berdasarkan URL/nama file atau toleransi waktu 90 detik
+                    if (m.messageType == MessageType.video ||
+                        m.messageType == MessageType.sticker) {
+                      for (final rawLocal in [
+                        m.imageUrl,
+                        m.videoUrl,
+                        m.imagePath,
+                      ]) {
+                        if (rawLocal == null || rawLocal.isEmpty) continue;
+                        final fName = rawLocal.split('?').first.split('/').last;
+                        if (fName.isNotEmpty &&
+                            (msg.videoUrl?.contains(fName) == true ||
+                                msg.imageUrl?.contains(fName) == true ||
+                                msg.documentUrl?.contains(fName) == true)) {
+                          return true;
+                        }
+                      }
+                      if (m.rawTime.isNotEmpty && msg.rawTime.isNotEmpty) {
+                        try {
+                          final tm = DateTime.parse(
+                            m.rawTime.replaceFirst(' ', 'T').replaceAll('ZZ', 'Z'),
+                          );
+                          final tn = DateTime.parse(
+                            msg.rawTime.replaceFirst(' ', 'T').replaceAll('ZZ', 'Z'),
+                          );
+                          if (tn.difference(tm).inSeconds.abs() <= 90) {
+                            return true;
+                          }
+                        } catch (_) {}
+                      }
+                    }
                     // FIX: Cocokkan voice note berdasarkan nama file audio
                     if (m.messageType == MessageType.voice &&
                         m.audioPath != null &&
@@ -2762,6 +2817,17 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
 
             // FIX: Deduplikasi pasca-polling aman
             // Hanya hapus jika ID server persis sama, JANGAN hapus pesan hanya karena teks sama
+            final confirmedVideos = _messages
+                .where(
+                  (s) =>
+                      s.isMe &&
+                      s.id.isNotEmpty &&
+                      !s.id.startsWith('temp_') &&
+                      (s.messageType == MessageType.video ||
+                          s.messageType == MessageType.sticker),
+                )
+                .toList();
+
             final uniqueMessages = <Message>[];
             final seenServerIds = <String>{};
             for (final m in _messages) {
@@ -2770,6 +2836,34 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
                   continue; // Duplikat exact ID server
                 }
                 seenServerIds.add(m.id);
+              } else if (m.isMe &&
+                  (m.messageType == MessageType.video ||
+                      m.messageType == MessageType.sticker) &&
+                  m.ack <= 2) {
+                final hasConfirmedMatch = confirmedVideos.any((s) {
+                  if (s.messageType != m.messageType) return false;
+                  final sUrl = s.videoUrl ?? s.imageUrl ?? '';
+                  for (final localCandidate in [m.imageUrl, m.videoUrl]) {
+                    if (localCandidate == null || localCandidate.isEmpty) continue;
+                    final fName = localCandidate.split('?').first.split('/').last;
+                    if (fName.isNotEmpty && sUrl.contains(fName)) return true;
+                  }
+                  if (m.rawTime.isNotEmpty && s.rawTime.isNotEmpty) {
+                    try {
+                      final tm = DateTime.parse(
+                        m.rawTime.replaceFirst(' ', 'T').replaceAll('ZZ', 'Z'),
+                      );
+                      final ts = DateTime.parse(
+                        s.rawTime.replaceFirst(' ', 'T').replaceAll('ZZ', 'Z'),
+                      );
+                      if (ts.difference(tm).inSeconds.abs() <= 90) return true;
+                    } catch (_) {}
+                  }
+                  return false;
+                });
+                if (hasConfirmedMatch) {
+                  continue; // Hapus sisa temp video yang sudah terkonfirmasi server
+                }
               }
               uniqueMessages.add(m);
             }
@@ -5464,25 +5558,29 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
     if (!mounted) return;
     FocusManager.instance.primaryFocus?.unfocus();
     _focusNode.unfocus();
-    final confirmed = await Navigator.push<bool>(
+    final previewResult = await Navigator.push<FilePreviewResult>(
       context,
       MaterialPageRoute(
         builder: (_) => FilePreviewScreen(
           filePath: pickedFile.path,
           fileName: pickedFile.name,
           fileType: FilePreviewType.photo,
+          enableCaption: true,
         ),
       ),
     );
     FocusManager.instance.primaryFocus?.unfocus();
     _focusNode.unfocus();
-    if (confirmed != true) return;
+    if (previewResult == null || !previewResult.confirmed) return;
+
+    final caption = previewResult.caption.trim();
+    final displayContent = caption.isNotEmpty ? caption : '📷 Photo';
 
     final now = DateTime.now();
     final timeString = _formatFullTime(now);
 
     final newMessage = Message(
-      content: '📷 Photo',
+      content: displayContent,
       isMe: true,
       time: timeString,
       rawTime: now.toUtc().toIso8601String(),
@@ -5499,7 +5597,7 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
     });
 
     _scrollToBottom();
-    chatProvider.updateLocalLastMessage(chat.id, '📷 Photo', isFromMe: true);
+    chatProvider.updateLocalLastMessage(chat.id, displayContent, isFromMe: true);
 
     final messageIndex = _messages.indexOf(newMessage);
 
@@ -5521,6 +5619,7 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
           : (_isTelegramChat && chat.ctRealId.startsWith('-')
                 ? chat.ctRealId
                 : null),
+      caption: caption.isNotEmpty ? caption : null,
     );
 
     if (mounted && messageIndex < _messages.length) {
@@ -5588,19 +5687,22 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
     if (!mounted) return;
     FocusManager.instance.primaryFocus?.unfocus();
     _focusNode.unfocus();
-    final confirmed = await Navigator.push<bool>(
+    final previewResult = await Navigator.push<FilePreviewResult>(
       context,
       MaterialPageRoute(
         builder: (_) => FilePreviewScreen(
           filePath: pickedFile.path,
           fileName: pickedFile.name,
           fileType: FilePreviewType.video,
+          enableCaption: true,
         ),
       ),
     );
     FocusManager.instance.primaryFocus?.unfocus();
     _focusNode.unfocus();
-    if (confirmed != true) return;
+    if (previewResult == null || !previewResult.confirmed) return;
+
+    final caption = previewResult.caption.trim();
 
     final now = DateTime.now();
     final timeString = _formatFullTime(now);
@@ -5624,10 +5726,12 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
     final isStaticSticker =
         isStickerFile && !isAnimatedVideoSticker && !isTgsSticker;
 
-    // JIKA BUKAN STIKER, WAJIB '🎬 Video' (tidak boleh ada .mp4 atau .mov yang jadi '🎬 Sticker')
-    final displayContent = isStickerFile
+    // JIKA BUKAN STIKER, WAJIB '🎬 Video' jika tanpa caption (tidak boleh ada .mp4 atau .mov yang jadi '🎬 Sticker')
+    final baseLabel = isStickerFile
         ? (isAnimatedVideoSticker || isTgsSticker ? '🎬 Sticker' : '🌟 Sticker')
         : '🎬 Video';
+    final displayContent =
+        (!isStickerFile && caption.isNotEmpty) ? caption : baseLabel;
 
     final tempId = 'temp_video_${DateTime.now().millisecondsSinceEpoch}';
 
@@ -5701,6 +5805,7 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
           : (_isTelegramChat && chat.ctRealId.startsWith('-')
                 ? chat.ctRealId
                 : null),
+      caption: (!isStickerFile && caption.isNotEmpty) ? caption : null,
     );
 
     if (mounted) {
@@ -6320,25 +6425,29 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
     if (!mounted) return;
     FocusManager.instance.primaryFocus?.unfocus();
     _focusNode.unfocus();
-    final confirmed = await Navigator.push<bool>(
+    final previewResult = await Navigator.push<FilePreviewResult>(
       context,
       MaterialPageRoute(
         builder: (_) => FilePreviewScreen(
           filePath: pickedFile.path,
           fileName: pickedFile.name,
           fileType: FilePreviewType.photo,
+          enableCaption: true,
         ),
       ),
     );
     FocusManager.instance.primaryFocus?.unfocus();
     _focusNode.unfocus();
-    if (confirmed != true) return;
+    if (previewResult == null || !previewResult.confirmed) return;
+
+    final caption = previewResult.caption.trim();
+    final displayContent = caption.isNotEmpty ? caption : '📷 Photo';
 
     final now = DateTime.now();
     final timeString = _formatFullTime(now);
 
     final newMessage = Message(
-      content: '📷 Photo',
+      content: displayContent,
       isMe: true,
       time: timeString,
       rawTime: now.toUtc().toIso8601String(),
@@ -6376,6 +6485,7 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
           : (_isTelegramChat && chat.ctRealId.startsWith('-')
                 ? chat.ctRealId
                 : null),
+      caption: caption.isNotEmpty ? caption : null,
     );
 
     if (!response.isError) {
@@ -6398,7 +6508,7 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
         Provider.of<ChatProvider>(
           context,
           listen: false,
-        ).updateLocalLastMessage(chat.id, '📷 Photo', isFromMe: true);
+        ).updateLocalLastMessage(chat.id, displayContent, isFromMe: true);
 
         Timer(const Duration(seconds: 2), () {
           if (mounted && messageIndex < _messages.length) {

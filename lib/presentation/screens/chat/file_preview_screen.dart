@@ -16,6 +16,17 @@ import 'package:video_thumbnail/video_thumbnail.dart' as vt;
 /// Tipe file yang didukung oleh preview screen.
 enum FilePreviewType { photo, video, document }
 
+/// Hasil kembalian dari [FilePreviewScreen] ketika [enableCaption] aktif.
+class FilePreviewResult {
+  final bool confirmed;
+  final String caption;
+
+  const FilePreviewResult({
+    required this.confirmed,
+    this.caption = '',
+  });
+}
+
 /// Full-screen preview sebelum mengirim file.
 ///
 /// Menampilkan preview yang adaptif berdasarkan [fileType]:
@@ -23,17 +34,21 @@ enum FilePreviewType { photo, video, document }
 /// - **video**: Thumbnail dengan play button, tap untuk memutar video.
 /// - **document**: Nama file, ukuran file, dan icon dokumen.
 ///
-/// Return value: `true` jika user menekan Send, `false`/`null` jika Cancel.
+/// Return value:
+/// - Jika [enableCaption] `false` (default): `bool` (`true` jika Send, `false`/`null` jika Cancel).
+/// - Jika [enableCaption] `true`: [FilePreviewResult] berisi status konfirmasi dan teks caption.
 class FilePreviewScreen extends StatefulWidget {
   final String filePath;
   final String fileName;
   final FilePreviewType fileType;
+  final bool enableCaption;
 
   const FilePreviewScreen({
     super.key,
     required this.filePath,
     required this.fileName,
     required this.fileType,
+    this.enableCaption = false,
   });
 
   @override
@@ -61,6 +76,9 @@ class _FilePreviewScreenState extends State<FilePreviewScreen> {
   // Document file size
   String _fileSizeLabel = '';
 
+  // Caption input controller (saat enableCaption == true)
+  final TextEditingController _captionController = TextEditingController();
+
   @override
   void initState() {
     super.initState();
@@ -73,6 +91,7 @@ class _FilePreviewScreenState extends State<FilePreviewScreen> {
 
   @override
   void dispose() {
+    _captionController.dispose();
     _controlsTimer?.cancel();
     _videoController?.removeListener(_onVideoUpdate);
     _videoController?.dispose();
@@ -246,7 +265,10 @@ class _FilePreviewScreenState extends State<FilePreviewScreen> {
         elevation: 0,
         leading: IconButton(
           icon: const Icon(Icons.close, color: Colors.white),
-          onPressed: () => Navigator.pop(context, false),
+          onPressed: () => Navigator.pop(
+            context,
+            widget.enableCaption ? const FilePreviewResult(confirmed: false) : false,
+          ),
         ),
         title: Text(
           'Send $_typeLabel',
@@ -264,6 +286,37 @@ class _FilePreviewScreenState extends State<FilePreviewScreen> {
             // ── Preview Area ──
             Expanded(child: Center(child: _buildPreviewBody())),
 
+            // ── Caption / Tabel Pesan Input (khusus Foto & Video saat enableCaption aktif) ──
+            if (widget.enableCaption)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 10, 16, 2),
+                child: Container(
+                  decoration: BoxDecoration(
+                    color: Colors.grey[900],
+                    borderRadius: BorderRadius.circular(24),
+                    border: Border.all(
+                      color: Colors.white.withValues(alpha: 0.18),
+                      width: 1,
+                    ),
+                  ),
+                  padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 2),
+                  child: TextField(
+                    controller: _captionController,
+                    style: const TextStyle(color: Colors.white, fontSize: 15),
+                    minLines: 1,
+                    maxLines: 4,
+                    textInputAction: TextInputAction.newline,
+                    decoration: InputDecoration(
+                      hintText: 'Tulis pesan...',
+                      hintStyle: TextStyle(color: Colors.grey[500], fontSize: 15),
+                      border: InputBorder.none,
+                      isDense: true,
+                      contentPadding: const EdgeInsets.symmetric(vertical: 10),
+                    ),
+                  ),
+                ),
+              ),
+
             // ── Send Button ──
             Padding(
               padding: const EdgeInsets.fromLTRB(24, 12, 24, 20),
@@ -271,7 +324,15 @@ class _FilePreviewScreenState extends State<FilePreviewScreen> {
                 width: double.infinity,
                 height: 52,
                 child: ElevatedButton.icon(
-                  onPressed: () => Navigator.pop(context, true),
+                  onPressed: () => Navigator.pop(
+                    context,
+                    widget.enableCaption
+                        ? FilePreviewResult(
+                            confirmed: true,
+                            caption: _captionController.text.trim(),
+                          )
+                        : true,
+                  ),
                   icon: const Icon(Icons.send, color: Colors.white, size: 20),
                   label: Text(
                     'Send $_typeLabel',

@@ -2810,6 +2810,7 @@ class ChatService {
     String? groupId,
     bool forceDocument = false,
     String? customFileName,
+    String? caption,
   }) async {
     try {
       final normalizedPath = filePath.replaceAll('/', Platform.pathSeparator);
@@ -3100,8 +3101,7 @@ class ChatService {
         'ChatService: SignalR Media (All Channels) → idLink=$idLinkValue, idGroup=$resolvedMediaGrpId, idRoom=$conversationId, type=${bodyType.toString()}, File=$fileJsonObj',
       );
 
-      // FIX: Pesan Media untuk channel lain tetap lewat SignalR tanpa Teks Caption
-      final signalRMsg = '';
+      final trimmedCaption = caption?.trim() ?? '';
 
       final signalRError = await SignalRService().invokeKirimPesan(
         idLink: idLinkValue,
@@ -3109,7 +3109,7 @@ class ChatService {
         idRoom: conversationId,
         idGroup: isGroupMedia ? resolvedMediaGrpId : null,
         type: bodyType.toString(),
-        msg: '',
+        msg: trimmedCaption,
         fileJson: jsonEncode(fileJsonObj),
       );
 

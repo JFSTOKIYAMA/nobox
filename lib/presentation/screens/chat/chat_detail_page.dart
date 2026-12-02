@@ -3526,26 +3526,26 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
           cleanTargetId(messageData['EditId']) ??
           cleanTargetId(messageData['editId']);
 
+      bool isValidEditDateVal(dynamic raw) {
+        if (raw == null) return false;
+        final s = raw.toString().trim();
+        return s.isNotEmpty &&
+            s != '0' &&
+            s != 'null' &&
+            !s.startsWith('0001-') &&
+            !s.startsWith('0000-');
+      }
+
       final bool isEditEvent = editInfo.isEdit ||
           messageData['IsEdited'] == true ||
           messageData['isEdited'] == true ||
           messageData['Edited'] == true ||
           messageData['IsEdit'] == true ||
           messageData['isEdit'] == true ||
-          (messageData['EditDate'] != null &&
-              messageData['EditDate'].toString().isNotEmpty &&
-              messageData['EditDate'].toString() != '0' &&
-              messageData['EditDate'].toString() != 'null') ||
-          (messageData['edit_date'] != null &&
-              messageData['edit_date'].toString().isNotEmpty &&
-              messageData['edit_date'].toString() != '0' &&
-              messageData['edit_date'].toString() != 'null') ||
-          (messageData['EditedAt'] != null &&
-              messageData['EditedAt'].toString().isNotEmpty &&
-              messageData['EditedAt'].toString() != 'null') ||
-          (messageData['editedAt'] != null &&
-              messageData['editedAt'].toString().isNotEmpty &&
-              messageData['editedAt'].toString() != 'null') ||
+          isValidEditDateVal(messageData['EditDate']) ||
+          isValidEditDateVal(messageData['edit_date']) ||
+          isValidEditDateVal(messageData['EditedAt']) ||
+          isValidEditDateVal(messageData['editedAt']) ||
           messageData['Type'] == 14 ||
           messageData['Type'] == '14' ||
           (targetEditId != null && targetEditId.isNotEmpty && targetEditId != incomingId);
@@ -3578,14 +3578,16 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
           );
         }
 
-        // 3. Pencocokan fallback: hanya jika ada kemiripan pesan terkirim/konten sebelumnya
-        if (targetIdx == -1 && !hasSpecificTarget && newContent.isNotEmpty) {
+        // 3. Pencocokan fallback: hanya jika ini benar-benar event edit eksplisit (isEditEvent)
+        if (targetIdx == -1 && newContent.isNotEmpty) {
           final isSenderMe = isEchoBack;
           final cleanNew = newContent.trim().toLowerCase().replaceAll(RegExp(r'\s+'), '');
+          int? latestSenderTextIdx;
           for (int i = _messages.length - 1; i >= 0; i--) {
             final m = _messages[i];
             if (m.isSystemMessage || m.messageType != MessageType.text) continue;
             if (m.isMe == isSenderMe) {
+              latestSenderTextIdx ??= i;
               final cleanM = m.content.trim().toLowerCase().replaceAll(RegExp(r'\s+'), '');
               if (cleanM.isNotEmpty && (cleanM == cleanNew || cleanNew.contains(cleanM) || cleanM.contains(cleanNew))) {
                 targetIdx = i;
@@ -3593,6 +3595,9 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
               }
             }
           }
+          // Jika teks edit benar-benar berbeda dari teks lama dan event adalah edit eksplisit tanpa ID cocok,
+          // gunakan pesan teks terakhir dari pengirim yang sama
+          targetIdx = targetIdx != -1 ? targetIdx : (latestSenderTextIdx ?? -1);
         }
 
         if (targetIdx != -1) {
@@ -9132,12 +9137,14 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
             ? message.idAlias!
             : message.id);
 
-    // 2. Broadcast via SignalR real-time event (cukup 1x dengan effectiveId agar tidak memicu duplikasi)
+    // 2. Broadcast via SignalR real-time event (cukup 1x dengan effectiveId + idAlias)
+    String? signalREditErr = 'SignalR not connected';
     if (SignalRService().isConnected) {
-      SignalRService().invokeEditMsg(
+      signalREditErr = await SignalRService().invokeEditMsg(
         idRoom: chat.id,
         idMsg: effectiveId,
         newContent: newText,
+        idAlias: message.idAlias,
       );
     }
 
@@ -9162,9 +9169,9 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
         );
       }
 
-      if (finalRes.isError) {
-        debugPrint('ChatDetail: ⚠️ updateMessage API returned failure: ${finalRes.error}');
-        // Rollback optimistic update jika server menolak secara eksplisit
+      if (finalRes.isError && signalREditErr != null) {
+        debugPrint('ChatDetail: ⚠️ updateMessage API & SignalR edit failed: ${finalRes.error} | $signalREditErr');
+        // Rollback optimistic update hanya jika server API dan SignalR sama-sama gagal
         if (idx != -1 && mounted) {
           setState(() {
             _messages[idx] = _messages[idx].copyWith(

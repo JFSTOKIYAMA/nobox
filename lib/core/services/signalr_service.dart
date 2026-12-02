@@ -1281,6 +1281,7 @@ class SignalRService {
     required dynamic idRoom,
     required dynamic idMsg,
     required String newContent,
+    String? idAlias,
   }) async {
     try {
       final rawRoomStr = idRoom?.toString() ?? '';
@@ -1297,6 +1298,18 @@ class SignalRService {
         safeMsgId = int.parse(msgParts.last);
       } else {
         safeMsgId = rawMsgStr; // Pertahankan ID string asli (WhatsApp WAMID / Telegram key)
+      }
+
+      if (_hubConnection == null || !_isConnected) {
+        return 'SignalR not connected';
+      }
+
+      final joinRoomId = safeRoomId?.toString() ?? rawRoomStr;
+      if (joinRoomId.isNotEmpty) {
+        try {
+          await invoke('JoinConversation', args: [joinRoomId, ""]);
+          _currentJoinedRoomId = joinRoomId;
+        } catch (_) {}
       }
 
       debugPrint('SignalR: ✏️ Invoking EditMsg: [$safeRoomId, $safeMsgId, $newContent]');
@@ -1320,6 +1333,22 @@ class SignalRService {
         } catch (_) {}
       }
 
+      if (!success &&
+          idAlias != null &&
+          idAlias.isNotEmpty &&
+          idAlias != rawMsgStr) {
+        try {
+          await invoke('EditMsg', args: [safeRoomId, idAlias, newContent]);
+          success = true;
+        } catch (_) {}
+        if (!success) {
+          try {
+            await invoke('EditPesan', args: [safeRoomId, idAlias, newContent]);
+            success = true;
+          } catch (_) {}
+        }
+      }
+
       if (!success) {
         try {
           await invoke('EditMsg', args: [rawRoomStr, rawMsgStr, newContent]);
@@ -1333,6 +1362,7 @@ class SignalRService {
             'RoomId': safeRoomId,
             'Id': safeMsgId,
             'IdMsg': safeMsgId,
+            if (idAlias != null && idAlias.isNotEmpty) 'IdAlias': idAlias,
             'Msg': newContent,
             'IsEdited': true,
           });
@@ -1347,6 +1377,7 @@ class SignalRService {
             'RoomId': safeRoomId,
             'Id': safeMsgId,
             'IdMsg': safeMsgId,
+            if (idAlias != null && idAlias.isNotEmpty) 'IdAlias': idAlias,
             'Msg': newContent,
             'IsEdited': true,
           });
@@ -1355,7 +1386,7 @@ class SignalRService {
         } catch (_) {}
       }
 
-      return null;
+      return success ? null : 'SignalR edit method not accepted';
     } catch (e) {
       debugPrint('SignalR: ⚠️ Notice on EditMsg: $e');
       return e.toString();

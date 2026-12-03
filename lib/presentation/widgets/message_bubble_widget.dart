@@ -56,6 +56,7 @@ class MessageBubbleWidget extends StatefulWidget {
   final VoidCallback? onCopy;
   final VoidCallback? onDelete;
   final ValueChanged<String>? onReplyTap;
+  final VoidCallback? onMediaTap;
 
   const MessageBubbleWidget({
     super.key,
@@ -70,6 +71,7 @@ class MessageBubbleWidget extends StatefulWidget {
     this.onCopy,
     this.onDelete,
     this.onReplyTap,
+    this.onMediaTap,
   });
 
   @override
@@ -1134,6 +1136,11 @@ class _MessageBubbleWidgetState extends State<MessageBubbleWidget>
             child: GestureDetector(
               onTap: () async {
                 FocusManager.instance.primaryFocus?.unfocus();
+                if (widget.onMediaTap != null) {
+                  widget.onMediaTap!();
+                  FocusManager.instance.primaryFocus?.unfocus();
+                  return;
+                }
                 await Navigator.of(context).push(
                   MaterialPageRoute(
                     builder: (context) => ImageViewerScreen(
@@ -1289,6 +1296,11 @@ class _MessageBubbleWidgetState extends State<MessageBubbleWidget>
           onTap: () async {
             if (videoUrl.isNotEmpty) {
               FocusManager.instance.primaryFocus?.unfocus();
+              if (widget.onMediaTap != null) {
+                widget.onMediaTap!();
+                FocusManager.instance.primaryFocus?.unfocus();
+                return;
+              }
               await Navigator.of(context).push(
                 MaterialPageRoute(
                   builder: (context) => VideoPlayerScreen(

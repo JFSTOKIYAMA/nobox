@@ -2108,10 +2108,21 @@ class ChatProvider with ChangeNotifier {
         resolvedSender = effectiveSignalRName;
       }
 
-      final rawSubSpvAvatar =
-          roomData['CtImg']?.toString() ??
-          roomData['LinkImg']?.toString() ??
-          roomData['Photo']?.toString();
+      String? rawSubSpvAvatar;
+      for (final key in const [
+        'CtImg',
+        'LinkImg',
+        'Photo',
+        'AvatarUrl',
+        'GrpImg',
+        'Img',
+      ]) {
+        final v = roomData[key]?.toString().trim();
+        if (v != null && v.isNotEmpty && v.toLowerCase() != 'null') {
+          rawSubSpvAvatar = v;
+          break;
+        }
+      }
       String? resolvedSignalRAvatar;
       if (rawSubSpvAvatar != null &&
           rawSubSpvAvatar.isNotEmpty &&

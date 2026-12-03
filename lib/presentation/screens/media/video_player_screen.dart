@@ -68,6 +68,154 @@ class VideoPlayerScreen extends StatefulWidget {
     return null;
   }
 
+  /// Normalisasi URL video remote agar selalu valid untuk diakses.
+  static String normalizeVideoUrl(String raw) {
+    String effectiveUrl = raw.trim().replaceAll('\\', '/');
+    if (effectiveUrl.startsWith('//')) {
+      effectiveUrl = 'https:$effectiveUrl';
+    } else if (effectiveUrl.toLowerCase().startsWith('http://') &&
+        RegExp(r'^http://([a-z0-9-]+\.)*nobox\.ai/', caseSensitive: false)
+            .hasMatch(effectiveUrl)) {
+      effectiveUrl = 'https://${effectiveUrl.substring(7)}';
+    } else if (!effectiveUrl.startsWith('http://') &&
+        !effectiveUrl.startsWith('https://')) {
+      if (effectiveUrl.startsWith('~/')) {
+        effectiveUrl = effectiveUrl.substring(2);
+      }
+      final cleanPath = effectiveUrl.startsWith('/')
+          ? effectiveUrl.substring(1)
+          : effectiveUrl;
+      if (cleanPath.toLowerCase().startsWith('id.nobox.ai/')) {
+        effectiveUrl = 'https://$cleanPath';
+      } else if (cleanPath.toLowerCase().startsWith('upload/')) {
+        effectiveUrl = 'https://id.nobox.ai/$cleanPath';
+      } else {
+        effectiveUrl = 'https://id.nobox.ai/upload/$cleanPath';
+      }
+    }
+    while (effectiveUrl.contains('/upload/upload/')) {
+      effectiveUrl = effectiveUrl.replaceAll('/upload/upload/', '/upload/');
+    }
+    return effectiveUrl;
+  }
+
+  /// Cari atau unduh file video ke cache lokal agar bisa diputar dan dibuat thumbnail-nya.
+  static Future<File?> resolveAndCacheVideoFile(String rawUrl) async {
+    try {
+      final raw = rawUrl.trim();
+      if (raw.isEmpty) return null;
+
+      final knownLocal = findLocalVideo(raw);
+      if (knownLocal != null) {
+        final f = File(knownLocal);
+        if (f.existsSync() && f.lengthSync() > 0) return f;
+      }
+
+      final sanitizedLocal = raw.startsWith('file://') ? raw.substring(7) : raw;
+      if (!sanitizedLocal.startsWith('http://') &&
+          !sanitizedLocal.startsWith('https://')) {
+        final f = File(sanitizedLocal);
+        if (f.existsSync() && f.lengthSync() > 0) return f;
+      }
+
+      final effectiveUrl = normalizeVideoUrl(raw);
+      final tempDir = await getTemporaryDirectory();
+      final cleanUrl = effectiveUrl.split('?').first;
+      final fileName = cleanUrl.split('/').last;
+      final safeFileName = fileName.isNotEmpty
+          ? fileName
+          : 'video_${DateTime.now().millisecondsSinceEpoch}.mp4';
+
+      final candidateLocalPaths = [
+        '${tempDir.path}/video_cache_$safeFileName',
+        '${tempDir.path}/video_cache_$fileName',
+        '${tempDir.path}/$safeFileName',
+        '${tempDir.path}/$fileName',
+      ];
+      for (final p in candidateLocalPaths) {
+        final f = File(p);
+        if (f.existsSync() && f.lengthSync() > 0) return f;
+      }
+
+      final cachedPath = '${tempDir.path}/video_cache_$safeFileName';
+      final cachedFile = File(cachedPath);
+
+      String? token = ApiClient().token;
+      if (token == null || token.isEmpty) {
+        const storage = FlutterSecureStorage();
+        token = await storage.read(key: AppConfig.tokenKey) ??
+            await storage.read(key: 'auth_token');
+      }
+
+      final candidateUrls = <String>[effectiveUrl];
+      if (effectiveUrl.contains('/upload/temporary/')) {
+        candidateUrls
+            .add(effectiveUrl.replaceAll('/upload/temporary/', '/upload/'));
+      } else if (effectiveUrl.contains('/upload/')) {
+        candidateUrls
+            .add(effectiveUrl.replaceAll('/upload/', '/upload/temporary/'));
+      }
+
+      final downloadDio = Dio(
+        BaseOptions(
+          connectTimeout: const Duration(seconds: 15),
+          receiveTimeout: const Duration(seconds: 45),
+        ),
+      );
+
+      bool isValid(Response resp, File file) {
+        if (resp.statusCode != 200 ||
+            !file.existsSync() ||
+            file.lengthSync() < 256) {
+          return false;
+        }
+        final ct = (resp.headers.value('content-type') ?? '').toLowerCase();
+        return !ct.contains('text/html') && !ct.contains('application/json');
+      }
+
+      for (final url in candidateUrls) {
+        try {
+          final resp = await downloadDio.download(
+            url,
+            cachedPath,
+            options: Options(headers: {
+              'Accept': '*/*',
+              if (token != null && token.isNotEmpty)
+                'Authorization': 'Bearer $token',
+            }),
+          );
+          if (isValid(resp, cachedFile)) return cachedFile;
+          try {
+            if (cachedFile.existsSync()) cachedFile.deleteSync();
+          } catch (_) {}
+        } catch (_) {
+          try {
+            if (cachedFile.existsSync()) cachedFile.deleteSync();
+          } catch (_) {}
+        }
+
+        try {
+          final resp = await downloadDio.download(
+            url,
+            cachedPath,
+            options: Options(headers: const {'Accept': '*/*'}),
+          );
+          if (isValid(resp, cachedFile)) return cachedFile;
+          try {
+            if (cachedFile.existsSync()) cachedFile.deleteSync();
+          } catch (_) {}
+        } catch (_) {
+          try {
+            if (cachedFile.existsSync()) cachedFile.deleteSync();
+          } catch (_) {}
+        }
+      }
+    } catch (e) {
+      debugPrint('VideoPlayerScreen.resolveAndCacheVideoFile error: $e');
+    }
+    return null;
+  }
+
   @override
   State<VideoPlayerScreen> createState() => _VideoPlayerScreenState();
 }

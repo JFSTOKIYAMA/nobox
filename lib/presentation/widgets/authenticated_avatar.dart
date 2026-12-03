@@ -5,6 +5,7 @@ import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
+import '../../core/services/api_client.dart';
 
 // =====================================================================
 // FITUR: Authenticated Avatar Widget
@@ -45,6 +46,10 @@ class AuthFileService extends FileService {
   /// supaya foto profil tetap bisa dimuat tanpa perlu restart aplikasi.
   Future<String> _readLatestToken() async {
     try {
+      final memoryToken = (ApiClient().token ?? '').trim();
+      if (memoryToken.isNotEmpty) {
+        return memoryToken;
+      }
       const secureStorage = FlutterSecureStorage();
       final secureToken = await secureStorage.read(key: 'auth_token');
       if (secureToken != null && secureToken.trim().isNotEmpty) {
@@ -508,6 +513,13 @@ class _AuthenticatedAvatarState extends State<AuthenticatedAvatar> {
     );
 
     if (_isLoading || _sharedCacheManager == null) return emptyAvatar;
+
+    final liveToken = (ApiClient().token ?? '').trim();
+    if (liveToken.isNotEmpty && _cachedToken != liveToken) {
+      _cachedToken = liveToken;
+      _sharedCacheManager = AuthenticatedCacheManager.forToken(liveToken);
+    }
+
     final effectiveUrl = AuthenticatedAvatar.formatAvatarUrl(widget.imageUrl);
     if (effectiveUrl.isEmpty) {
       return emptyAvatar;
@@ -542,10 +554,11 @@ class _AuthenticatedAvatarState extends State<AuthenticatedAvatar> {
           );
         }
       } catch (_) {}
+      return emptyAvatar;
     }
 
     final pixelRatio = MediaQuery.maybeOf(context)?.devicePixelRatio ?? 2.0;
-    final memDimension = (widget.size * pixelRatio).round().clamp(48, 200);
+    final memDimension = (widget.size * pixelRatio).round().clamp(48, 800);
 
     return clip(
       CachedNetworkImage(
@@ -556,8 +569,8 @@ class _AuthenticatedAvatarState extends State<AuthenticatedAvatar> {
         height: widget.size,
         memCacheWidth: memDimension,
         memCacheHeight: memDimension,
-        maxWidthDiskCache: 200,
-        maxHeightDiskCache: 200,
+        maxWidthDiskCache: memDimension,
+        maxHeightDiskCache: memDimension,
         fit: BoxFit.cover,
         useOldImageOnUrlChange: true,
         fadeInDuration: Duration.zero,
@@ -607,13 +620,30 @@ class _AuthenticatedAvatarState extends State<AuthenticatedAvatar> {
               );
             }
           }
-          return Container(
-            width: widget.size,
-            height: widget.size,
-            color: isGroup ? const Color(0xFFE0F2FE) : Colors.grey.shade300,
-            alignment: Alignment.center,
-            child: iconWidget,
-          );
+          if (effectiveUrl.contains('/upload/temporary/')) {
+            final permanentUrl = effectiveUrl.replaceAll(
+              '/upload/temporary/',
+              '/upload/',
+            );
+            return CachedNetworkImage(
+              imageUrl: permanentUrl,
+              cacheKey: permanentUrl,
+              cacheManager: _sharedCacheManager,
+              width: widget.size,
+              height: widget.size,
+              memCacheWidth: memDimension,
+              memCacheHeight: memDimension,
+              maxWidthDiskCache: memDimension,
+              maxHeightDiskCache: memDimension,
+              fit: BoxFit.cover,
+              useOldImageOnUrlChange: true,
+              fadeInDuration: Duration.zero,
+              fadeOutDuration: Duration.zero,
+              placeholder: (_, __) => emptyAvatar,
+              errorWidget: (_, __, ___) => emptyAvatar,
+            );
+          }
+          return emptyAvatar;
         },
       ),
     );

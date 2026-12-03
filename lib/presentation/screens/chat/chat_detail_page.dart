@@ -47,6 +47,7 @@ import '../../widgets/message_shimmer_widget.dart';
 import 'file_preview_screen.dart';
 import '../media/image_viewer_screen.dart';
 import '../media/video_player_screen.dart';
+import '../media/media_gallery_viewer_screen.dart';
 import '../../../core/services/share_service.dart';
 
 // =====================================================================
@@ -5949,6 +5950,83 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
 
   // FITUR: Mengirim Media Foto/Video (API Multipart)
   // FUNGSI: Mengunggah file (foto/video) menggunakan FormData (multipart/form-data) ke server, dan memperbarui status UI.
+  Future<void> _openMediaGallery(Message tappedMessage) async {
+    final List<MediaGalleryItem> items = [];
+    int initialIndex = 0;
+
+    for (final m in _messages) {
+      if (m.messageType != MessageType.image &&
+          m.messageType != MessageType.video) {
+        continue;
+      }
+
+      final isVideo = m.messageType == MessageType.video;
+      String? localPath;
+      String mediaUrl = '';
+
+      if (isVideo) {
+        localPath =
+            VideoPlayerScreen.findLocalVideo(m.videoUrl) ??
+            VideoPlayerScreen.findLocalVideo(m.imageUrl) ??
+            VideoPlayerScreen.findLocalVideo(m.imagePath);
+        mediaUrl = (m.videoUrl != null && m.videoUrl!.isNotEmpty)
+            ? m.videoUrl!
+            : ((m.imageUrl != null && m.imageUrl!.isNotEmpty)
+                ? m.imageUrl!
+                : (m.imagePath ?? ''));
+      } else {
+        if (m.imagePath != null &&
+            m.imagePath!.isNotEmpty &&
+            File(m.imagePath!).existsSync()) {
+          localPath = m.imagePath;
+        }
+        mediaUrl = (m.imageUrl != null && m.imageUrl!.isNotEmpty)
+            ? m.imageUrl!
+            : (m.imagePath ?? '');
+      }
+
+      if (mediaUrl.isEmpty && (localPath == null || localPath.isEmpty)) {
+        continue;
+      }
+
+      final cleanedCaption = m.content
+          .replaceAll('📷 Photo', '')
+          .replaceAll('📷 Foto', '')
+          .replaceAll('🎬 Video', '')
+          .replaceAll('🌟 Sticker', '')
+          .replaceAll('🎬 Sticker', '')
+          .trim();
+
+      if (identical(m, tappedMessage) ||
+          (m.id.isNotEmpty && m.id == tappedMessage.id)) {
+        initialIndex = items.length;
+      }
+
+      items.add(
+        MediaGalleryItem(
+          id: m.id.isNotEmpty ? m.id : 'media_${items.length}',
+          isVideo: isVideo,
+          mediaUrl: mediaUrl.isNotEmpty ? mediaUrl : (localPath ?? ''),
+          localPath: localPath,
+          caption: cleanedCaption.isNotEmpty ? cleanedCaption : null,
+          time: m.time,
+        ),
+      );
+    }
+
+    if (items.isEmpty) return;
+
+    await Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) => MediaGalleryViewerScreen(
+          items: items,
+          initialIndex: initialIndex,
+          title: chat.sender,
+        ),
+      ),
+    );
+  }
+
   Future<void> _sendPickedImage(XFile pickedFile) async {
     final compressedFile = await ImageCompressHelper.compressToWebP(
       File(pickedFile.path),
@@ -7769,6 +7847,7 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
                             imageUrl: formatted,
                             title: displayName,
                             isProfilePhoto: true,
+                            chat: chat,
                           ),
                         ),
                       );
@@ -8606,6 +8685,7 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
                     allMessages: null,
                     isSelected: isSelected,
                     onReplyTap: (replyId) => _navigateToRepliedMessage(replyId),
+                    onMediaTap: () => _openMediaGallery(message),
                     onLongPress: () {
                       setState(() {
                         _isSelectionMode = true;

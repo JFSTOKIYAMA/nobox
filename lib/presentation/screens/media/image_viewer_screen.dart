@@ -8,6 +8,7 @@ import '../../../core/services/chat_service.dart';
 import '../../../core/services/api_client.dart';
 import '../../../core/services/share_service.dart';
 import '../../../core/model/message_request.dart';
+import '../../../core/model/message.dart';
 import '../../widgets/authenticated_avatar.dart';
 
 // =====================================================================
@@ -21,6 +22,7 @@ class ImageViewerScreen extends StatelessWidget {
   final String? caption;
   final String? title;
   final bool isProfilePhoto;
+  final ChatModel? chat;
 
   const ImageViewerScreen({
     Key? key,
@@ -28,18 +30,21 @@ class ImageViewerScreen extends StatelessWidget {
     this.caption,
     this.title,
     this.isProfilePhoto = false,
+    this.chat,
   }) : super(key: key);
 
-  void _handleDownload(BuildContext context) {
-    if (imageUrl == null || imageUrl!.isEmpty) {
+  void _handleDownload(BuildContext context, {String? activeUrl, String? activeTitle}) {
+    final targetUrl = activeUrl ?? imageUrl;
+    if (targetUrl == null || targetUrl.isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('Foto tidak tersedia untuk diunduh')),
       );
       return;
     }
 
-    final safeTitle = (title != null && title!.trim().isNotEmpty)
-        ? title!.trim().replaceAll(RegExp(r'[^a-zA-Z0-9]'), '_')
+    final titleToUse = activeTitle ?? title;
+    final safeTitle = (titleToUse != null && titleToUse.trim().isNotEmpty)
+        ? titleToUse.trim().replaceAll(RegExp(r'[^a-zA-Z0-9]'), '_')
         : 'Photo';
     final customName = isProfilePhoto
         ? 'Profile_${safeTitle}_${DateTime.now().millisecondsSinceEpoch}.jpg'
@@ -47,7 +52,7 @@ class ImageViewerScreen extends StatelessWidget {
 
     ShareService.downloadMedia(
       context: context,
-      mediaSource: imageUrl!,
+      mediaSource: targetUrl,
       isImage: true,
       customFileName: customName,
     );
@@ -575,19 +580,132 @@ class ImageViewerScreen extends StatelessWidget {
     );
   }
 
-  @override
-  Widget build(BuildContext context) {
-    final String effectiveTitle;
-    if (title != null && title!.trim().isNotEmpty) {
-      effectiveTitle = title!.trim();
-    } else if (isProfilePhoto) {
-      effectiveTitle = (caption != null && caption!.trim().isNotEmpty)
-          ? caption!.trim()
-          : 'Foto Profil';
-    } else {
-      effectiveTitle = 'Image Viewer';
+  Widget _buildImageBody(String? activeUrl) {
+    final fallbackIcon = Icon(
+      isProfilePhoto
+          ? (chat?.isGroupChat == true
+              ? Icons.groups_rounded
+              : Icons.person_rounded)
+          : Icons.broken_image,
+      color: Colors.white54,
+      size: 100,
+    );
+
+    if (activeUrl == null || activeUrl.trim().isEmpty) {
+      return fallbackIcon;
     }
 
+    final formatted = AuthenticatedAvatar.formatAvatarUrl(activeUrl);
+    if (formatted.isEmpty) {
+      return fallbackIcon;
+    }
+
+    if (AuthenticatedAvatar.isLocalFilePath(formatted)) {
+      final localPath = formatted.startsWith('file://')
+          ? formatted.replaceFirst('file://', '')
+          : formatted;
+      final file = File(localPath);
+      if (file.existsSync()) {
+        return Image.file(
+          file,
+          fit: BoxFit.contain,
+          errorBuilder: (_, __, ___) => fallbackIcon,
+        );
+      }
+      // Jika file lokal sementara sudah terhapus, coba fallback ke URL server dari chat jika ada
+      final serverFallback = chat?.avatarUrl;
+      if (serverFallback != null &&
+          serverFallback.isNotEmpty &&
+          !AuthenticatedAvatar.isLocalFilePath(serverFallback)) {
+        return _buildImageBody(serverFallback);
+      }
+      return fallbackIcon;
+    }
+
+    if (formatted.startsWith('http')) {
+      final token = (ApiClient().token ?? '').trim();
+      final cacheManager = AuthenticatedCacheManager.forToken(token);
+      final authHeaders = <String, String>{
+        if (token.isNotEmpty) 'Authorization': 'Bearer $token',
+      };
+
+      Widget buildNetworkFallback(String url) {
+        return Image.network(
+          url,
+          headers: url.toLowerCase().contains('nobox.ai') ? authHeaders : null,
+          fit: BoxFit.contain,
+          errorBuilder: (_, __, ___) => fallbackIcon,
+        );
+      }
+
+      Widget buildTempFallback(String url) {
+        if (url.contains('/upload/temporary/')) {
+          final permanentUrl = url.replaceAll('/upload/temporary/', '/upload/');
+          return CachedNetworkImage(
+            imageUrl: permanentUrl,
+            cacheKey: permanentUrl,
+            cacheManager: cacheManager,
+            fit: BoxFit.contain,
+            placeholder: (_, __) => const Center(
+              child: CircularProgressIndicator(
+                color: Colors.white,
+                strokeWidth: 2,
+              ),
+            ),
+            errorWidget: (_, __, ___) => buildNetworkFallback(permanentUrl),
+          );
+        }
+        return buildNetworkFallback(url);
+      }
+
+      return CachedNetworkImage(
+        imageUrl: formatted,
+        cacheKey: formatted,
+        cacheManager: cacheManager,
+        fit: BoxFit.contain,
+        useOldImageOnUrlChange: true,
+        placeholder: (context, url) => const Center(
+          child: CircularProgressIndicator(
+            color: Colors.white,
+            strokeWidth: 2,
+          ),
+        ),
+        errorWidget: (context, url, error) {
+          if (formatted.contains('?')) {
+            final cleanUrl = formatted.split('?').first;
+            if (cleanUrl.isNotEmpty && cleanUrl != formatted) {
+              return CachedNetworkImage(
+                imageUrl: cleanUrl,
+                cacheKey: cleanUrl,
+                cacheManager: cacheManager,
+                fit: BoxFit.contain,
+                placeholder: (_, __) => const Center(
+                  child: CircularProgressIndicator(
+                    color: Colors.white,
+                    strokeWidth: 2,
+                  ),
+                ),
+                errorWidget: (_, __, ___) => buildTempFallback(cleanUrl),
+              );
+            }
+          }
+          return buildTempFallback(formatted);
+        },
+      );
+    }
+
+    return Image.file(
+      File(formatted),
+      fit: BoxFit.contain,
+      errorBuilder: (_, __, ___) => fallbackIcon,
+    );
+  }
+
+  Widget _buildScaffold(
+    BuildContext context, {
+    required String? activeUrl,
+    required String effectiveTitle,
+  }) {
     return PopScope(
       onPopInvokedWithResult: (didPop, result) {
         FocusManager.instance.primaryFocus?.unfocus();
@@ -616,7 +734,11 @@ class ImageViewerScreen extends StatelessWidget {
                 color: Colors.white,
               ),
               tooltip: 'Simpan ke Galeri',
-              onPressed: () => _handleDownload(context),
+              onPressed: () => _handleDownload(
+                context,
+                activeUrl: activeUrl,
+                activeTitle: effectiveTitle,
+              ),
             ),
             IconButton(
               icon: const Icon(
@@ -625,15 +747,17 @@ class ImageViewerScreen extends StatelessWidget {
               ),
               tooltip: 'Bagikan ke Aplikasi Lain',
               onPressed: () {
-                if (imageUrl == null || imageUrl!.isEmpty) {
+                if (activeUrl == null || activeUrl.isEmpty) {
                   ScaffoldMessenger.of(context).showSnackBar(
-                    const SnackBar(content: Text('Foto tidak tersedia untuk dibagikan')),
+                    const SnackBar(
+                      content: Text('Foto tidak tersedia untuk dibagikan'),
+                    ),
                   );
                   return;
                 }
                 ShareService.shareImage(
                   context: context,
-                  imageSource: imageUrl!,
+                  imageSource: activeUrl,
                   caption: effectiveTitle,
                 );
               },
@@ -654,48 +778,7 @@ class ImageViewerScreen extends StatelessWidget {
             children: [
               Expanded(
                 child: InteractiveViewer(
-                  child: (imageUrl != null &&
-                          AuthenticatedAvatar.formatAvatarUrl(imageUrl)
-                              .startsWith('http'))
-                      ? CachedNetworkImage(
-                          imageUrl: AuthenticatedAvatar.formatAvatarUrl(imageUrl),
-                          cacheKey: AuthenticatedAvatar.formatAvatarUrl(imageUrl),
-                          cacheManager: AuthenticatedCacheManager.forToken(
-                            ApiClient().token ?? '',
-                          ),
-                          fit: BoxFit.contain,
-                          placeholder: (context, url) => const Center(
-                            child: CircularProgressIndicator(
-                              color: Colors.white,
-                              strokeWidth: 2,
-                            ),
-                          ),
-                          errorWidget: (context, url, error) => Image.network(
-                            imageUrl!,
-                            fit: BoxFit.contain,
-                            errorBuilder: (context, error, stackTrace) =>
-                                const Icon(
-                              Icons.broken_image,
-                              color: Colors.white,
-                              size: 100,
-                            ),
-                          ),
-                        )
-                      : (imageUrl != null && imageUrl!.isNotEmpty)
-                          ? Image.file(
-                              File(imageUrl!),
-                              errorBuilder: (context, error, stackTrace) =>
-                                  const Icon(
-                                    Icons.broken_image,
-                                    color: Colors.white,
-                                    size: 100,
-                                  ),
-                            )
-                          : const Icon(
-                              Icons.broken_image,
-                              color: Colors.white,
-                              size: 100,
-                            ),
+                  child: _buildImageBody(activeUrl),
                 ),
               ),
               if (!isProfilePhoto && caption != null && caption!.isNotEmpty)
@@ -713,6 +796,49 @@ class ImageViewerScreen extends StatelessWidget {
           ),
         ),
       ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (isProfilePhoto && chat != null) {
+      return Consumer<ChatProvider>(
+        builder: (context, cp, _) {
+          final liveUrl =
+              cp.getSavedAvatarUrl(chat!) ?? chat!.avatarUrl ?? imageUrl;
+          final savedName = cp.getSavedContactName(chat!);
+          final String effectiveTitle;
+          if (savedName != null && savedName.trim().isNotEmpty) {
+            effectiveTitle = savedName.trim();
+          } else if (title != null && title!.trim().isNotEmpty) {
+            effectiveTitle = title!.trim();
+          } else {
+            effectiveTitle = 'Foto Profil';
+          }
+          return _buildScaffold(
+            context,
+            activeUrl: liveUrl,
+            effectiveTitle: effectiveTitle,
+          );
+        },
+      );
+    }
+
+    final String effectiveTitle;
+    if (title != null && title!.trim().isNotEmpty) {
+      effectiveTitle = title!.trim();
+    } else if (isProfilePhoto) {
+      effectiveTitle = (caption != null && caption!.trim().isNotEmpty)
+          ? caption!.trim()
+          : 'Foto Profil';
+    } else {
+      effectiveTitle = 'Image Viewer';
+    }
+
+    return _buildScaffold(
+      context,
+      activeUrl: imageUrl,
+      effectiveTitle: effectiveTitle,
     );
   }
 }

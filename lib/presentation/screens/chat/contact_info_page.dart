@@ -3047,6 +3047,7 @@ class _ContactInfoPageState extends State<ContactInfoPage> {
                                     imageUrl: formatted,
                                     title: contactName,
                                     isProfilePhoto: true,
+                                    chat: widget.chat,
                                   ),
                                 ),
                               );

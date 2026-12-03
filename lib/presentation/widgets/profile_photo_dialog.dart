@@ -1,5 +1,7 @@
 import 'package:flutter/material.dart';
+import 'package:provider/provider.dart';
 import '../../core/model/message.dart';
+import '../../core/providers/chat_provider.dart';
 import '../../core/services/share_service.dart';
 import '../screens/chat/chat_detail_page.dart';
 import '../screens/chat/contact_info_page.dart';
@@ -56,17 +58,22 @@ class ProfilePhotoDialog extends StatelessWidget {
     );
   }
 
-  void _openFullScreenViewer(BuildContext context) {
+  void _openFullScreenViewer(
+    BuildContext context, {
+    required String? liveAvatar,
+    required String liveName,
+  }) {
     Navigator.of(context).pop();
-    final formatted = AuthenticatedAvatar.formatAvatarUrl(avatarUrl);
+    final formatted = AuthenticatedAvatar.formatAvatarUrl(liveAvatar);
     if (formatted.isNotEmpty) {
       Navigator.push(
         context,
         MaterialPageRoute(
           builder: (_) => ImageViewerScreen(
             imageUrl: formatted,
-            title: contactName,
+            title: liveName,
             isProfilePhoto: true,
+            chat: chat,
           ),
         ),
       );
@@ -80,8 +87,12 @@ class ProfilePhotoDialog extends StatelessWidget {
     }
   }
 
-  void _handleDownload(BuildContext context) {
-    final formatted = AuthenticatedAvatar.formatAvatarUrl(avatarUrl);
+  void _handleDownload(
+    BuildContext context, {
+    required String? liveAvatar,
+    required String liveName,
+  }) {
+    final formatted = AuthenticatedAvatar.formatAvatarUrl(liveAvatar);
     if (formatted.isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
@@ -92,7 +103,7 @@ class ProfilePhotoDialog extends StatelessWidget {
       return;
     }
 
-    final safeName = contactName.replaceAll(RegExp(r'[^a-zA-Z0-9]'), '_');
+    final safeName = liveName.replaceAll(RegExp(r'[^a-zA-Z0-9]'), '_');
     ShareService.downloadMedia(
       context: context,
       mediaSource: formatted,
@@ -101,8 +112,12 @@ class ProfilePhotoDialog extends StatelessWidget {
     );
   }
 
-  void _handleShare(BuildContext context) {
-    final formatted = AuthenticatedAvatar.formatAvatarUrl(avatarUrl);
+  void _handleShare(
+    BuildContext context, {
+    required String? liveAvatar,
+    required String liveName,
+  }) {
+    final formatted = AuthenticatedAvatar.formatAvatarUrl(liveAvatar);
     if (formatted.isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
@@ -116,7 +131,7 @@ class ProfilePhotoDialog extends StatelessWidget {
     ShareService.shareImage(
       context: context,
       imageSource: formatted,
-      caption: contactName,
+      caption: liveName,
     );
   }
 
@@ -133,153 +148,172 @@ class ProfilePhotoDialog extends StatelessWidget {
     final iconColor = isDark ? const Color(0xFF00A884) : const Color(0xFF008069);
     final bottomBarColor = isDark ? const Color(0xFF1F2C34) : Colors.white;
 
-    return Dialog(
-      backgroundColor: Colors.transparent,
-      elevation: 12,
-      insetPadding: const EdgeInsets.symmetric(horizontal: 32, vertical: 24),
-      child: Center(
-        child: Container(
-          width: dialogSize,
-          decoration: BoxDecoration(
-            color: bottomBarColor,
-            borderRadius: BorderRadius.circular(4),
-            boxShadow: [
-              BoxShadow(
-                color: Colors.black.withOpacity(0.35),
-                blurRadius: 16,
-                offset: const Offset(0, 8),
-              ),
-            ],
-          ),
-          clipBehavior: Clip.antiAlias,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              // ── Bagian Foto Profil + Overlay Nama Kontak ──
-              GestureDetector(
-                onTap: () => _openFullScreenViewer(context),
-                child: SizedBox(
-                  width: dialogSize,
-                  height: dialogSize,
-                  child: Stack(
-                    fit: StackFit.expand,
-                    children: [
-                      // Foto Profil Kotak
-                      AuthenticatedAvatar(
-                        imageUrl: avatarUrl,
-                        size: dialogSize,
-                        isGroup: chat.isGroupChat,
-                        shape: BoxShape.rectangle,
-                      ),
+    return Consumer<ChatProvider>(
+      builder: (context, cp, _) {
+        final liveAvatar = cp.getSavedAvatarUrl(chat) ?? avatarUrl ?? chat.avatarUrl;
+        final liveName = cp.getSavedContactName(chat) ?? contactName;
 
-                      // Overlay Banner Nama Kontak di Atas Foto (Gradien hitam transparan seperti WhatsApp)
-                      Positioned(
-                        top: 0,
-                        left: 0,
-                        right: 0,
-                        child: Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 14,
-                            vertical: 10,
+        return Dialog(
+          backgroundColor: Colors.transparent,
+          elevation: 12,
+          insetPadding: const EdgeInsets.symmetric(horizontal: 32, vertical: 24),
+          child: Center(
+            child: Container(
+              width: dialogSize,
+              decoration: BoxDecoration(
+                color: bottomBarColor,
+                borderRadius: BorderRadius.circular(4),
+                boxShadow: [
+                  BoxShadow(
+                    color: Colors.black.withOpacity(0.35),
+                    blurRadius: 16,
+                    offset: const Offset(0, 8),
+                  ),
+                ],
+              ),
+              clipBehavior: Clip.antiAlias,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  // ── Bagian Foto Profil + Overlay Nama Kontak ──
+                  GestureDetector(
+                    onTap: () => _openFullScreenViewer(
+                      context,
+                      liveAvatar: liveAvatar,
+                      liveName: liveName,
+                    ),
+                    child: SizedBox(
+                      width: dialogSize,
+                      height: dialogSize,
+                      child: Stack(
+                        fit: StackFit.expand,
+                        children: [
+                          // Foto Profil Kotak
+                          AuthenticatedAvatar(
+                            imageUrl: liveAvatar,
+                            size: dialogSize,
+                            isGroup: chat.isGroupChat,
+                            shape: BoxShape.rectangle,
                           ),
-                          decoration: BoxDecoration(
-                            gradient: LinearGradient(
-                              begin: Alignment.topCenter,
-                              end: Alignment.bottomCenter,
-                              colors: [
-                                Colors.black.withOpacity(0.7),
-                                Colors.black.withOpacity(0.0),
-                              ],
-                            ),
-                          ),
-                          child: Text(
-                            contactName,
-                            style: const TextStyle(
-                              color: Colors.white,
-                              fontSize: 16.5,
-                              fontWeight: FontWeight.w600,
-                              shadows: [
-                                Shadow(
-                                  color: Colors.black54,
-                                  blurRadius: 4,
+
+                          // Overlay Banner Nama Kontak di Atas Foto (Gradien hitam transparan seperti WhatsApp)
+                          Positioned(
+                            top: 0,
+                            left: 0,
+                            right: 0,
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 14,
+                                vertical: 10,
+                              ),
+                              decoration: BoxDecoration(
+                                gradient: LinearGradient(
+                                  begin: Alignment.topCenter,
+                                  end: Alignment.bottomCenter,
+                                  colors: [
+                                    Colors.black.withOpacity(0.7),
+                                    Colors.black.withOpacity(0.0),
+                                  ],
                                 ),
-                              ],
+                              ),
+                              child: Text(
+                                liveName,
+                                style: const TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 16.5,
+                                  fontWeight: FontWeight.w600,
+                                  shadows: [
+                                    Shadow(
+                                      color: Colors.black54,
+                                      blurRadius: 4,
+                                    ),
+                                  ],
+                                ),
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                              ),
                             ),
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+
+                  // ── Baris Aksi Bawah (Chat, Unduh, Bagikan, & Info Kontak) ──
+                  Container(
+                    height: 48,
+                    color: bottomBarColor,
+                    child: Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceAround,
+                      children: [
+                        // Tombol Buka Chat
+                        IconButton(
+                          icon: Icon(Icons.chat, color: iconColor, size: 22),
+                          tooltip: 'Pesan',
+                          onPressed: () {
+                            Navigator.of(context).pop();
+                            if (onChatTap != null) {
+                              onChatTap!();
+                            } else {
+                              Navigator.push(
+                                context,
+                                MaterialPageRoute(
+                                  builder: (_) => ChatDetailPage(chat: chat),
+                                ),
+                              );
+                            }
+                          },
+                        ),
+
+                        // Tombol Unduh Foto Profil
+                        IconButton(
+                          icon: Icon(Icons.file_download_outlined, color: iconColor, size: 23),
+                          tooltip: 'Unduh Foto',
+                          onPressed: () => _handleDownload(
+                            context,
+                            liveAvatar: liveAvatar,
+                            liveName: liveName,
                           ),
                         ),
-                      ),
-                    ],
+
+                        // Tombol Bagikan Foto Profil
+                        IconButton(
+                          icon: Icon(Icons.share, color: iconColor, size: 21),
+                          tooltip: 'Bagikan Foto',
+                          onPressed: () => _handleShare(
+                            context,
+                            liveAvatar: liveAvatar,
+                            liveName: liveName,
+                          ),
+                        ),
+
+                        // Tombol Buka Info Kontak
+                        IconButton(
+                          icon: Icon(Icons.info_outline, color: iconColor, size: 23),
+                          tooltip: 'Info Kontak',
+                          onPressed: () {
+                            Navigator.of(context).pop();
+                            if (onInfoTap != null) {
+                              onInfoTap!();
+                            } else {
+                              Navigator.push(
+                                context,
+                                MaterialPageRoute(
+                                  builder: (_) => ContactInfoPage(chat: chat),
+                                ),
+                              );
+                            }
+                          },
+                        ),
+                      ],
+                    ),
                   ),
-                ),
+                ],
               ),
-
-              // ── Baris Aksi Bawah (Chat, Unduh, Bagikan, & Info Kontak) ──
-              Container(
-                height: 48,
-                color: bottomBarColor,
-                child: Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceAround,
-                  children: [
-                    // Tombol Buka Chat
-                    IconButton(
-                      icon: Icon(Icons.chat, color: iconColor, size: 22),
-                      tooltip: 'Pesan',
-                      onPressed: () {
-                        Navigator.of(context).pop();
-                        if (onChatTap != null) {
-                          onChatTap!();
-                        } else {
-                          Navigator.push(
-                            context,
-                            MaterialPageRoute(
-                              builder: (_) => ChatDetailPage(chat: chat),
-                            ),
-                          );
-                        }
-                      },
-                    ),
-
-                    // Tombol Unduh Foto Profil
-                    IconButton(
-                      icon: Icon(Icons.file_download_outlined, color: iconColor, size: 23),
-                      tooltip: 'Unduh Foto',
-                      onPressed: () => _handleDownload(context),
-                    ),
-
-                    // Tombol Bagikan Foto Profil
-                    IconButton(
-                      icon: Icon(Icons.share, color: iconColor, size: 21),
-                      tooltip: 'Bagikan Foto',
-                      onPressed: () => _handleShare(context),
-                    ),
-
-                    // Tombol Buka Info Kontak
-                    IconButton(
-                      icon: Icon(Icons.info_outline, color: iconColor, size: 23),
-                      tooltip: 'Info Kontak',
-                      onPressed: () {
-                        Navigator.of(context).pop();
-                        if (onInfoTap != null) {
-                          onInfoTap!();
-                        } else {
-                          Navigator.push(
-                            context,
-                            MaterialPageRoute(
-                              builder: (_) => ContactInfoPage(chat: chat),
-                            ),
-                          );
-                        }
-                      },
-                    ),
-                  ],
-                ),
-              ),
-            ],
+            ),
           ),
-        ),
-      ),
+        );
+      },
     );
   }
 }

@@ -30,6 +30,7 @@ import '../../../core/model/quick_reply_model.dart';
 
 import '../../../core/providers/chat_settings_provider.dart';
 import '../../../core/utils/date_time_helper.dart';
+import '../../../core/utils/image_compress_helper.dart';
 import '../../../core/providers/auth_provider.dart';
 import '../../../core/providers/chat_provider.dart';
 import '../../widgets/authenticated_avatar.dart';
@@ -2058,23 +2059,14 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
       String newContent = lastMsg.content;
       String typeStr = '1';
       if (lastMsg.messageType == MessageType.image) {
-        final isSticker =
-            (lastMsg.imageUrl ?? '').toLowerCase().endsWith('.webp') ||
-            (lastMsg.imagePath ?? '').toLowerCase().endsWith('.webp') ||
-            newContent.toLowerCase().endsWith('.webp');
-        if (isSticker) {
-          newContent = '🌟 Sticker';
-          typeStr = '16';
-        } else {
-          final cleaned = newContent
-              .replaceAll('📷', '')
-              .replaceAll('🖼️', '')
-              .replaceAll('🖼', '')
-              .replaceAll(RegExp(r'^(Photo|Foto)\s*', caseSensitive: false), '')
-              .trim();
-          newContent = cleaned.isNotEmpty ? '📷 $cleaned' : '📷 Foto';
-          typeStr = '3';
-        }
+        final cleaned = newContent
+            .replaceAll('📷', '')
+            .replaceAll('🖼️', '')
+            .replaceAll('🖼', '')
+            .replaceAll(RegExp(r'^(Photo|Foto)\s*', caseSensitive: false), '')
+            .trim();
+        newContent = cleaned.isNotEmpty ? '📷 $cleaned' : '📷 Foto';
+        typeStr = '3';
       } else if (lastMsg.messageType == MessageType.voice) {
         newContent = '🎤 Pesan Suara';
         typeStr = '2';
@@ -5591,6 +5583,12 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
 
     if (pickedFile == null) return;
 
+    final compressedFile = await ImageCompressHelper.compressToWebP(
+      File(pickedFile.path),
+    );
+    final compressedPath = compressedFile.path;
+    final compressedName = compressedPath.split(Platform.pathSeparator).last;
+
     // Show preview before sending
     if (!mounted) return;
     FocusManager.instance.primaryFocus?.unfocus();
@@ -5599,8 +5597,8 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
       context,
       MaterialPageRoute(
         builder: (_) => FilePreviewScreen(
-          filePath: pickedFile.path,
-          fileName: pickedFile.name,
+          filePath: compressedPath,
+          fileName: compressedName,
           fileType: FilePreviewType.photo,
           enableCaption: true,
         ),
@@ -5624,7 +5622,7 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
       status: MessageStatus.sent,
       ack: 1,
       messageType: MessageType.image,
-      imagePath: pickedFile.path,
+      imagePath: compressedPath,
     );
 
     final chatProvider = Provider.of<ChatProvider>(context, listen: false);
@@ -5640,7 +5638,7 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
 
     final response = await _chatService.sendImageMessage(
       chat.id,
-      pickedFile.path,
+      compressedPath,
       accountId: _getResolvedAccountId(chatProvider),
       channelId: _isTelegramChat ? '2' : chat.chId,
       contactId:
@@ -5952,6 +5950,11 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
   // FITUR: Mengirim Media Foto/Video (API Multipart)
   // FUNGSI: Mengunggah file (foto/video) menggunakan FormData (multipart/form-data) ke server, dan memperbarui status UI.
   Future<void> _sendPickedImage(XFile pickedFile) async {
+    final compressedFile = await ImageCompressHelper.compressToWebP(
+      File(pickedFile.path),
+    );
+    final compressedPath = compressedFile.path;
+
     final now = DateTime.now();
     final timeString = _formatFullTime(now);
 
@@ -5961,7 +5964,7 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
       time: timeString,
       status: MessageStatus.sent,
       messageType: MessageType.image,
-      imagePath: pickedFile.path,
+      imagePath: compressedPath,
       ack: 1,
     );
 
@@ -5978,7 +5981,7 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
 
     final response = await _chatService.sendImageMessage(
       chat.id,
-      pickedFile.path,
+      compressedPath,
       accountId: chat.accountId,
       channelId:
           (chat.chId == '2' ||
@@ -6458,6 +6461,12 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
 
     if (pickedFile == null) return;
 
+    final compressedFile = await ImageCompressHelper.compressToWebP(
+      File(pickedFile.path),
+    );
+    final compressedPath = compressedFile.path;
+    final compressedName = compressedPath.split(Platform.pathSeparator).last;
+
     // Show preview before sending
     if (!mounted) return;
     FocusManager.instance.primaryFocus?.unfocus();
@@ -6466,8 +6475,8 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
       context,
       MaterialPageRoute(
         builder: (_) => FilePreviewScreen(
-          filePath: pickedFile.path,
-          fileName: pickedFile.name,
+          filePath: compressedPath,
+          fileName: compressedName,
           fileType: FilePreviewType.photo,
           enableCaption: true,
         ),
@@ -6491,7 +6500,7 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
       status: MessageStatus.sent,
       ack: 1,
       messageType: MessageType.image,
-      imagePath: pickedFile.path,
+      imagePath: compressedPath,
     );
 
     setState(() {
@@ -6504,7 +6513,7 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
 
     final response = await _chatService.sendImageMessage(
       chat.id,
-      pickedFile.path,
+      compressedPath,
       accountId: _getResolvedAccountId(
         Provider.of<ChatProvider>(context, listen: false),
       ),

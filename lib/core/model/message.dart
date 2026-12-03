@@ -1252,9 +1252,10 @@ class Message {
       final fLower = filePath.toLowerCase();
       final oLower = originalName.toLowerCase();
       final cLower = content.toLowerCase();
+      final isExplicitImageType = typeVal == '3';
       if (fLower.contains('.webm') || oLower.contains('.webm') ||
           fLower.contains('.tgs') || oLower.contains('.tgs') ||
-          fLower.contains('.webp') || oLower.contains('.webp') ||
+          (!isExplicitImageType && (fLower.contains('.webp') || oLower.contains('.webp'))) ||
           fLower.contains('.ezgif') || oLower.contains('.ezgif') ||
           fLower.contains('sticker') || oLower.contains('sticker') ||
           fLower.contains('stiker') || oLower.contains('stiker') ||
@@ -1272,8 +1273,9 @@ class Message {
             rawFileStr.contains('"isanimated":true') ||
             rawFileStr.contains('"isanimatedsticker":true') ||
             rawFileStr.contains('"assticker":true') ||
-            rawFileStr.contains('"mimetype":"image/webp"') ||
-            rawFileStr.contains('image/webp') ||
+            (!isExplicitImageType &&
+                (rawFileStr.contains('"mimetype":"image/webp"') ||
+                    rawFileStr.contains('image/webp'))) ||
             rawFileStr.contains('video/webm') ||
             rawFileStr.contains('application/x-tgsticker') ||
             rawFileStr.contains('animated') ||
@@ -1282,7 +1284,7 @@ class Message {
             rawJsonStr.contains('"isanimated":true') ||
             rawJsonStr.contains('"isanimatedsticker":true') ||
             rawJsonStr.contains('"assticker":true') ||
-            rawJsonStr.contains('"mimetype":"image/webp"') ||
+            (!isExplicitImageType && rawJsonStr.contains('"mimetype":"image/webp"')) ||
             rawJsonStr.contains('stiker bergerak') ||
             rawJsonStr.contains('animated sticker') ||
             rawJsonStr.contains('video/webm') ||
@@ -1516,7 +1518,7 @@ class Message {
         audioPath = '';
         content = '';
       }
-    } else if ((typeVal == '16' || typeVal == '7' || content.contains('.webp') || content.contains('.tgs')) && content.trim().isNotEmpty && !content.startsWith('{') && !content.startsWith('[')) {
+    } else if ((typeVal == '16' || typeVal == '7' || (typeVal != '3' && content.contains('.webp')) || content.contains('.tgs')) && content.trim().isNotEmpty && !content.startsWith('{') && !content.startsWith('[')) {
       // Fallback khusus stiker jika URL dikirim mentah di dalam field Msg
       msgType = MessageType.sticker;
       final cleanedPath = content.trim();

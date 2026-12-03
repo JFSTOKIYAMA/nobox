@@ -3722,13 +3722,22 @@ class _ChatListPageState extends State<ChatListPage>
           final isSticker =
               typeVal == '16' ||
               typeVal == '17' ||
-              ['.webm', '.tgs', '.webp', '.ezgif'].any(
+              ['.webm', '.tgs', '.ezgif'].any(
                 (s) =>
                     filename.contains(s) ||
                     originalName.contains(s) ||
                     caption.toLowerCase().contains(s) ||
                     trimmedMsg.toLowerCase().contains(s),
-              );
+              ) ||
+              (typeVal != '3' &&
+                  (filename.contains('.webp') ||
+                      originalName.contains('.webp') ||
+                      caption.toLowerCase().contains('.webp') ||
+                      trimmedMsg.toLowerCase().contains('.webp'))) ||
+              filename.contains('sticker') ||
+              originalName.contains('sticker') ||
+              filename.contains('stiker') ||
+              originalName.contains('stiker');
 
           final isImage =
               !isSticker &&

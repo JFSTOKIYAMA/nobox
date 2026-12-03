@@ -13,6 +13,7 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:http_parser/http_parser.dart';
 import 'signalr_service.dart';
 import '../model/quick_reply_model.dart';
+import '../utils/image_compress_helper.dart';
 
 class SignalRNull {
   dynamic toJson() => null;
@@ -215,8 +216,9 @@ class ChatService {
   Future<ApiResponse<Map<String, dynamic>>> createContact(
     Map<String, dynamic> contactData,
   ) async {
-    final name =
-        (contactData['Name'] ?? contactData['Nm'] ?? '').toString().trim();
+    final name = (contactData['Name'] ?? contactData['Nm'] ?? '')
+        .toString()
+        .trim();
     if (name.isEmpty) {
       return ApiResponse.failure('Contact name cannot be empty', 400);
     }
@@ -229,9 +231,7 @@ class ChatService {
     // (nomor telepon dikelola via LeadLinks/Chatlinkcontacts, dan lokasi dikelola via room/cache).
     // Mengirim field yang tidak dikenal akan menyebabkan Serenity menolak request:
     // "Could not find field 'X' on row of type 'LeadRow'".
-    final currentEntity = <String, dynamic>{
-      'Name': name,
-    };
+    final currentEntity = <String, dynamic>{'Name': name};
     if (email.isNotEmpty) {
       currentEntity['Email'] = email;
     }
@@ -245,9 +245,7 @@ class ChatService {
 
     for (int attempt = 0; attempt < 5; attempt++) {
       try {
-        final payload = {
-          "Entity": currentEntity,
-        };
+        final payload = {"Entity": currentEntity};
 
         debugPrint(
           'ChatService: createContact (attempt ${attempt + 1}) => payload=$payload',
@@ -276,12 +274,15 @@ class ChatService {
           // Periksa envelope error Serenity meskipun status code 200
           if (data['Error'] != null && data['Error'] != 'null') {
             final err = data['Error'];
-            final msg = err is Map ? err['Message']?.toString() : err.toString();
+            final msg = err is Map
+                ? err['Message']?.toString()
+                : err.toString();
             lastErrorMsg = msg;
             final match = fieldRegex.firstMatch(msg ?? '');
             if (match != null && match.groupCount >= 1) {
               final missingField = match.group(1);
-              if (missingField != null && currentEntity.containsKey(missingField)) {
+              if (missingField != null &&
+                  currentEntity.containsKey(missingField)) {
                 currentEntity.remove(missingField);
                 debugPrint(
                   'ChatService: Removed rejected field "$missingField" from payload. Retrying...',
@@ -535,12 +536,17 @@ class ChatService {
       try {
         final extraMap = extraRaw is String ? jsonDecode(extraRaw) : extraRaw;
         if (extraMap is Map) {
-          final ext = (extraMap['ExtId'] ?? extraMap['Username'] ?? extraMap['Phone'])?.toString().trim() ?? '';
+          final ext =
+              (extraMap['ExtId'] ?? extraMap['Username'] ?? extraMap['Phone'])
+                  ?.toString()
+                  .trim() ??
+              '';
           if (ext.isNotEmpty && ext != 'null') return ext;
         }
       } catch (_) {}
     }
-    final linkTmp = (linkObj['LinkTmp'] ?? linkObj['Link'])?.toString().trim() ?? '';
+    final linkTmp =
+        (linkObj['LinkTmp'] ?? linkObj['Link'])?.toString().trim() ?? '';
     if (linkTmp.isNotEmpty && linkTmp != 'null') return linkTmp;
     return '';
   }
@@ -582,10 +588,7 @@ class ChatService {
       if (response.statusCode == 200) {
         final list = _parseGenericList(response.data);
         _cachedLinks = list;
-        return ApiResponse.success(
-          list,
-          response.statusCode!,
-        );
+        return ApiResponse.success(list, response.statusCode!);
       }
       return ApiResponse.failure(
         'Failed to load links: ${response.statusCode}',
@@ -1402,20 +1405,31 @@ class ChatService {
 
                   // Cocokkan account spesifik untuk mengambil NoteCondition dari API Account/List
                   Map<String, dynamic>? matchedAcc;
-                  if (resolvedAccountId != null && resolvedAccountId.isNotEmpty) {
+                  if (resolvedAccountId != null &&
+                      resolvedAccountId.isNotEmpty) {
                     matchedAcc = accounts.where((a) {
-                      final id = (a['Id'] ?? a['id'] ?? a['AccountId'] ?? a['acc_id'])?.toString();
+                      final id =
+                          (a['Id'] ?? a['id'] ?? a['AccountId'] ?? a['acc_id'])
+                              ?.toString();
                       return id == resolvedAccountId;
                     }).firstOrNull;
                   }
-                  if (matchedAcc == null && resolvedName != null && resolvedName.isNotEmpty) {
+                  if (matchedAcc == null &&
+                      resolvedName != null &&
+                      resolvedName.isNotEmpty) {
                     matchedAcc = accounts.where((a) {
                       final n = _extractAccountName(a).toLowerCase();
                       return n.isNotEmpty && n == resolvedName!.toLowerCase();
                     }).firstOrNull;
                   }
                   if (matchedAcc == null && chId != null) {
-                    final matchingCh = accounts.where((a) => (a['Channel'] ?? a['ChId'])?.toString() == chId.toString()).toList();
+                    final matchingCh = accounts
+                        .where(
+                          (a) =>
+                              (a['Channel'] ?? a['ChId'])?.toString() ==
+                              chId.toString(),
+                        )
+                        .toList();
                     if (matchingCh.length == 1) {
                       matchedAcc = matchingCh.first;
                     }
@@ -1426,15 +1440,18 @@ class ChatService {
 
                   String? resolvedNoteCondition;
                   if (matchedAcc != null) {
-                    resolvedNoteCondition = (matchedAcc['NoteCondition'] ??
-                            matchedAcc['noteCondition'] ??
-                            matchedAcc['Note_Condition'] ??
-                            matchedAcc['note_condition'])
-                        ?.toString();
+                    resolvedNoteCondition =
+                        (matchedAcc['NoteCondition'] ??
+                                matchedAcc['noteCondition'] ??
+                                matchedAcc['Note_Condition'] ??
+                                matchedAcc['note_condition'])
+                            ?.toString();
                   }
 
                   String? resolvedIdExt = conversations[i].idExt;
-                  if ((resolvedIdExt.isEmpty) && _cachedLinks != null && _cachedLinks!.isNotEmpty) {
+                  if ((resolvedIdExt.isEmpty) &&
+                      _cachedLinks != null &&
+                      _cachedLinks!.isNotEmpty) {
                     final targetLinkId = conversations[i].contactId.isNotEmpty
                         ? conversations[i].contactId
                         : conversations[i].link;
@@ -1456,7 +1473,8 @@ class ChatService {
                       (resolvedAccountId != null &&
                           resolvedAccountId.isNotEmpty) ||
                       resolvedNoteCondition != null ||
-                      (resolvedIdExt.isNotEmpty && resolvedIdExt != conversations[i].idExt)) {
+                      (resolvedIdExt.isNotEmpty &&
+                          resolvedIdExt != conversations[i].idExt)) {
                     conversations[i] = conversations[i].copyWith(
                       channelName: resolvedName,
                       accountId: resolvedAccountId,
@@ -1783,7 +1801,9 @@ class ChatService {
       // Guard: Jangan kirim fallback timestamp lokal 13-digit ke ChatMessages/List
       // karena bisa memicu Int32 overflow / HTTP 500 di Serenity.
       if (RegExp(r'^1[6-9]\d{11}$').hasMatch(cleanRoomStr.trim())) {
-        debugPrint('ChatService: ⚠️ Skipping getMessageHistory for local timestamp roomId=$cleanRoomStr');
+        debugPrint(
+          'ChatService: ⚠️ Skipping getMessageHistory for local timestamp roomId=$cleanRoomStr',
+        );
         return ApiResponse.success([], 200);
       }
       final int? numericRoomId = int.tryParse(
@@ -1811,21 +1831,63 @@ class ChatService {
         if (e.response?.statusCode == 500) {
           // Fallback ala Nobox AI: gunakan ColumnSelection: 1 + IncludeColumns eksplisit
           // untuk menghindari error join/kolom berat di server Serenity.
-          debugPrint('ChatService: ⚠️ HTTP 500 on getMessageHistory, retrying with Nobox AI IncludeColumns...');
+          debugPrint(
+            'ChatService: ⚠️ HTTP 500 on getMessageHistory, retrying with Nobox AI IncludeColumns...',
+          );
           final slimPayload = {
             'Take': take,
             'Skip': skip,
             'Sort': ['In DESC'],
             'ColumnSelection': 1,
             'IncludeColumns': [
-              'Id', 'RoomId', 'Body', 'Msg', 'SdrMsg', 'Sdr', 'SdrType',
-              'SenderType', 'SenderName', 'IsMe', 'IsMeLast', 'FromMe',
-              'IsFromMe', 'Out', 'IsOut', 'Outgoing', 'Direction', 'In', 'Up',
-              'Ct', 'CtNm', 'CtRealNm', 'CtIdExt', 'ExtId', 'Phone',
-              'UsrNm', 'UserName', 'UsrId', 'AccountId', 'ChAccId', 'ChAcc',
-              'Type', 'MsgType', 'St', 'Status', 'To', 'From',
-              'TimeMsg', 'MsgTime', 'Time', 'Timestamp', 'File', 'Files',
-              'IdAlias', 'Ack', 'IsEdited', 'Edited', 'EditDate',
+              'Id',
+              'RoomId',
+              'Body',
+              'Msg',
+              'SdrMsg',
+              'Sdr',
+              'SdrType',
+              'SenderType',
+              'SenderName',
+              'IsMe',
+              'IsMeLast',
+              'FromMe',
+              'IsFromMe',
+              'Out',
+              'IsOut',
+              'Outgoing',
+              'Direction',
+              'In',
+              'Up',
+              'Ct',
+              'CtNm',
+              'CtRealNm',
+              'CtIdExt',
+              'ExtId',
+              'Phone',
+              'UsrNm',
+              'UserName',
+              'UsrId',
+              'AccountId',
+              'ChAccId',
+              'ChAcc',
+              'Type',
+              'MsgType',
+              'St',
+              'Status',
+              'To',
+              'From',
+              'TimeMsg',
+              'MsgTime',
+              'Time',
+              'Timestamp',
+              'File',
+              'Files',
+              'IdAlias',
+              'Ack',
+              'IsEdited',
+              'Edited',
+              'EditDate',
             ],
             'EqualityFilter': {'RoomId': numericRoomId ?? roomId},
           };
@@ -2635,12 +2697,13 @@ class ChatService {
               final d = detailResp.data['Data'] ?? detailResp.data;
               final roomObj = d is Map ? (d['Room'] ?? d) : null;
               if (roomObj is Map) {
-                final candExt = (roomObj['CtIdExt'] ??
-                        roomObj['ExtId'] ??
-                        roomObj['CtTmp'] ??
-                        '')
-                    .toString()
-                    .trim();
+                final candExt =
+                    (roomObj['CtIdExt'] ??
+                            roomObj['ExtId'] ??
+                            roomObj['CtTmp'] ??
+                            '')
+                        .toString()
+                        .trim();
                 if (candExt.isNotEmpty && candExt != 'null') {
                   if (channelId == 1) {
                     final digits = candExt.replaceAll(RegExp(r'[^0-9]'), '');
@@ -2669,7 +2732,9 @@ class ChatService {
               }
             }
           } catch (e) {
-            debugPrint('ChatService: sendMessage DetailRoom fallback error: $e');
+            debugPrint(
+              'ChatService: sendMessage DetailRoom fallback error: $e',
+            );
           }
         }
 
@@ -2742,6 +2807,8 @@ class ChatService {
         return 'image/png';
       case 'gif':
         return 'image/gif';
+      case 'webp':
+        return 'image/webp';
       case 'mp4':
         return 'video/mp4';
       case 'mov':
@@ -2830,7 +2897,8 @@ class ChatService {
         return ApiResponse.failure('File not found', 404);
       }
 
-      final bytes = await file.readAsBytes();
+      String uploadPath = normalizedPath;
+      File uploadFile = file;
       String fileName =
           customFileName ?? normalizedPath.split(Platform.pathSeparator).last;
       String extension = fileName.contains('.')
@@ -2894,6 +2962,27 @@ class ChatService {
         bodyType = 5; // Force as document if requested by the user
       }
 
+      // Pastikan pengiriman foto (bodyType == 3 dan bukan dokumen) selalu terkompres ke WebP
+      if (bodyType == 3 && !forceDocument && extension != 'webp') {
+        final compressedFile = await ImageCompressHelper.compressToWebP(
+          uploadFile,
+        );
+        if (compressedFile.path != uploadFile.path) {
+          uploadFile = compressedFile;
+          uploadPath = compressedFile.path;
+          final baseName = fileName.contains('.')
+              ? fileName.substring(0, fileName.lastIndexOf('.'))
+              : fileName;
+          // Hindari kata sticker/stiker agar tidak salah diklasifikasi sebagai stiker
+          final safeBase = baseName.toLowerCase().contains('sticker') ||
+                  baseName.toLowerCase().contains('stiker')
+              ? 'photo_${DateTime.now().millisecondsSinceEpoch}'
+              : baseName;
+          fileName = '$safeBase.webp';
+          extension = 'webp';
+        }
+      }
+
       // Step 1: Upload file
       // - Untuk Dokumen (bodyType 5) dan Telegram: Wajib pakai Base64 agar menghasilkan URL permanen yang bisa dibaca oleh WhatsappAPI/SendFile dan SignalR
       // - Untuk Foto WA (bodyType 3): Pakai TemporaryUpload (Multipart) agar super cepat.
@@ -2910,6 +2999,7 @@ class ChatService {
       try {
         if (useBase64) {
           final mimeType = _getMimeType(fileName);
+          final bytes = await uploadFile.readAsBytes();
           final base64String = base64Encode(bytes);
           debugPrint('--- BASE64 UPLOAD START: file=$fileName ---');
 
@@ -2947,15 +3037,16 @@ class ChatService {
             actualError = 'HTTP Error: ${uploadResponse.statusCode}';
           }
         } else {
+          final fileSize = await uploadFile.length();
           debugPrint(
-            '--- MULTIPART UPLOAD START: file=$fileName size=${(bytes.length / 1024).toStringAsFixed(1)}KB ---',
+            '--- MULTIPART UPLOAD START: file=$fileName size=${(fileSize / 1024).toStringAsFixed(1)}KB ---',
           );
 
           final String mimeForUpload = _getMimeType(fileName);
           final MediaType? mediaType = _parseMediaType(mimeForUpload);
           final formData = FormData.fromMap({
             'file': await MultipartFile.fromFile(
-              filePath,
+              uploadPath,
               filename: fileName,
               contentType: mediaType,
             ),
@@ -3869,13 +3960,22 @@ class ChatService {
             );
 
             ctRealId = roomFields['CtRealId']?.toString();
-            if (ctRealId == null || ctRealId.isEmpty || ctRealId == '0' || ctRealId == 'null') {
+            if (ctRealId == null ||
+                ctRealId.isEmpty ||
+                ctRealId == '0' ||
+                ctRealId == 'null') {
               ctRealId = data['Data']?['Room']?['CtRealId']?.toString();
             }
-            if (ctRealId == null || ctRealId.isEmpty || ctRealId == '0' || ctRealId == 'null') {
+            if (ctRealId == null ||
+                ctRealId.isEmpty ||
+                ctRealId == '0' ||
+                ctRealId == 'null') {
               ctRealId = data['Data']?['Room']?['ContactId']?.toString();
             }
-            if (ctRealId == null || ctRealId.isEmpty || ctRealId == '0' || ctRealId == 'null') {
+            if (ctRealId == null ||
+                ctRealId.isEmpty ||
+                ctRealId == '0' ||
+                ctRealId == 'null') {
               ctRealId = data['Data']?['ContactReal']?['Id']?.toString();
             }
             if (ctRealId == 'null') ctRealId = null;
@@ -3891,7 +3991,11 @@ class ChatService {
               r"Could not find field '([^']+)' on row of type",
               caseSensitive: false,
             );
-            for (int attempt = 0; attempt < 5 && updateEntity.isNotEmpty; attempt++) {
+            for (
+              int attempt = 0;
+              attempt < 5 && updateEntity.isNotEmpty;
+              attempt++
+            ) {
               try {
                 final contactResponse = await _apiClient.post(
                   AppConfig.contactUpdateEndpoint,
@@ -3904,14 +4008,17 @@ class ChatService {
                   'ChatService: Contact update (attempt ${attempt + 1}) status=${contactResponse.statusCode} response=${contactResponse.data}',
                 );
                 final respData = contactResponse.data;
-                if (respData is Map && respData['Error'] != null && respData['Error'] != 'null') {
+                if (respData is Map &&
+                    respData['Error'] != null &&
+                    respData['Error'] != 'null') {
                   final errMsg = respData['Error'] is Map
                       ? respData['Error']['Message']?.toString()
                       : respData['Error'].toString();
                   final match = fieldRegex.firstMatch(errMsg ?? '');
                   if (match != null && match.groupCount >= 1) {
                     final badField = match.group(1);
-                    if (badField != null && updateEntity.containsKey(badField)) {
+                    if (badField != null &&
+                        updateEntity.containsKey(badField)) {
                       updateEntity.remove(badField);
                       continue;
                     }
@@ -3921,7 +4028,9 @@ class ChatService {
               } on DioException catch (e) {
                 final errData = e.response?.data;
                 final errMsg = errData is Map
-                    ? (errData['Error'] is Map ? errData['Error']['Message']?.toString() : errData.toString())
+                    ? (errData['Error'] is Map
+                          ? errData['Error']['Message']?.toString()
+                          : errData.toString())
                     : errData?.toString();
                 final match = fieldRegex.firstMatch(errMsg ?? '');
                 if (match != null && match.groupCount >= 1) {
@@ -3947,45 +4056,53 @@ class ChatService {
             // Buat kontak baru via Contact/Create agar terdaftar di sistem Nobox AI,
             // lalu tautkan CtRealId ke Chatroom ini agar Nobox AI dapat membaca relasi kontak & kirim pesan.
             try {
-              final contactName = contactFields['Name'] ??
+              final contactName =
+                  contactFields['Name'] ??
                   contactFields['Nm'] ??
                   contactFields['CtRealNm'] ??
                   roomFields['CtRealNm'];
-              if (contactName != null && contactName.toString().trim().isNotEmpty) {
-                String phone = (contactData['Phone'] ??
-                        contactData['Hp'] ??
-                        contactData['Mobile'] ??
-                        contactData['CtNo'] ??
-                        '')
-                    .toString()
-                    .trim();
+              if (contactName != null &&
+                  contactName.toString().trim().isNotEmpty) {
+                String phone =
+                    (contactData['Phone'] ??
+                            contactData['Hp'] ??
+                            contactData['Mobile'] ??
+                            contactData['CtNo'] ??
+                            '')
+                        .toString()
+                        .trim();
                 if (phone.isEmpty && detailResponse.data is Map) {
                   final d = detailResponse.data['Data'];
                   if (d is Map) {
                     final r = d['Room'] is Map ? d['Room'] as Map : {};
-                    phone = (r['CtIdExt'] ??
-                            r['ExtId'] ??
-                            r['CtNo'] ??
-                            r['CtTmp'] ??
-                            r['LinkTmp'] ??
-                            '')
-                        .toString()
-                        .trim();
+                    phone =
+                        (r['CtIdExt'] ??
+                                r['ExtId'] ??
+                                r['CtNo'] ??
+                                r['CtTmp'] ??
+                                r['LinkTmp'] ??
+                                '')
+                            .toString()
+                            .trim();
                   }
                 }
 
                 final createResp = await createContact({
                   'Name': contactName.toString().trim(),
-                  if (contactFields.containsKey('Email')) 'Email': contactFields['Email'],
+                  if (contactFields.containsKey('Email'))
+                    'Email': contactFields['Email'],
                   if (phone.isNotEmpty) 'Phone': phone,
                 });
 
                 if (!createResp.isError && createResp.data != null) {
-                  final newCtId = createResp.data?['EntityId']?.toString() ??
+                  final newCtId =
+                      createResp.data?['EntityId']?.toString() ??
                       createResp.data?['Id']?.toString() ??
                       createResp.data?['id']?.toString();
                   if (newCtId != null && newCtId.isNotEmpty && newCtId != '0') {
-                    debugPrint('ChatService: ✅ Auto-registered contact for Nobox AI integration: ID=$newCtId');
+                    debugPrint(
+                      'ChatService: ✅ Auto-registered contact for Nobox AI integration: ID=$newCtId',
+                    );
                     // Tautkan CtRealId ke Chatroom agar Nobox AI mengenali relasi kontak
                     await _apiClient.post(
                       AppConfig.updateChatroomEndpoint,
@@ -3993,7 +4110,8 @@ class ChatService {
                         "EntityId": int.tryParse(contactId) ?? contactId,
                         "Entity": {
                           "CtRealId": int.tryParse(newCtId) ?? newCtId,
-                          if (roomFields.containsKey('CtRealNm')) "CtRealNm": roomFields['CtRealNm'],
+                          if (roomFields.containsKey('CtRealNm'))
+                            "CtRealNm": roomFields['CtRealNm'],
                         },
                       },
                     );
@@ -4011,7 +4129,9 @@ class ChatService {
                 }
               }
             } catch (e) {
-              debugPrint('ChatService: Auto-register contact to Nobox AI error: $e');
+              debugPrint(
+                'ChatService: Auto-register contact to Nobox AI error: $e',
+              );
             }
           }
         } catch (e) {
@@ -4038,16 +4158,15 @@ class ChatService {
   /// Sync room contact name to server
   Future<void> syncChatroomContactName(String roomId, String name) async {
     try {
-      final cleanRoomId = int.tryParse(roomId) ??
+      final cleanRoomId =
+          int.tryParse(roomId) ??
           int.tryParse(roomId.replaceAll(RegExp(r'[^0-9]'), '')) ??
           roomId;
       await _apiClient.post(
         AppConfig.updateChatroomEndpoint,
         data: {
           "EntityId": cleanRoomId,
-          "Entity": {
-            "CtRealNm": name,
-          },
+          "Entity": {"CtRealNm": name},
         },
       );
     } catch (e) {
@@ -4062,7 +4181,8 @@ class ChatService {
     String? roomId,
     String? idAlias,
   }) async {
-    final cleanId = int.tryParse(messageId) ??
+    final cleanId =
+        int.tryParse(messageId) ??
         int.tryParse(messageId.replaceAll(RegExp(r'[^0-9]'), '')) ??
         messageId;
     final entity = <String, dynamic>{
@@ -4080,23 +4200,24 @@ class ChatService {
       try {
         final response = await _apiClient.post(
           'Services/Chat/ChatMessages/Update',
-          data: {
-            'EntityId': cleanId,
-            'Entity': entity,
-          },
+          data: {'EntityId': cleanId, 'Entity': entity},
         );
         if (response.statusCode == 200 || response.statusCode == 204) {
           final raw = response.data;
           if (raw is Map &&
               (raw['IsError'] == true ||
-                  (raw['Error'] != null && raw['Error'].toString() != 'null'))) {
+                  (raw['Error'] != null &&
+                      raw['Error'].toString() != 'null'))) {
             final errMsg = raw['Error'] is Map
-                ? (raw['Error']['Message']?.toString() ?? raw['Error'].toString())
+                ? (raw['Error']['Message']?.toString() ??
+                      raw['Error'].toString())
                 : raw['Error']?.toString() ?? 'Update failed';
             final match = fieldRegex.firstMatch(errMsg);
             if (match != null && match.groupCount >= 1) {
               final badField = match.group(1);
-              if (badField != null && entity.containsKey(badField) && badField != 'Msg') {
+              if (badField != null &&
+                  entity.containsKey(badField) &&
+                  badField != 'Msg') {
                 entity.remove(badField);
                 continue;
               }
@@ -4112,18 +4233,25 @@ class ChatService {
       } on DioException catch (e) {
         final errData = e.response?.data;
         final errMsg = errData is Map
-            ? (errData['Error'] is Map ? errData['Error']['Message']?.toString() : errData.toString())
+            ? (errData['Error'] is Map
+                  ? errData['Error']['Message']?.toString()
+                  : errData.toString())
             : errData?.toString();
         final match = fieldRegex.firstMatch(errMsg ?? '');
         if (match != null && match.groupCount >= 1) {
           final badField = match.group(1);
-          if (badField != null && entity.containsKey(badField) && badField != 'Msg') {
+          if (badField != null &&
+              entity.containsKey(badField) &&
+              badField != 'Msg') {
             entity.remove(badField);
             continue;
           }
         }
         debugPrint('ChatService: updateMessage DioException: $e');
-        return ApiResponse.failure(e.message ?? e.toString(), e.response?.statusCode ?? 500);
+        return ApiResponse.failure(
+          e.message ?? e.toString(),
+          e.response?.statusCode ?? 500,
+        );
       } catch (e) {
         debugPrint('ChatService: updateMessage error: $e');
         return ApiResponse.failure(e.toString(), 500);
@@ -4138,7 +4266,8 @@ class ChatService {
     String notes,
   ) async {
     try {
-      final cleanRoomId = int.tryParse(roomId) ??
+      final cleanRoomId =
+          int.tryParse(roomId) ??
           int.tryParse(roomId.replaceAll(RegExp(r'[^0-9]'), '')) ??
           0;
       final response = await _apiClient.post(
@@ -4151,8 +4280,8 @@ class ChatService {
         final data = response.data is Map<String, dynamic>
             ? response.data as Map<String, dynamic>
             : (response.data is Map
-                ? Map<String, dynamic>.from(response.data)
-                : <String, dynamic>{});
+                  ? Map<String, dynamic>.from(response.data)
+                  : <String, dynamic>{});
         return ApiResponse.success(data, response.statusCode!);
       }
       return ApiResponse.failure(
@@ -4174,7 +4303,8 @@ class ChatService {
     try {
       if (noteId.isNotEmpty && noteId != '0') {
         final cleanId = int.tryParse(noteId) ?? noteId;
-        final cleanRoomId = int.tryParse(roomId) ??
+        final cleanRoomId =
+            int.tryParse(roomId) ??
             int.tryParse(roomId.replaceAll(RegExp(r'[^0-9]'), '')) ??
             0;
         final response = await _apiClient.post(
@@ -4198,18 +4328,13 @@ class ChatService {
   }
 
   /// Delete an existing chat note
-  Future<ApiResponse<bool>> deleteChatnote(
-    String noteId,
-    String roomId,
-  ) async {
+  Future<ApiResponse<bool>> deleteChatnote(String noteId, String roomId) async {
     try {
       if (noteId.isNotEmpty && noteId != '0') {
         final cleanId = int.tryParse(noteId) ?? noteId;
         final response = await _apiClient.post(
           AppConfig.deleteChatnoteEndpoint,
-          data: {
-            "EntityId": cleanId,
-          },
+          data: {"EntityId": cleanId},
         );
         if (response.statusCode == 200 || response.statusCode == 204) {
           return ApiResponse.success(true, response.statusCode!);

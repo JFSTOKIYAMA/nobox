@@ -608,6 +608,12 @@ class _MessageBubbleWidgetState extends State<MessageBubbleWidget>
 
   bool _isStickerMessage(Message msg) {
     if (msg.messageType == MessageType.sticker) return true;
+    if (msg.messageType == MessageType.image ||
+        msg.messageType == MessageType.document ||
+        msg.messageType == MessageType.voice ||
+        msg.messageType == MessageType.video) {
+      return false;
+    }
     final url =
         (msg.imageUrl ??
                 msg.videoUrl ??

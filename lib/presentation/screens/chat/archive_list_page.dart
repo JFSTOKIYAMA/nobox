@@ -530,14 +530,7 @@ class _ArchiveListPageState extends State<ArchiveListPage> {
         !displayMessage.startsWith('👤') &&
         !displayMessage.startsWith('🌟')) {
       final lower = displayMessage.toLowerCase().trim();
-      if (['.webm', '.tgs', '.webp'].any((ext) => lower.endsWith(ext)) ||
-          ['🌟 sticker', '🎬 sticker'].contains(lower)) {
-        if (lower.endsWith('.webm') || lower.endsWith('.tgs')) {
-          displayMessage = '🎬 Sticker';
-        } else {
-          displayMessage = '🌟 Sticker';
-        }
-      } else if ([
+      if ([
             '.jpg',
             '.jpeg',
             '.png',
@@ -548,6 +541,13 @@ class _ArchiveListPageState extends State<ArchiveListPage> {
           lower.startsWith('img_') ||
           lower.startsWith('photo')) {
         displayMessage = '📷 Photo';
+      } else if (['.webm', '.tgs', '.webp'].any((ext) => lower.endsWith(ext)) ||
+          ['🌟 sticker', '🎬 sticker'].contains(lower)) {
+        if (lower.endsWith('.webm') || lower.endsWith('.tgs')) {
+          displayMessage = '🎬 Sticker';
+        } else {
+          displayMessage = '🌟 Sticker';
+        }
       } else if ([
             '.mp4',
             '.avi',

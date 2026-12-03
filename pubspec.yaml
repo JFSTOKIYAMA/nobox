@@ -43,6 +43,7 @@ dependencies:
   flutter_cache_manager: ^3.4.1
   package_info_plus: ^9.0.1
   http_parser: ^4.1.2
+  flutter_image_compress: ^2.5.1
 
 
 dev_dependencies:

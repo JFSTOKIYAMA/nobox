@@ -83,14 +83,33 @@ class SignalRService {
   DateTime _lastProcessedSubSpvTime = DateTime.fromMillisecondsSinceEpoch(0);
 
   Timer? _watchdogTimer;
+  bool _isConnecting = false;
+  Completer<void>? _connectCompleter;
+
+  static void invalidateTokenCache() {
+    _cachedToken = null;
+    _tokenCacheTime = null;
+  }
+
+  static void updateCachedToken(String? token) {
+    if (token == null || token.isEmpty) {
+      invalidateTokenCache();
+    } else {
+      _cachedToken = token;
+      _tokenCacheTime = DateTime.now();
+    }
+  }
 
   void _startWatchdog() {
     _watchdogTimer?.cancel();
-    _watchdogTimer = Timer.periodic(const Duration(seconds: 10), (_) async {
+    _watchdogTimer = Timer.periodic(const Duration(seconds: 12), (_) async {
       final state = _hubConnection?.state;
-      if (state == null ||
-          state == HubConnectionState.Disconnected ||
-          !_isConnected) {
+      if (_isConnecting ||
+          state == HubConnectionState.Connecting ||
+          state == HubConnectionState.Reconnecting) {
+        return;
+      }
+      if (state == null || state == HubConnectionState.Disconnected) {
         debugPrint(
           'SignalR: 🐕 Watchdog detected disconnected state ($state), auto-reconnecting...',
         );
@@ -110,22 +129,51 @@ class SignalRService {
   // OPTIMIZED: Non-blocking, cached token, reduced main-thread work
   Future<void> connect() async {
     _startWatchdog();
-    if (_hubConnection != null) {
-      if (_hubConnection!.state == HubConnectionState.Connected) {
-        debugPrint('SignalR: Already connected');
-        _isConnected = true;
-        return;
-      }
-      if (_hubConnection!.state == HubConnectionState.Disconnected) {
+    if (_isConnecting && _connectCompleter != null && !_connectCompleter!.isCompleted) {
+      debugPrint(
+        'SignalR: Connect already in progress, awaiting ongoing connection',
+      );
+      return _connectCompleter!.future;
+    }
+
+    final currentState = _hubConnection?.state;
+    if (currentState == HubConnectionState.Connected) {
+      debugPrint('SignalR: Already connected');
+      _isConnected = true;
+      return;
+    }
+    if (currentState == HubConnectionState.Connecting ||
+        currentState == HubConnectionState.Reconnecting) {
+      debugPrint('SignalR: Hub already $currentState, skipping connect()');
+      return;
+    }
+
+    _isConnecting = true;
+    _connectCompleter = Completer<void>();
+    try {
+      if (_hubConnection != null &&
+          _hubConnection!.state == HubConnectionState.Disconnected) {
         debugPrint('SignalR: Reconnecting existing disconnected hub...');
         try {
-          await _hubConnection!.start();
+          invalidateTokenCache();
+          final restartFuture = _hubConnection!.start();
+          if (restartFuture != null) {
+            await restartFuture.timeout(
+              const Duration(seconds: 20),
+              onTimeout: () {
+                throw Exception('SignalR reconnect timeout (20s)');
+              },
+            );
+          }
           _isConnected = true;
           _isSubscribed = false;
           _connectionStateController.add(true);
           debugPrint('SignalR: ✅ Reconnected successfully!');
-          // CRITICAL: Re-subscribe setelah reconnect
           unawaited(_subscribeUser());
+          if (_currentJoinedRoomId != null &&
+              _currentJoinedRoomId!.isNotEmpty) {
+            unawaited(joinConversation(_currentJoinedRoomId!));
+          }
           return;
         } catch (e) {
           debugPrint(
@@ -134,26 +182,26 @@ class SignalRService {
           // Fall through to build a new connection
         }
       }
-    }
 
-    try {
       debugPrint('SignalR: Connecting to ${AppConfig.signalRUrl}...');
+      invalidateTokenCache();
 
       // Use cached token factory to avoid repeated SecureStorage reads
       _hubConnection = HubConnectionBuilder()
           .withUrl(
             AppConfig.signalRUrl,
             options: HttpConnectionOptions(
-              requestTimeout: 30000,
+              requestTimeout: 60000,
               accessTokenFactory: _cachedTokenFactory,
             ),
           )
-          .withAutomaticReconnect()
+          .withAutomaticReconnect(
+            retryDelays: const [0, 1000, 2000, 5000, 10000, 15000, 30000],
+          )
           .build();
 
-      // Perbesar timeout agar tidak mudah disconnect di jaringan mobile
-      _hubConnection!.serverTimeoutInMilliseconds =
-          30000; // 30 detik (default 2 detik)
+      // Perbesar timeout agar tidak mudah disconnect di jaringan mobile (4x keepAlive)
+      _hubConnection!.serverTimeoutInMilliseconds = 60000; // 60 detik
       _hubConnection!.keepAliveIntervalInMilliseconds = 15000; // 15 detik
 
       // ── Register handlers for NoBox events ──
@@ -165,9 +213,9 @@ class SignalRService {
       final startFuture = conn.start();
       if (startFuture != null) {
         await startFuture.timeout(
-          const Duration(seconds: 10),
+          const Duration(seconds: 20),
           onTimeout: () {
-            throw Exception('SignalR connection timeout (10s)');
+            throw Exception('SignalR connection timeout (20s)');
           },
         );
       }
@@ -188,6 +236,11 @@ class SignalRService {
       debugPrint('Stack: $stack');
       _isConnected = false;
       _connectionStateController.add(false);
+    } finally {
+      _isConnecting = false;
+      if (_connectCompleter != null && !_connectCompleter!.isCompleted) {
+        _connectCompleter!.complete();
+      }
     }
   }
 
@@ -217,9 +270,7 @@ class SignalRService {
       final prefs = await SharedPreferences.getInstance();
       token = prefs.getString(AppConfig.tokenKey);
       if (token != null && token.isNotEmpty) {
-        debugPrint(
-          'SignalR: Token recovered from SharedPreferences fallback',
-        );
+        debugPrint('SignalR: Token recovered from SharedPreferences fallback');
       }
     }
 
@@ -277,11 +328,14 @@ class SignalRService {
     _hubConnection!.onclose(({error}) {
       debugPrint('SignalR: Connection closed. Error: $error');
       _isConnected = false;
+      invalidateTokenCache();
       _connectionStateController.add(false);
       // Auto reconnect saat koneksi terputus total agar pesan real-time tidak macet
-      Future.delayed(const Duration(seconds: 3), () {
-        if (!_isConnected) {
-          debugPrint('SignalR: 🔄 Mencoba menyambung kembali setelah onclose...');
+      Future.delayed(const Duration(seconds: 2), () {
+        if (!_isConnected && !_isConnecting) {
+          debugPrint(
+            'SignalR: 🔄 Mencoba menyambung kembali setelah onclose...',
+          );
           connect();
         }
       });
@@ -290,7 +344,13 @@ class SignalRService {
     _hubConnection!.onreconnecting(({error}) {
       debugPrint('SignalR: Reconnecting... Error: $error');
       _isConnected = false;
-      _connectionStateController.add(false);
+      // Beri jeda singkat sebelum menampilkan banner terputus agar reconnect instan tidak berkedip
+      Future.delayed(const Duration(seconds: 2), () {
+        if (!_isConnected &&
+            _hubConnection?.state != HubConnectionState.Connected) {
+          _connectionStateController.add(false);
+        }
+      });
     });
 
     _hubConnection!.onreconnected(({connectionId}) {
@@ -348,30 +408,48 @@ class SignalRService {
       // 3. Robust resolution untuk tenantId:
       // SecureStorage -> SharedPreferences -> ChatService.globalTenantId -> JWT token claims -> Proactive getAccounts()
       String? tenantId = await storage.read(key: 'tenant_id');
-      if (tenantId == null || tenantId.isEmpty || tenantId == '0' || tenantId == 'null') {
+      if (tenantId == null ||
+          tenantId.isEmpty ||
+          tenantId == '0' ||
+          tenantId == 'null') {
         try {
           final prefs = await SharedPreferences.getInstance();
-          tenantId = prefs.getString('tenant_id') ?? prefs.getString('tenantId');
+          tenantId =
+              prefs.getString('tenant_id') ?? prefs.getString('tenantId');
         } catch (_) {}
       }
 
-      if (tenantId == null || tenantId.isEmpty || tenantId == '0' || tenantId == 'null') {
+      if (tenantId == null ||
+          tenantId.isEmpty ||
+          tenantId == '0' ||
+          tenantId == 'null') {
         tenantId = ChatService.globalTenantId;
       }
 
-      if (tenantId == null || tenantId.isEmpty || tenantId == '0' || tenantId == 'null') {
+      if (tenantId == null ||
+          tenantId.isEmpty ||
+          tenantId == '0' ||
+          tenantId == 'null') {
         tenantId = await compute(_extractTenantIdFromToken, token);
       }
 
       // Proactively fetch accounts if tenantId is still missing
-      if (tenantId == null || tenantId.isEmpty || tenantId == '0' || tenantId == 'null') {
+      if (tenantId == null ||
+          tenantId.isEmpty ||
+          tenantId == '0' ||
+          tenantId == 'null') {
         try {
           debugPrint('SignalR: Proactively fetching accounts for TenantId...');
           final accResp = await ChatService().getAccounts();
-          if (!accResp.isError && accResp.data != null && accResp.data!.isNotEmpty) {
+          if (!accResp.isError &&
+              accResp.data != null &&
+              accResp.data!.isNotEmpty) {
             for (final item in accResp.data!) {
               final tId = item['TenantId']?.toString();
-              if (tId != null && tId.isNotEmpty && tId != '0' && tId != 'null') {
+              if (tId != null &&
+                  tId.isNotEmpty &&
+                  tId != '0' &&
+                  tId != 'null') {
                 tenantId = tId;
                 break;
               }
@@ -382,13 +460,22 @@ class SignalRService {
         }
       }
 
-      if (tenantId != null && tenantId.isNotEmpty && tenantId != '0' && tenantId != 'null') {
+      if (tenantId != null &&
+          tenantId.isNotEmpty &&
+          tenantId != '0' &&
+          tenantId != 'null') {
         storage.write(key: 'tenant_id', value: tenantId).catchError((_) {});
-        SharedPreferences.getInstance().then((p) => p.setString('tenant_id', tenantId!)).catchError((_) => false);
+        SharedPreferences.getInstance()
+            .then((p) => p.setString('tenant_id', tenantId!))
+            .catchError((_) => false);
       }
 
       final safeUserId = int.tryParse(userId) ?? userId;
-      final safeTenantId = (tenantId != null && tenantId.isNotEmpty && tenantId != '0' && tenantId != 'null')
+      final safeTenantId =
+          (tenantId != null &&
+              tenantId.isNotEmpty &&
+              tenantId != '0' &&
+              tenantId != 'null')
           ? (int.tryParse(tenantId) ?? tenantId)
           : 0;
 
@@ -399,11 +486,17 @@ class SignalRService {
       // 4. Subscribe as Agent & Supervisor in PARALLEL with type fallback
       Future<void> doSubscribeAgent() async {
         try {
-          await _hubConnection!.invoke('SubscribeUserAgent', args: [safeUserId, safeTenantId]);
+          await _hubConnection!.invoke(
+            'SubscribeUserAgent',
+            args: [safeUserId, safeTenantId],
+          );
           debugPrint('SignalR: ✅ Subscribed as Agent (numeric)');
         } catch (e) {
           try {
-            await _hubConnection!.invoke('SubscribeUserAgent', args: [userId.toString(), tenantId?.toString() ?? '0']);
+            await _hubConnection!.invoke(
+              'SubscribeUserAgent',
+              args: [userId.toString(), tenantId?.toString() ?? '0'],
+            );
             debugPrint('SignalR: ✅ Subscribed as Agent (string)');
           } catch (e2) {
             debugPrint('SignalR: ❌ SubscribeUserAgent failed: $e2');
@@ -414,11 +507,17 @@ class SignalRService {
       Future<void> doSubscribeSpv() async {
         if (safeTenantId == 0) return;
         try {
-          await _hubConnection!.invoke('SubscribeUserSpv', args: [safeTenantId]);
+          await _hubConnection!.invoke(
+            'SubscribeUserSpv',
+            args: [safeTenantId],
+          );
           debugPrint('SignalR: ✅ Subscribed as Supervisor (numeric)');
         } catch (e) {
           try {
-            await _hubConnection!.invoke('SubscribeUserSpv', args: [tenantId?.toString() ?? '0']);
+            await _hubConnection!.invoke(
+              'SubscribeUserSpv',
+              args: [tenantId?.toString() ?? '0'],
+            );
             debugPrint('SignalR: ✅ Subscribed as Supervisor (string)');
           } catch (e2) {
             debugPrint('SignalR: ⚠️ SubscribeUserSpv failed: $e2');
@@ -445,7 +544,8 @@ class SignalRService {
         final payload = base64Url.normalize(parts[1]);
         final decoded = utf8.decode(base64Url.decode(payload));
         final payloadMap = jsonDecode(decoded);
-        final val = payloadMap['TenantId'] ??
+        final val =
+            payloadMap['TenantId'] ??
             payloadMap['tenantid'] ??
             payloadMap['tenant_id'] ??
             payloadMap['Tenant'] ??
@@ -468,9 +568,9 @@ class SignalRService {
         final decoded = utf8.decode(base64Url.decode(payload));
         final payloadMap = jsonDecode(decoded);
         return payloadMap['http://schemas.xmlsoap.org/ws/2005/05/identity/claims/nameidentifier'] ??
-               payloadMap['nameid'] ??
-               payloadMap['sub'] ??
-               '1';
+            payloadMap['nameid'] ??
+            payloadMap['sub'] ??
+            '1';
       }
     } catch (e) {
       debugPrint('SignalR: ⚠️ Failed to decode JWT: $e');
@@ -550,13 +650,19 @@ class SignalRService {
       }
 
       final msgContent = messageData['Msg']?.toString() ?? '';
-      final msgType = messageData['Type']?.toString() ?? messageData['type']?.toString() ?? messageData['BodyType']?.toString() ?? '';
-      
+      final msgType =
+          messageData['Type']?.toString() ??
+          messageData['type']?.toString() ??
+          messageData['BodyType']?.toString() ??
+          '';
+
       // DEBUG: Log tipe pesan untuk diagnosis pesan edit
       if (msgType.isNotEmpty && msgType != '1') {
-        debugPrint('🔍 SignalR: Message received | Type=$msgType | Content="${msgContent.length > 100 ? msgContent.substring(0, 100) : msgContent}" | Room=$roomId');
+        debugPrint(
+          '🔍 SignalR: Message received | Type=$msgType | Content="${msgContent.length > 100 ? msgContent.substring(0, 100) : msgContent}" | Room=$roomId',
+        );
       }
-      
+
       if (msgContent == 'Site.Inbox.DeletedMessage') {
         debugPrint(
           'SignalR: 🚫 Ignoring Site.Inbox.DeletedMessage to preserve local last message',
@@ -567,14 +673,21 @@ class SignalRService {
       // FIX: Jangan proses pesan Telegram "Saved Messages" (Pesan Tersimpan ke diri sendiri)
       final sdrName = senderData?['Name']?.toString().toLowerCase() ?? '';
       final msgSender = messageData['Sender']?.toString().toLowerCase() ?? '';
-      final msgSenderName = messageData['SenderName']?.toString().toLowerCase() ?? '';
+      final msgSenderName =
+          messageData['SenderName']?.toString().toLowerCase() ?? '';
 
-      final isSavedMessage = (sdrName == 'saved messages' || sdrName == 'pesan tersimpan' ||
-          msgSender == 'saved messages' || msgSender == 'pesan tersimpan' ||
-          msgSenderName == 'saved messages' || msgSenderName == 'pesan tersimpan');
+      final isSavedMessage =
+          (sdrName == 'saved messages' ||
+          sdrName == 'pesan tersimpan' ||
+          msgSender == 'saved messages' ||
+          msgSender == 'pesan tersimpan' ||
+          msgSenderName == 'saved messages' ||
+          msgSenderName == 'pesan tersimpan');
 
       if (isSavedMessage) {
-        debugPrint('SignalR: 🛡️ Ignoring Telegram Saved Message to preserve chat list');
+        debugPrint(
+          'SignalR: 🛡️ Ignoring Telegram Saved Message to preserve chat list',
+        );
         return;
       }
 
@@ -690,8 +803,12 @@ class SignalRService {
       }
 
       // FIX: Jangan proses update room dari "Saved Messages"
-      final ctName = (roomData['Ct'] ?? roomData['CtRealNm'] ?? roomData['Name'] ?? '').toString().toLowerCase();
-      final isSavedSub = (ctName == 'saved messages' || ctName == 'pesan tersimpan');
+      final ctName =
+          (roomData['Ct'] ?? roomData['CtRealNm'] ?? roomData['Name'] ?? '')
+              .toString()
+              .toLowerCase();
+      final isSavedSub =
+          (ctName == 'saved messages' || ctName == 'pesan tersimpan');
       if (isSavedSub) {
         debugPrint('SignalR: 🛡️ Ignoring TerimaSubSpv for Saved Messages');
         return;
@@ -713,10 +830,18 @@ class SignalRService {
           roomData['funnel_id'] ??
           roomData['Funnel'] ??
           '';
+      final dealKey =
+          roomData['DealId'] ??
+          roomData['deal_id'] ??
+          roomData['Deal'] ??
+          roomData['DealNm'] ??
+          roomData['StageId'] ??
+          roomData['PipelineId'] ??
+          '';
 
       // Deduplikasi event ganda (misal server broadcast TerimaSubSpv & TerimaSubAgent sekaligus)
       final dedupeKey =
-          '${roomId}_${lastMsg}_${timeMsg}_${uc}_${tagsKey}_$funnelKey';
+          '${roomId}_${lastMsg}_${timeMsg}_${uc}_${tagsKey}_${funnelKey}_$dealKey';
       final now = DateTime.now();
       if (dedupeKey == _lastProcessedSubSpvKey &&
           now.difference(_lastProcessedSubSpvTime).inMilliseconds < 1200) {
@@ -761,7 +886,10 @@ class SignalRService {
       final lastMsg = roomData['LastMsg']?.toString() ?? '';
       String? pickCleanName(dynamic raw) {
         final s = raw?.toString().trim();
-        if (s == null || s.isEmpty || s == 'null') return null;
+        final lower = s?.toLowerCase();
+        if (s == null || s.isEmpty || lower == 'null' || lower == 'undefined') {
+          return null;
+        }
         return s;
       }
 
@@ -776,6 +904,11 @@ class SignalRService {
           pickCleanName(roomData['LinkNm']) ??
           pickCleanName(roomData['Grp']) ??
           pickCleanName(roomData['Ct']) ??
+          pickCleanName(roomData['CtTmp']) ??
+          pickCleanName(roomData['LinkTmp']) ??
+          pickCleanName(roomData['CtIdExt']) ??
+          pickCleanName(roomData['ExtId']) ??
+          pickCleanName(roomData['IdExt']) ??
           'Pesan Baru';
       final upBy = roomData['UpBy'];
 
@@ -964,16 +1097,22 @@ class SignalRService {
 
       if (messageData.isEmpty) return;
       if (roomId.isEmpty) {
-        roomId = (messageData['RoomId'] ?? messageData['roomId'] ?? messageData['IdRoom'] ?? '')
-            .toString()
-            .replaceAll('RoomId', '')
-            .trim();
+        roomId =
+            (messageData['RoomId'] ??
+                    messageData['roomId'] ??
+                    messageData['IdRoom'] ??
+                    '')
+                .toString()
+                .replaceAll('RoomId', '')
+                .trim();
       }
       if (roomId.isEmpty) return;
 
       messageData['IsEdited'] = true;
       messageData['RoomId'] ??= roomId;
-      debugPrint('SignalR: ✏️ $eventName | room=$roomId | id=${messageData['Id'] ?? messageData['TargetId']}');
+      debugPrint(
+        'SignalR: ✏️ $eventName | room=$roomId | id=${messageData['Id'] ?? messageData['TargetId']}',
+      );
       _terimaPesanController.add({
         'roomId': roomId,
         'message': messageData,
@@ -990,12 +1129,17 @@ class SignalRService {
 
   /// Invoke a method on the hub (fire-and-forget).
   Future<void> invoke(String methodName, {List<Object>? args}) async {
-    if (!_isConnected || _hubConnection == null) {
+    if (!_isConnected ||
+        _hubConnection == null ||
+        _hubConnection!.state != HubConnectionState.Connected) {
+      _isConnected = false;
       debugPrint(
-        'SignalR: Not connected. Attempting to reconnect before invoking "$methodName"...',
+        'SignalR: Not connected (state=${_hubConnection?.state}). Attempting to reconnect before invoking "$methodName"...',
       );
       await connect();
-      if (!_isConnected || _hubConnection == null) {
+      if (!_isConnected ||
+          _hubConnection == null ||
+          _hubConnection!.state != HubConnectionState.Connected) {
         debugPrint(
           'SignalR: Cannot invoke "$methodName" — reconnection failed.',
         );
@@ -1004,13 +1148,19 @@ class SignalRService {
     }
     try {
       debugPrint('SignalR: Invoking "$methodName" with args: $args');
-      await _hubConnection!.invoke(methodName, args: args).timeout(
-        const Duration(seconds: 15),
-        onTimeout: () {
-          debugPrint('SignalR: ⏱️ Timeout invoking "$methodName" after 15s');
-          return null;
-        },
-      );
+      await _hubConnection!
+          .invoke(methodName, args: args)
+          .timeout(
+            const Duration(seconds: 15),
+            onTimeout: () {
+              debugPrint(
+                'SignalR: ⏱️ Timeout invoking "$methodName" after 15s',
+              );
+              throw TimeoutException(
+                'SignalR invoke "$methodName" timed out after 15s',
+              );
+            },
+          );
       debugPrint('SignalR: ✅ "$methodName" invoked successfully');
     } catch (e) {
       debugPrint('SignalR: ❌ Error sending "$methodName": $e');
@@ -1036,14 +1186,19 @@ class SignalRService {
     if (rawRoomStr.contains('_')) {
       cleanRoomStr = rawRoomStr.split('_').last;
     }
-    final parsedIdRoom = int.tryParse(cleanRoomStr.replaceAll(RegExp(r'[^0-9\-]'), ''));
+    final parsedIdRoom = int.tryParse(
+      cleanRoomStr.replaceAll(RegExp(r'[^0-9\-]'), ''),
+    );
     final joinRoomId = parsedIdRoom?.toString() ?? cleanRoomStr;
     if (joinRoomId.isEmpty || joinRoomId == '0' || joinRoomId == 'null') return;
 
     _currentJoinedRoomId = joinRoomId;
 
-    if (_hubConnection == null || _hubConnection!.state != HubConnectionState.Connected) {
-      debugPrint('SignalR: ⚠️ Cannot JoinConversation yet (not connected) - Room $joinRoomId will join upon connect');
+    if (_hubConnection == null ||
+        _hubConnection!.state != HubConnectionState.Connected) {
+      debugPrint(
+        'SignalR: ⚠️ Cannot JoinConversation yet (not connected) - Room $joinRoomId will join upon connect',
+      );
       return;
     }
     try {
@@ -1080,9 +1235,13 @@ class SignalRService {
       }
 
       if (joined) {
-        debugPrint('SignalR: ✅ JoinConversation BERHASIL untuk Room $joinRoomId');
+        debugPrint(
+          'SignalR: ✅ JoinConversation BERHASIL untuk Room $joinRoomId',
+        );
       } else {
-        debugPrint('SignalR: ⚠️ JoinConversation gagal pada semua variasi argumen untuk Room $joinRoomId');
+        debugPrint(
+          'SignalR: ⚠️ JoinConversation gagal pada semua variasi argumen untuk Room $joinRoomId',
+        );
       }
     } catch (e) {
       debugPrint('SignalR: ⚠️ JoinConversation failed: $e');
@@ -1092,7 +1251,8 @@ class SignalRService {
   /// Leave a conversation room group in SignalR.
   Future<void> leaveConversation(dynamic roomId) async {
     _currentJoinedRoomId = null;
-    if (_hubConnection == null || _hubConnection!.state != HubConnectionState.Connected) {
+    if (_hubConnection == null ||
+        _hubConnection!.state != HubConnectionState.Connected) {
       return;
     }
     try {
@@ -1101,9 +1261,12 @@ class SignalRService {
       if (rawRoomStr.contains('_')) {
         cleanRoomStr = rawRoomStr.split('_').last;
       }
-      final parsedIdRoom = int.tryParse(cleanRoomStr.replaceAll(RegExp(r'[^0-9\-]'), ''));
+      final parsedIdRoom = int.tryParse(
+        cleanRoomStr.replaceAll(RegExp(r'[^0-9\-]'), ''),
+      );
       final joinRoomId = parsedIdRoom?.toString() ?? cleanRoomStr;
-      if (joinRoomId.isEmpty || joinRoomId == '0' || joinRoomId == 'null') return;
+      if (joinRoomId.isEmpty || joinRoomId == '0' || joinRoomId == 'null')
+        return;
       debugPrint('SignalR: 🚪 Invoking LeaveConversation for Room $joinRoomId');
       await invoke('LeaveConversation', args: [joinRoomId, ""]);
     } catch (_) {
@@ -1194,15 +1357,22 @@ class SignalRService {
       if (replyId != null && replyId.toString().trim().isNotEmpty) {
         msgMap["ReplyId"] = safeNumOrString(replyId);
         msgMap["ReplyMsg"] = replyMsg ?? "";
-        msgMap["ReplyFrom"] = safeNumOrString(replyFrom);
-        msgMap["ReplyType"] = safeNumOrString(replyType ?? "0");
+        if (replyFrom != null && replyFrom.toString().trim().isNotEmpty) {
+          msgMap["ReplyFrom"] = replyFrom.toString().trim();
+        }
+        msgMap["ReplyType"] =
+            (replyType != null && replyType.toString().trim().isNotEmpty)
+            ? replyType.toString().trim()
+            : "1";
         msgMap["ReplyFiles"] = replyFiles;
       }
 
       // Parse room ID: strip prefix jika formatnya "tenantId_roomId"
       final rawRoomStr = idRoom?.toString() ?? '';
       final roomParts = rawRoomStr.split('_');
-      final roomNumericPart = roomParts.length > 1 ? roomParts.last : rawRoomStr;
+      final roomNumericPart = roomParts.length > 1
+          ? roomParts.last
+          : rawRoomStr;
       final parsedIdRoom = parseIntSafe(roomNumericPart);
       final parsedIdLink = parseIntSafe(idLink);
       final parsedIdGroup = parseIntSafe(idGroup);
@@ -1213,10 +1383,16 @@ class SignalRService {
       debugPrint('SignalR: │ Raw idRoom=$idRoom → parsed=$parsedIdRoom');
       debugPrint('SignalR: │ Raw idLink=$idLink → parsed=$parsedIdLink');
       debugPrint('SignalR: │ Raw idGroup=$idGroup → parsed=$parsedIdGroup');
-      debugPrint('SignalR: │ Raw idAccount=$idAccount → parsed=$parsedIdAccount');
-      debugPrint('SignalR: │ msg=${(msg ?? "").length > 50 ? msg!.substring(0, 50) : msg}');
+      debugPrint(
+        'SignalR: │ Raw idAccount=$idAccount → parsed=$parsedIdAccount',
+      );
+      debugPrint(
+        'SignalR: │ msg=${(msg ?? "").length > 50 ? msg!.substring(0, 50) : msg}',
+      );
       debugPrint('SignalR: │ type=$type → parsed=${int.tryParse(type) ?? 1}');
-      debugPrint('SignalR: │ fileJson=${fileJson != null ? "present" : "null"}');
+      debugPrint(
+        'SignalR: │ fileJson=${fileJson != null ? "present" : "null"}',
+      );
       debugPrint('SignalR: │ Connection state: ${_hubConnection?.state}');
       debugPrint('SignalR: │ isConnected=$_isConnected');
       debugPrint('SignalR: └──────────────────────────────');
@@ -1234,22 +1410,52 @@ class SignalRService {
       // Payload must be sent as a single JSON string argument according to the network log
       final jsonPayload = jsonEncode(payload);
 
-      if (_hubConnection == null || !_isConnected) {
-        return 'SignalR not connected';
+      if (_hubConnection == null ||
+          !_isConnected ||
+          _hubConnection!.state != HubConnectionState.Connected) {
+        _isConnected = false;
+        await connect();
+        if (_hubConnection == null ||
+            !_isConnected ||
+            _hubConnection!.state != HubConnectionState.Connected) {
+          return 'SignalR not connected';
+        }
       }
 
       // Pastikan room sudah di-join ke server sebelum mengirim pesan
       final joinRoomId = parsedIdRoom?.toString() ?? rawRoomStr;
-      debugPrint('SignalR: ✉️ Invoking JoinConversation for Room $joinRoomId');
-      try {
-        await invoke('JoinConversation', args: [joinRoomId, ""]);
-        _currentJoinedRoomId = joinRoomId;
-      } catch (e) {
-        debugPrint('SignalR: ⚠️ JoinConversation failed, but continuing: $e');
+      if (_currentJoinedRoomId != joinRoomId) {
+        debugPrint('SignalR: ✉️ Invoking JoinConversation for Room $joinRoomId');
+        try {
+          await invoke('JoinConversation', args: [joinRoomId, ""]);
+          _currentJoinedRoomId = joinRoomId;
+        } catch (e) {
+          debugPrint('SignalR: ⚠️ JoinConversation failed, but continuing: $e');
+        }
       }
 
       debugPrint('SignalR: ✉️ Invoking KirimPesan: $jsonPayload');
-      await invoke('KirimPesan', args: [jsonPayload]);
+      try {
+        await invoke('KirimPesan', args: [jsonPayload]);
+      } catch (e) {
+        // Retry 1x hanya jika koneksi terputus (bukan TimeoutException, agar tidak mengirim ganda)
+        if (e is! TimeoutException &&
+            _hubConnection?.state != HubConnectionState.Connected) {
+          debugPrint(
+            'SignalR: 🔄 Connection lost during KirimPesan, reconnecting and retrying once...',
+          );
+          _isConnected = false;
+          await connect();
+          if (_isConnected &&
+              _hubConnection?.state == HubConnectionState.Connected) {
+            await invoke('KirimPesan', args: [jsonPayload]);
+          } else {
+            rethrow;
+          }
+        } else {
+          rethrow;
+        }
+      }
       return null; // Return null on success
     } catch (e) {
       final errorStr = e.toString();
@@ -1286,8 +1492,12 @@ class SignalRService {
     try {
       final rawRoomStr = idRoom?.toString() ?? '';
       final roomParts = rawRoomStr.split('_');
-      final roomNumericPart = roomParts.length > 1 ? roomParts.last : rawRoomStr;
-      final safeRoomId = int.tryParse(roomNumericPart.replaceAll(RegExp(r'[^0-9\-]'), '')) ?? idRoom;
+      final roomNumericPart = roomParts.length > 1
+          ? roomParts.last
+          : rawRoomStr;
+      final safeRoomId =
+          int.tryParse(roomNumericPart.replaceAll(RegExp(r'[^0-9\-]'), '')) ??
+          idRoom;
 
       final rawMsgStr = idMsg?.toString().trim() ?? '';
       final msgParts = rawMsgStr.split('_');
@@ -1297,7 +1507,8 @@ class SignalRService {
       } else if (msgParts.length > 1 && int.tryParse(msgParts.last) != null) {
         safeMsgId = int.parse(msgParts.last);
       } else {
-        safeMsgId = rawMsgStr; // Pertahankan ID string asli (WhatsApp WAMID / Telegram key)
+        safeMsgId =
+            rawMsgStr; // Pertahankan ID string asli (WhatsApp WAMID / Telegram key)
       }
 
       if (_hubConnection == null || !_isConnected) {
@@ -1312,7 +1523,9 @@ class SignalRService {
         } catch (_) {}
       }
 
-      debugPrint('SignalR: ✏️ Invoking EditMsg: [$safeRoomId, $safeMsgId, $newContent]');
+      debugPrint(
+        'SignalR: ✏️ Invoking EditMsg: [$safeRoomId, $safeMsgId, $newContent]',
+      );
       bool success = false;
       try {
         await invoke('EditMsg', args: [safeRoomId, safeMsgId, newContent]);
@@ -1328,7 +1541,10 @@ class SignalRService {
 
       if (!success) {
         try {
-          await invoke('EditMessage', args: [safeRoomId, safeMsgId, newContent]);
+          await invoke(
+            'EditMessage',
+            args: [safeRoomId, safeMsgId, newContent],
+          );
           success = true;
         } catch (_) {}
       }
@@ -1364,6 +1580,7 @@ class SignalRService {
             'IdMsg': safeMsgId,
             if (idAlias != null && idAlias.isNotEmpty) 'IdAlias': idAlias,
             'Msg': newContent,
+            'InteractiveType': 99,
             'IsEdited': true,
           });
           await invoke('EditMsg', args: [jsonStr]);
@@ -1379,6 +1596,7 @@ class SignalRService {
             'IdMsg': safeMsgId,
             if (idAlias != null && idAlias.isNotEmpty) 'IdAlias': idAlias,
             'Msg': newContent,
+            'InteractiveType': 99,
             'IsEdited': true,
           });
           await invoke('EditPesan', args: [jsonStr]);
@@ -1435,7 +1653,9 @@ class SignalRService {
       await prefs.remove('tenantId');
     } catch (_) {}
     _connectionStateController.add(false);
-    debugPrint('SignalR: ✅ Disconnected and completely reset for account switch');
+    debugPrint(
+      'SignalR: ✅ Disconnected and completely reset for account switch',
+    );
   }
 
   /// Dispose resources.

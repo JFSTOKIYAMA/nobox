@@ -30,6 +30,7 @@ class ChatService {
   final ApiClient _apiClient = ApiClient();
   String? currentTenantId;
   static String? globalTenantId;
+  static String? _activeTenantId;
 
   // Cache account data to ensure AccountIds is always populated for sendMessage
   static final Map<String, String> _accountById = {};
@@ -37,6 +38,7 @@ class ChatService {
   static String? _singleAccountId;
   static String? _singleAccountName;
   static List<Map<String, dynamic>> _cachedAccounts = [];
+  static DateTime? _lastAccountsFetchAt;
   List<Map<String, dynamic>> get cachedAccounts => _cachedAccounts;
 
   static void clearCaches() {
@@ -45,6 +47,243 @@ class ChatService {
     _singleAccountId = null;
     _singleAccountName = null;
     _cachedAccounts.clear();
+    _lastAccountsFetchAt = null;
+  }
+
+  /// Reset total konteks tenant (dipakai saat logout / ganti akun).
+  static void resetTenantContext() {
+    clearCaches();
+    _activeTenantId = null;
+    globalTenantId = null;
+  }
+
+  /// Bersihkan cache milik instance ini (mis. _cachedLinks) saat tenant/akun berubah.
+  void clearInstanceCaches() {
+    _cachedLinks = null;
+    _cachedLinksTenantId = null;
+  }
+
+  /// Memastikan cache static ChatService selalu terisolasi per tenant aktif.
+  static void ensureTenantContext(String? tenantId) {
+    final clean = tenantId?.trim() ?? '';
+    if (clean.isEmpty || clean == 'null' || clean == '0') return;
+    if (_activeTenantId != null && _activeTenantId != clean) {
+      debugPrint(
+        'ChatService: 🔄 Tenant changed ($_activeTenantId -> $clean), clearing static caches',
+      );
+      clearCaches();
+    }
+    _activeTenantId = clean;
+    globalTenantId = clean;
+  }
+
+  static const Set<String> _nonInboxChannelTokens = {
+    'automation',
+    'google maps',
+    'googlemaps',
+    'google_maps',
+    'google-maps',
+    'gmaps',
+    'maps',
+    'scraper',
+    'scraping',
+    'crawler',
+    'webhook',
+    'integration',
+  };
+
+  static bool _matchesNonInboxToken(String raw) {
+    final normalized = raw.trim().toLowerCase();
+    if (normalized.isEmpty) return false;
+    final compact = normalized.replaceAll(RegExp(r'[\s_\-]+'), '');
+    for (final token in _nonInboxChannelTokens) {
+      final tokenCompact = token.replaceAll(RegExp(r'[\s_\-]+'), '');
+      if (normalized == token ||
+          compact == tokenCompact ||
+          normalized.contains(token)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /// Menentukan apakah descriptor channel (dari Master/Channel/List) valid untuk Inbox.
+  /// Mengecualikan Automation, Google Maps, dan channel non-chat lain berdasarkan
+  /// flag eksplisit, kategori (`Kt`/`Category`/`Type`), dan kode/nama (`Kd`/`Code`/`Nm`).
+  static bool isInboxEligibleChannel(Map<String, dynamic> channel) {
+    for (final flagKey in const ['IsInbox', 'isInbox', 'IsChat', 'isChat']) {
+      if (channel.containsKey(flagKey) && channel[flagKey] != null) {
+        final v = channel[flagKey].toString().trim().toLowerCase();
+        if (v == 'false' || v == '0') return false;
+      }
+    }
+    for (final negFlag in const ['IsAutomation', 'isAutomation']) {
+      if (channel.containsKey(negFlag) && channel[negFlag] != null) {
+        final v = channel[negFlag].toString().trim().toLowerCase();
+        if (v == 'true' || v == '1') return false;
+      }
+    }
+
+    // Periksa kode & nama channel (Kd/Code/Nm/Name/ChannelName)
+    for (final key in const [
+      'Kd',
+      'kd',
+      'Code',
+      'code',
+      'ChannelCode',
+      'Nm',
+      'nm',
+      'Name',
+      'name',
+      'ChannelName',
+      'ChannelType',
+      'channelType',
+    ]) {
+      final val = channel[key]?.toString() ?? '';
+      if (_matchesNonInboxToken(val)) return false;
+    }
+
+    // Periksa kategori non-chat (catatan: di NoBox Master/Channel/List,
+    // Kt == 'Automation' adalah kategori untuk channel messaging seperti WA/TG).
+    for (final catKey in const [
+      'Kt',
+      'kt',
+      'Category',
+      'category',
+      'Type',
+      'type',
+    ]) {
+      final catVal = channel[catKey]?.toString().trim().toLowerCase() ?? '';
+      if (catVal.isEmpty || catVal == 'automation') continue;
+      if (_matchesNonInboxToken(catVal)) return false;
+    }
+
+    return true;
+  }
+
+  /// Menyaring daftar akun untuk Filter Inbox agar hanya menampilkan akun
+  /// yang memiliki minimal satu channel komunikasi percakapan customer.
+  static List<Map<String, dynamic>> filterInboxAccounts(
+    List<Map<String, dynamic>> accounts, {
+    List<Map<String, dynamic>>? masterChannels,
+  }) {
+    final validChannelById = <String, Map<String, dynamic>>{};
+    final validChannelByCode = <String, Map<String, dynamic>>{};
+    final allMasterById = <String, Map<String, dynamic>>{};
+    final allMasterByCode = <String, Map<String, dynamic>>{};
+
+    if (masterChannels != null) {
+      for (final ch in masterChannels) {
+        final id = (ch['Id'] ?? ch['id'] ?? ch['ChId'] ?? '').toString().trim();
+        final code = (ch['Kd'] ?? ch['Code'] ?? ch['code'] ?? '')
+            .toString()
+            .trim()
+            .toLowerCase();
+        if (id.isNotEmpty) allMasterById[id] = ch;
+        if (code.isNotEmpty) allMasterByCode[code] = ch;
+        if (isInboxEligibleChannel(ch)) {
+          if (id.isNotEmpty) validChannelById[id] = ch;
+          if (code.isNotEmpty) validChannelByCode[code] = ch;
+        }
+      }
+    }
+
+    return accounts.where((acc) {
+      for (final flagKey in const ['IsInbox', 'isInbox', 'IsChat', 'isChat']) {
+        if (acc.containsKey(flagKey) && acc[flagKey] != null) {
+          final v = acc[flagKey].toString().trim().toLowerCase();
+          if (v == 'false' || v == '0') return false;
+        }
+      }
+
+      // Jika akun membawa daftar multi-channel (`Channels` list), cukup punya >= 1 channel valid
+      final multiChannels = acc['Channels'] ?? acc['channels'];
+      if (multiChannels is List && multiChannels.isNotEmpty) {
+        for (final entry in multiChannels) {
+          if (entry is Map<String, dynamic>) {
+            if (isInboxEligibleChannel(entry)) return true;
+          } else if (entry is Map) {
+            if (isInboxEligibleChannel(Map<String, dynamic>.from(entry))) {
+              return true;
+            }
+          } else {
+            final token = entry?.toString().trim() ?? '';
+            if (token.isNotEmpty &&
+                !_matchesNonInboxToken(token) &&
+                (validChannelById.isEmpty ||
+                    validChannelById.containsKey(token) ||
+                    validChannelByCode.containsKey(token.toLowerCase()))) {
+              return true;
+            }
+          }
+        }
+        return false;
+      }
+
+      // Kumpulkan ID & Code channel dari akun (mendukung comma-separated multi-channel)
+      final rawChIds = (acc['Channel'] ?? acc['ChId'] ?? acc['ChannelId'] ?? '')
+          .toString()
+          .split(',')
+          .map((e) => e.trim())
+          .where((e) => e.isNotEmpty && e != '0' && e.toLowerCase() != 'null')
+          .toList();
+      final rawCodes =
+          (acc['Code'] ??
+                  acc['ChannelCode'] ??
+                  acc['ChannelType'] ??
+                  acc['ChannelName'] ??
+                  '')
+              .toString()
+              .split(',')
+              .map((e) => e.trim())
+              .where((e) => e.isNotEmpty && e.toLowerCase() != 'null')
+              .toList();
+
+      // Cek kategori non-chat pada level akun
+      for (final catKey in const ['Category', 'category', 'Type', 'type']) {
+        final catVal = acc[catKey]?.toString() ?? '';
+        if (_matchesNonInboxToken(catVal)) return false;
+      }
+
+      // Evaluasi setiap channel yang dimiliki akun
+      final pairCount = rawChIds.length > rawCodes.length
+          ? rawChIds.length
+          : rawCodes.length;
+      if (pairCount == 0) {
+        return isInboxEligibleChannel(acc);
+      }
+
+      for (int i = 0; i < pairCount; i++) {
+        final chId = i < rawChIds.length ? rawChIds[i] : '';
+        final code = i < rawCodes.length ? rawCodes[i] : '';
+        final codeLower = code.toLowerCase();
+
+        if (_matchesNonInboxToken(code)) continue;
+
+        if (masterChannels != null && masterChannels.isNotEmpty) {
+          final matchedMaster =
+              (chId.isNotEmpty ? allMasterById[chId] : null) ??
+              (codeLower.isNotEmpty ? allMasterByCode[codeLower] : null);
+          if (matchedMaster != null) {
+            if (isInboxEligibleChannel(matchedMaster)) return true;
+            continue;
+          }
+          // Jika tidak ada di masterChannels (yang sudah difilter Kt=='Automation'),
+          // tolak jika channel ID/code tidak termasuk validChannelById/Code.
+          if ((chId.isNotEmpty && validChannelById.containsKey(chId)) ||
+              (codeLower.isNotEmpty &&
+                  validChannelByCode.containsKey(codeLower))) {
+            return true;
+          }
+          continue;
+        }
+
+        // Tanpa masterChannels, cukup pastikan tidak cocok dengan token non-inbox
+        return true;
+      }
+
+      return false;
+    }).toList();
   }
 
   /// Fetch list of channels from API (WhatsApp, Telegram, etc.)
@@ -134,12 +373,12 @@ class ChatService {
           if (item is Map<String, dynamic>) {
             final tId = item['TenantId']?.toString();
             if (tId != null && tId.isNotEmpty) {
+              ensureTenantContext(tId);
               currentTenantId = tId;
-              globalTenantId = tId;
               // CRITICAL: Simpan tenantId ke secure storage agar SignalR bisa subscribe
               const storage = FlutterSecureStorage();
               storage.write(key: 'tenant_id', value: tId).then((_) {
-                debugPrint('ChatService: ✅ TenantId saved to storage: $tId');
+                debugPrint('ChatService: âœ… TenantId saved to storage: $tId');
                 // Trigger SignalR subscription sekarang tenantId tersedia
                 SignalRService().trySubscribe();
               });
@@ -149,6 +388,7 @@ class ChatService {
           return <String, dynamic>{'Name': item.toString()};
         }).toList();
         _cachedAccounts = accounts;
+        _lastAccountsFetchAt = DateTime.now();
         return ApiResponse.success(accounts, response.statusCode!);
       } else {
         return ApiResponse.failure(
@@ -212,6 +452,123 @@ class ChatService {
     }
   }
 
+  /// Ekstrak ID entity (mis. hasil Contact/Create) dari berbagai bentuk response.
+  /// Mendukung Map, List, angka, string angka, serta objek nested seperti
+  /// Data/Value/Entity/Row/Room. Hanya mengembalikan ID positif yang valid.
+  static int? extractEntityId(dynamic raw) {
+    final visited = <Object>{};
+
+    int? parseScalar(dynamic value) {
+      if (value is int) {
+        return value > 0 ? value : null;
+      }
+      if (value is num) {
+        if (value.isFinite && value > 0 && value == value.roundToDouble()) {
+          return value.toInt();
+        }
+        return null;
+      }
+      if (value is String) {
+        final clean = value.trim();
+        if (clean.isEmpty || clean.toLowerCase() == 'null') return null;
+        final direct = int.tryParse(clean);
+        if (direct != null) {
+          return direct > 0 ? direct : null;
+        }
+        final asDouble = double.tryParse(clean);
+        if (asDouble != null &&
+            asDouble.isFinite &&
+            asDouble > 0 &&
+            asDouble == asDouble.roundToDouble()) {
+          return asDouble.toInt();
+        }
+      }
+      return null;
+    }
+
+    int? search(dynamic node, int depth) {
+      if (node == null || depth > 6) return null;
+
+      if (node is num) {
+        return parseScalar(node);
+      }
+      if (node is String) {
+        final scalar = parseScalar(node);
+        if (scalar != null) return scalar;
+        // Dukung response yang masih berupa string JSON (mis. '{"EntityId":"123"}').
+        final trimmed = node.trim();
+        if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+          try {
+            final decoded = jsonDecode(trimmed);
+            return search(decoded, depth + 1);
+          } catch (_) {}
+        }
+        return null;
+      }
+
+      if (node is List) {
+        for (final item in node) {
+          final found = search(item, depth + 1);
+          if (found != null) return found;
+        }
+        return null;
+      }
+
+      if (node is Map) {
+        if (!visited.add(node)) return null;
+
+        const preferredKeys = ['EntityId', 'entityId', 'Id', 'id', 'ID'];
+        for (final key in preferredKeys) {
+          if (node.containsKey(key)) {
+            final found = parseScalar(node[key]);
+            if (found != null) return found;
+          }
+        }
+
+        const nestedKeys = [
+          'Data',
+          'data',
+          'Value',
+          'value',
+          'Entity',
+          'entity',
+          'Row',
+          'row',
+          'Room',
+          'room',
+          'Result',
+          'result',
+        ];
+        for (final key in nestedKeys) {
+          if (node.containsKey(key)) {
+            final found = search(node[key], depth + 1);
+            if (found != null) return found;
+          }
+        }
+
+        // Fallback terakhir: telusuri value dengan nama key yang berpotensi
+        // menyimpan entity/data. Hindari key teknis seperti IsError/Error.
+        for (final entry in node.entries) {
+          final key = entry.key.toString().toLowerCase();
+          if (!key.contains('id') &&
+              !key.contains('entity') &&
+              !key.contains('data') &&
+              !key.contains('value') &&
+              !key.contains('row') &&
+              !key.contains('result') &&
+              !key.contains('room')) {
+            continue;
+          }
+          final found = search(entry.value, depth + 1);
+          if (found != null) return found;
+        }
+      }
+      return null;
+    }
+
+    return search(raw, 0);
+  }
+
   /// Create a new contact in Serenity (Services/Nobox/Contact/Create)
   Future<ApiResponse<Map<String, dynamic>>> createContact(
     Map<String, dynamic> contactData,
@@ -224,16 +581,32 @@ class ChatService {
     }
 
     final email = (contactData['Email'] ?? '').toString().trim();
+    final phone =
+        (contactData['Phone'] ??
+                contactData['Hp'] ??
+                contactData['Mobile'] ??
+                '')
+            .toString()
+            .trim();
+    final address = (contactData['Address'] ?? '').toString().trim();
+    final city = (contactData['City'] ?? '').toString().trim();
 
     // Serenity LeadRow schema:
-    // LeadRow hanya menerima kolom yang secara eksplisit ada di entitas tabel Contact (seperti 'Name').
-    // Kolom seperti 'Phone', 'Hp', 'Address', 'City' bukan kolom langsung dari LeadRow
-    // (nomor telepon dikelola via LeadLinks/Chatlinkcontacts, dan lokasi dikelola via room/cache).
-    // Mengirim field yang tidak dikenal akan menyebabkan Serenity menolak request:
-    // "Could not find field 'X' on row of type 'LeadRow'".
+    // LeadRow menerima kolom entitas Contact (seperti 'Name', dan opsional Email/Phone/Address/City).
+    // Jika ada field yang tidak ada di schema LeadRow, loop retry di bawah
+    // otomatis menghapus field yang ditolak ("Could not find field 'X' on row of type").
     final currentEntity = <String, dynamic>{'Name': name};
     if (email.isNotEmpty) {
       currentEntity['Email'] = email;
+    }
+    if (phone.isNotEmpty && !isBlankOrInvalidLabel(phone)) {
+      currentEntity['Phone'] = phone;
+    }
+    if (address.isNotEmpty) {
+      currentEntity['Address'] = address;
+    }
+    if (city.isNotEmpty) {
+      currentEntity['City'] = city;
     }
 
     final fieldRegex = RegExp(
@@ -293,6 +666,13 @@ class ChatService {
             return ApiResponse.failure(msg ?? 'Failed to create contact', 400);
           }
 
+          // Normalisasi: pastikan EntityId hasil create selalu tersedia di
+          // top-level response, termasuk jika backend membungkusnya di Data/Value.
+          final resolvedEntityId = extractEntityId(rawData);
+          if (resolvedEntityId != null) {
+            data['EntityId'] = resolvedEntityId;
+          }
+
           return ApiResponse.success(data, response.statusCode!);
         }
 
@@ -336,39 +716,67 @@ class ChatService {
     return ApiResponse.failure(lastErrorMsg ?? 'Failed to save contact', 500);
   }
 
-  /// Fetch list of campaigns from API
+  /// Fetch list of campaigns from API (menggunakan endpoint Nobox AI List & ListActive)
   Future<ApiResponse<List<Map<String, dynamic>>>> getCampaigns() async {
-    try {
-      final requestData = {
-        'IncludeColumns': ['Id', 'Name', 'DisplayName', 'Title', 'Nm'],
-        'ColumnSelection': 1,
-        'Take': 100,
-        'Skip': 0,
-      };
-      final response = await _apiClient.post(
-        AppConfig.campaignsListEndpoint,
-        data: requestData,
-      );
-      if (response.statusCode == 200) {
-        return ApiResponse.success(
-          _parseGenericList(response.data),
-          response.statusCode!,
+    final Map<String, Map<String, dynamic>> mergedById = {};
+    String? lastError;
+    int lastStatusCode = 200;
+
+    Future<void> fetchEndpoint(String endpoint) async {
+      try {
+        final response = await _apiClient.post(
+          endpoint,
+          data: {'Take': 200, 'Skip': 0},
         );
+        lastStatusCode = response.statusCode ?? 200;
+        if (response.statusCode == 200) {
+          final items = _parseGenericList(response.data);
+          for (final item in items) {
+            final id =
+                (item['Id'] ??
+                        item['id'] ??
+                        item['CampaignId'] ??
+                        item['campaignId'])
+                    ?.toString()
+                    .trim() ??
+                '';
+            final name =
+                (item['Name'] ??
+                        item['name'] ??
+                        item['Nm'] ??
+                        item['Title'] ??
+                        item['DisplayName'] ??
+                        item['CampaignNm'] ??
+                        item['CampaignName'])
+                    ?.toString()
+                    .trim() ??
+                '';
+            if (id.isEmpty && name.isEmpty) continue;
+            final key = id.isNotEmpty ? id : name.toLowerCase();
+            mergedById.putIfAbsent(key, () => item);
+          }
+        } else {
+          lastError = 'Failed to load campaigns: ${response.statusCode}';
+        }
+      } catch (e) {
+        lastError = e.toString();
       }
-      return ApiResponse.failure(
-        'Failed to load campaigns: ${response.statusCode}',
-        response.statusCode!,
-      );
-    } catch (e) {
-      return ApiResponse.success([], 200); // Fallback softly
     }
+
+    await fetchEndpoint('Services/Nobox/Campaign/List');
+    await fetchEndpoint(AppConfig.campaignsListEndpoint);
+
+    if (mergedById.isNotEmpty || lastError == null) {
+      return ApiResponse.success(mergedById.values.toList(), 200);
+    }
+    return ApiResponse.failure(lastError!, lastStatusCode);
   }
 
   /// Fetch list of deals from API
 
   Future<ApiResponse<List<Map<String, dynamic>>>> getPipelines() async {
     try {
-      final requestData = {"EqualityFilter": {}};
+      final requestData = {"EqualityFilter": {}, "Take": 1000, "Skip": 0};
       final response = await _apiClient.post(
         AppConfig.pipelinesListEndpoint,
         data: requestData,
@@ -395,7 +803,7 @@ class ChatService {
 
   Future<ApiResponse<List<Map<String, dynamic>>>> getStages() async {
     try {
-      final requestData = {"EqualityFilter": {}};
+      final requestData = {"EqualityFilter": {}, "Take": 1000, "Skip": 0};
       final response = await _apiClient.post(
         AppConfig.stagesListEndpoint,
         data: requestData,
@@ -422,8 +830,14 @@ class ChatService {
     try {
       final Map<String, dynamic> equalityFilter = {
         "project_id": int.tryParse(pipelineId) ?? pipelineId,
-        "KontakId": int.tryParse(contactId) ?? contactId,
       };
+      final cleanContactId = contactId.trim();
+      if (cleanContactId.isNotEmpty &&
+          cleanContactId != '0' &&
+          cleanContactId.toLowerCase() != 'null') {
+        equalityFilter["KontakId"] =
+            int.tryParse(cleanContactId) ?? cleanContactId;
+      }
 
       final payload = {
         "EqualityFilter": equalityFilter,
@@ -456,7 +870,7 @@ class ChatService {
 
   Future<ApiResponse<List<Map<String, dynamic>>>> getDeals() async {
     try {
-      final requestData = {'Take': 100, 'Skip': 0};
+      final requestData = {'Take': 1000, 'Skip': 0};
       final response = await _apiClient.post(
         AppConfig.dealsListEndpoint,
         data: requestData,
@@ -471,8 +885,13 @@ class ChatService {
         'Failed to load deals: ${response.statusCode}',
         response.statusCode!,
       );
+    } on DioException catch (e) {
+      return ApiResponse.failure(
+        e.message ?? 'Connection error',
+        e.response?.statusCode ?? 500,
+      );
     } catch (e) {
-      return ApiResponse.success([], 200); // Fallback softly
+      return ApiResponse.failure(e.toString(), 500);
     }
   }
 
@@ -520,7 +939,22 @@ class ChatService {
   }
 
   List<Map<String, dynamic>>? _cachedLinks;
+  String? _cachedLinksTenantId;
   List<Map<String, dynamic>>? get cachedLinks => _cachedLinks;
+
+  String? get _currentTenantScope {
+    final t = (currentTenantId ?? globalTenantId ?? '').trim();
+    if (t.isEmpty || t == 'null' || t == '0') return null;
+    return t;
+  }
+
+  bool get _isCachedLinksForCurrentTenant {
+    if (_cachedLinks == null) return false;
+    final owner = _cachedLinksTenantId;
+    final active = _currentTenantScope;
+    if (owner == null && active == null) return true;
+    return owner == active;
+  }
 
   /// Ekstrak IDEXT murni dari objek Link (Chatlinkcontact).
   /// Mengambil dari IdExt, ExtId, Extra (JSON/Map), LinkTmp, atau Link.
@@ -588,6 +1022,7 @@ class ChatService {
       if (response.statusCode == 200) {
         final list = _parseGenericList(response.data);
         _cachedLinks = list;
+        _cachedLinksTenantId = _currentTenantScope;
         return ApiResponse.success(list, response.statusCode!);
       }
       return ApiResponse.failure(
@@ -596,6 +1031,296 @@ class ChatService {
       );
     } catch (e) {
       return ApiResponse.success([], 200); // Fallback softly
+    }
+  }
+
+  /// Pastikan room baru (mode Manual / To=3) memiliki CtTmp & LinkTmp berisi nomor customer
+  /// agar Nobox AI menampilkan nomor customer (bukan null) tanpa merusak CtId / Inbox/Send.
+  /// Mengecek apakah nilai label kosong atau bernilai placeholder tidak valid ('null' / 'undefined').
+  static bool isBlankOrInvalidLabel(dynamic value) {
+    if (value == null) return true;
+    final s = value.toString().trim();
+    if (s.isEmpty) return true;
+    final lower = s.toLowerCase();
+    return lower == 'null' || lower == 'undefined';
+  }
+
+  /// Menghasilkan label tampilan kontak yang aman:
+  /// validName || formattedPhone || fallbackId (tidak pernah 'null' / 'undefined').
+  static String resolveSafeDisplayLabel(
+    String? rawName, {
+    String? phone,
+    String? fallbackId,
+  }) {
+    if (!isBlankOrInvalidLabel(rawName)) {
+      return rawName!.trim();
+    }
+    if (!isBlankOrInvalidLabel(phone)) {
+      return phone!.trim();
+    }
+    if (!isBlankOrInvalidLabel(fallbackId)) {
+      return fallbackId!.trim();
+    }
+    return '';
+  }
+
+  static bool isBlankOrZeroOrInvalidId(dynamic value) {
+    if (isBlankOrInvalidLabel(value)) return true;
+    final s = value.toString().trim();
+    return s == '0';
+  }
+
+  /// Normalisasi nomor telepon untuk pencocokan/penyimpanan Link (IdExt).
+  static String normalizePhoneForLink(String phone, {bool isWhatsApp = true}) {
+    final trimmed = phone.trim();
+    if (trimmed.isEmpty) return '';
+    if (!isWhatsApp) return trimmed;
+    final digits = trimmed.replaceAll(RegExp(r'[^0-9]'), '');
+    if (digits.startsWith('08')) {
+      return '628${digits.substring(2)}';
+    }
+    if (digits.startsWith('8') && digits.length >= 9 && digits.length <= 13) {
+      return '62$digits';
+    }
+    return digits.isNotEmpty
+        ? digits
+        : trimmed.replaceAll(RegExp(r'[\s\-]'), '');
+  }
+
+  /// Cari Link (Chatlinkcontacts) yang sudah ada berdasarkan nomor telepon (IdExt)
+  /// pada channel dan akun tenant aktif agar tidak membuat Link duplikat.
+  Future<int?> findExistingLinkByPhone(
+    String phone, {
+    int? channelId,
+    int? accountId,
+  }) async {
+    final targetNorm = normalizePhoneForLink(
+      phone,
+      isWhatsApp:
+          channelId == null ||
+          channelId == 1 ||
+          channelId == 1557 ||
+          channelId == 1561,
+    );
+    if (targetNorm.isEmpty) return null;
+
+    try {
+      final resp = await getLinks();
+      final links = resp.data ?? _cachedLinks ?? [];
+      int? fallbackMatch;
+
+      for (final link in links) {
+        final rawId = (link['Id'] ?? link['id'])?.toString().trim() ?? '';
+        final parsedId = int.tryParse(rawId);
+        if (parsedId == null || parsedId <= 0) continue;
+
+        final linkCh =
+            (link['ChId'] ?? link['Channel'] ?? link['ChannelId'] ?? '')
+                .toString()
+                .trim();
+        if (channelId != null &&
+            channelId > 0 &&
+            linkCh.isNotEmpty &&
+            linkCh != channelId.toString()) {
+          final isWaCh =
+              channelId == 1 || channelId == 1557 || channelId == 1561;
+          final isWaLink =
+              linkCh == '1' || linkCh == '1557' || linkCh == '1561';
+          if (!(isWaCh && isWaLink)) continue;
+        }
+
+        final candidateExt = extractIdExtFromLinkMap(link);
+        if (candidateExt.isEmpty) continue;
+        if (candidateExt.contains('@g.us') ||
+            candidateExt.contains('@group') ||
+            candidateExt.startsWith('-')) {
+          continue;
+        }
+        final candNorm = normalizePhoneForLink(
+          candidateExt,
+          isWhatsApp:
+              channelId == null ||
+              channelId == 1 ||
+              channelId == 1557 ||
+              channelId == 1561,
+        );
+        if (candNorm != targetNorm) continue;
+
+        final linkAcc =
+            (link['AccId'] ?? link['AccountId'] ?? link['IdAccount'] ?? '')
+                .toString()
+                .trim();
+        if (accountId != null &&
+            accountId > 0 &&
+            linkAcc.isNotEmpty &&
+            linkAcc != '0' &&
+            linkAcc == accountId.toString()) {
+          return parsedId;
+        }
+        fallbackMatch ??= parsedId;
+      }
+      return fallbackMatch;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Sinkronkan relasi Link (Chatlinkcontacts) dengan Name, IdExt, dan CtRealId.
+  Future<bool> syncContactLink({
+    required int linkId,
+    required String name,
+    String idExt = '',
+    int? ctRealId,
+  }) async {
+    if (linkId <= 0) return false;
+    final updates = <String, dynamic>{};
+    if (!isBlankOrInvalidLabel(name)) {
+      updates['Name'] = name.trim();
+    }
+    if (!isBlankOrInvalidLabel(idExt)) {
+      updates['IdExt'] = idExt.trim();
+    }
+    if (ctRealId != null && ctRealId > 0) {
+      updates['CtRealId'] = ctRealId;
+    }
+    if (updates.isEmpty) return true;
+    return _postSerenityUpdateWithRetry(
+      'Services/Chat/Chatlinkcontacts/Update',
+      linkId,
+      updates,
+      optionalFields: const ['CtRealId', 'IdExt'],
+    );
+  }
+
+  /// Memastikan Link (Chatlinkcontacts) & Room (Chatrooms) memiliki label tampilan
+  /// yang valid agar Nobox AI menampilkan nama/nomor (bukan null/undefined) tanpa merusak CtId / Inbox/Send.
+  Future<void> ensureRoomPhoneDisplay(
+    String roomId,
+    String phone, {
+    String? contactName,
+    String? contactRealId,
+  }) async {
+    final cleanPhone = isBlankOrInvalidLabel(phone) ? '' : phone.trim();
+    final safeLabel = resolveSafeDisplayLabel(contactName, phone: cleanPhone);
+    final cleanRoomId = roomId.trim();
+    if (cleanRoomId.isEmpty || (cleanPhone.isEmpty && safeLabel.isEmpty))
+      return;
+
+    try {
+      final roomIdInt = int.tryParse(cleanRoomId);
+      final ctRealIdInt =
+          (contactRealId != null &&
+              contactRealId.trim().isNotEmpty &&
+              contactRealId.trim() != '0' &&
+              contactRealId.trim().toLowerCase() != 'null')
+          ? int.tryParse(contactRealId.trim())
+          : null;
+
+      // 1. Jika ContactReal ID tersedia, tautkan ke Room via ContactReal/Assign
+      //    terlebih dahulu agar relasi resmi terbaca di Nobox AI (dan tidak null saat refresh).
+      if (roomIdInt != null &&
+          roomIdInt > 0 &&
+          ctRealIdInt != null &&
+          ctRealIdInt > 0) {
+        try {
+          await _apiClient.post(
+            AppConfig.assignContactEndpoint,
+            data: {'RoomId': roomIdInt, 'ContactId': ctRealIdInt},
+          );
+        } catch (_) {}
+      }
+
+      final detailRes = await getDetailRoom(cleanRoomId);
+      if (detailRes.isError || detailRes.data == null) return;
+
+      final raw = detailRes.data!;
+      final dataNode = raw['Data'] ?? raw;
+      if (dataNode is! Map) return;
+      final roomMap = dataNode['Room'] is Map
+          ? Map<String, dynamic>.from(dataNode['Room'] as Map)
+          : Map<String, dynamic>.from(dataNode);
+
+      final contactNode = dataNode['Contact'] is Map
+          ? Map<String, dynamic>.from(dataNode['Contact'] as Map)
+          : const <String, dynamic>{};
+
+      final ctIdStr =
+          (roomMap['CtId'] ?? contactNode['Id'])?.toString().trim() ?? '';
+      final ctIdInt = int.tryParse(ctIdStr);
+      final currentCtName = roomMap['Ct']?.toString().trim() ?? '';
+      final ctNameBlank = isBlankOrInvalidLabel(currentCtName);
+      final hasExplicitContactName = !isBlankOrInvalidLabel(contactName);
+      final currentCtIsPhone =
+          currentCtName.isNotEmpty &&
+          RegExp(r'^\+?[0-9\s\-()]+$').hasMatch(currentCtName);
+
+      // 2. Sinkronkan Chatlinkcontacts (Room.CtId) agar kolom Ct di Nobox AI
+      //    memiliki Name, IdExt, dan CtRealId yang valid (bukan null/undefined).
+      if (ctIdInt != null && ctIdInt > 0) {
+        final linkUpdates = <String, dynamic>{};
+        if (hasExplicitContactName &&
+            (ctNameBlank ||
+                currentCtIsPhone ||
+                currentCtName != contactName!.trim())) {
+          linkUpdates['Name'] = contactName!.trim();
+        } else if (ctNameBlank && safeLabel.isNotEmpty) {
+          linkUpdates['Name'] = safeLabel;
+        }
+        final currentIdExt =
+            roomMap['CtIdExt'] ?? contactNode['IdExt'] ?? contactNode['ExtId'];
+        if (cleanPhone.isNotEmpty && isBlankOrInvalidLabel(currentIdExt)) {
+          linkUpdates['IdExt'] = cleanPhone;
+        }
+        final currentLinkCtRealId =
+            roomMap['CtRealId'] ?? contactNode['CtRealId'];
+        if (ctRealIdInt != null &&
+            ctRealIdInt > 0 &&
+            isBlankOrZeroOrInvalidId(currentLinkCtRealId)) {
+          linkUpdates['CtRealId'] = ctRealIdInt;
+        }
+        if (linkUpdates.isNotEmpty) {
+          await _postSerenityUpdateWithRetry(
+            'Services/Chat/Chatlinkcontacts/Update',
+            ctIdInt,
+            linkUpdates,
+            optionalFields: const ['CtRealId', 'IdExt'],
+          );
+        }
+      }
+
+      // 3. Sinkronkan juga kolom tampilan di Chatrooms (CtRealNm, CtRealId, dan pastikan IsGrp=0 / GrpId=0 untuk room pribadi)
+      if (roomIdInt != null && roomIdInt > 0) {
+        final roomUpdates = <String, dynamic>{};
+        if (roomMap['IsGrp'] != 0 && roomMap['IsGrp'] != false) {
+          roomUpdates['IsGrp'] = 0;
+        }
+        if (!isBlankOrZeroOrInvalidId(roomMap['GrpId'])) {
+          roomUpdates['GrpId'] = 0;
+        }
+        if (ctRealIdInt != null &&
+            ctRealIdInt > 0 &&
+            isBlankOrZeroOrInvalidId(roomMap['CtRealId'])) {
+          roomUpdates['CtRealId'] = ctRealIdInt;
+        }
+        if (hasExplicitContactName &&
+            (isBlankOrInvalidLabel(roomMap['CtRealNm']) ||
+                roomMap['CtRealNm'].toString().trim() != contactName!.trim())) {
+          roomUpdates['CtRealNm'] = contactName!.trim();
+        } else if (isBlankOrInvalidLabel(roomMap['CtRealNm']) &&
+            safeLabel.isNotEmpty) {
+          roomUpdates['CtRealNm'] = safeLabel;
+        }
+        if (roomUpdates.isNotEmpty) {
+          await _postSerenityUpdateWithRetry(
+            AppConfig.updateChatroomEndpoint,
+            roomIdInt,
+            roomUpdates,
+            optionalFields: const ['IsGrp', 'GrpId'],
+          );
+        }
+      }
+    } catch (e) {
+      debugPrint('ChatService: ensureRoomPhoneDisplay error: $e');
     }
   }
 
@@ -773,7 +1498,7 @@ class ChatService {
             return ApiResponse.success(true, response.statusCode!);
           }
           debugPrint(
-            'ChatService: Update endpoint returned ${response.statusCode} for unassign — treating as local success.',
+            'ChatService: Update endpoint returned ${response.statusCode} for unassign â€” treating as local success.',
           );
           return ApiResponse.success(true, response.statusCode ?? 200);
         } catch (e) {
@@ -801,7 +1526,7 @@ class ChatService {
         }
       } catch (e) {
         debugPrint(
-          'ChatService: ⚠️ AddAgentToConversation API error ($e). Proceeding with universal Update fallback.',
+          'ChatService: âš ï¸ AddAgentToConversation API error ($e). Proceeding with universal Update fallback.',
         );
       }
 
@@ -831,7 +1556,7 @@ class ChatService {
           data: updateData,
         );
         debugPrint(
-          'ChatService: ✅ Successfully assigned agent via Update endpoint!',
+          'ChatService: âœ… Successfully assigned agent via Update endpoint!',
         );
       } catch (updateErr) {
         debugPrint(
@@ -842,7 +1567,7 @@ class ChatService {
       return ApiResponse.success(true, 200);
     } catch (e) {
       debugPrint(
-        'ChatService: ❌ Unexpected error in addAgentToConversation: $e',
+        'ChatService: âŒ Unexpected error in addAgentToConversation: $e',
       );
       return ApiResponse.failure(
         'Gagal menugaskan agen: Terjadi gangguan koneksi server',
@@ -938,7 +1663,7 @@ class ChatService {
       // Proteksi agar tidak mengirim ID kosong yang memicu error di backend
       if (cleanRoomId.isEmpty || cleanRoomId == '0' || cleanRoomId == 'null') {
         debugPrint(
-          '❌ [Resolve] DIBATALKAN: ID "$roomId" tidak valid untuk MarkResolved.',
+          'âŒ [Resolve] DIBATALKAN: ID "$roomId" tidak valid untuk MarkResolved.',
         );
         return ApiResponse.failure(
           'ID Obrolan tidak valid ($roomId). Harap muat ulang daftar obrolan.',
@@ -947,7 +1672,7 @@ class ChatService {
       }
 
       debugPrint(
-        '✅ [Resolve] Marking room $roomId (cleanId: $cleanRoomId) as resolved by $agentName (ID: $agentId, accountId: $accountId)',
+        'âœ… [Resolve] Marking room $roomId (cleanId: $cleanRoomId) as resolved by $agentName (ID: $agentId, accountId: $accountId)',
       );
 
       final String cleanAgentId = agentId.toString().replaceAll(
@@ -961,7 +1686,7 @@ class ChatService {
         'Entity': {'ReById': reByIdStr, 'ReByNm': agentName},
       };
 
-      debugPrint('🔄 [Resolve] Payload: ${jsonEncode(requestData)}');
+      debugPrint('ðŸ”„ [Resolve] Payload: ${jsonEncode(requestData)}');
 
       final response = await _apiClient.post(
         AppConfig.resolveConversationEndpoint,
@@ -989,14 +1714,14 @@ class ChatService {
       if (response.statusCode == 200 || response.statusCode == 204) {
         final isError = response.data is Map ? response.data['IsError'] : false;
         if (isError != true) {
-          debugPrint('✅ [Resolve] Room marked as resolved successfully');
+          debugPrint('âœ… [Resolve] Room marked as resolved successfully');
           return ApiResponse.success(true, response.statusCode!);
         }
         final errorMsg =
             response.data['ErrorMsg'] ??
             response.data['Error'] ??
             'Failed to mark resolved';
-        debugPrint('❌ [Resolve] Server returned error: $errorMsg');
+        debugPrint('âŒ [Resolve] Server returned error: $errorMsg');
         return ApiResponse.failure(errorMsg.toString(), response.statusCode!);
       }
 
@@ -1005,13 +1730,13 @@ class ChatService {
         response.statusCode ?? 500,
       );
     } on DioException catch (e) {
-      debugPrint('❌ [Resolve] DioException: ${e.message}');
+      debugPrint('âŒ [Resolve] DioException: ${e.message}');
       return ApiResponse.failure(
         e.message ?? 'Connection error',
         e.response?.statusCode ?? 500,
       );
     } catch (e) {
-      debugPrint('❌ [Resolve] Exception: $e');
+      debugPrint('âŒ [Resolve] Exception: $e');
       return ApiResponse.failure(e.toString(), 500);
     }
   }
@@ -1067,7 +1792,7 @@ class ChatService {
   }
 
   /// Fetch list of chat rooms filtered by status.
-  /// [statusCode] → 1: Unassigned, 2: Assigned, 3: Resolved, null: All
+  /// [statusCode] â†’ 1: Unassigned, 2: Assigned, 3: Resolved, null: All
   /// [skip] and [take] control pagination (defaults: skip=0, take=20)
   Future<ApiResponse<List<Conversation>>> getConversations({
     int? statusCode,
@@ -1147,7 +1872,6 @@ class ChatService {
           "Picture",
           "AvatarUrl",
           "Avatar",
-          "UserImage",
         ],
         "ColumnSelection": 1,
       };
@@ -1211,6 +1935,16 @@ class ChatService {
       }
 
       debugPrint('ChatService: fetchConversations statusCode=$statusCode');
+      final Future<ApiResponse<List<Map<String, dynamic>>>>? accountsFuture =
+          _cachedAccounts.isEmpty ? getAccounts() : null;
+      if (_cachedAccounts.isNotEmpty &&
+          (_lastAccountsFetchAt == null ||
+              DateTime.now().difference(_lastAccountsFetchAt!).inSeconds >=
+                  30)) {
+        getAccounts().catchError(
+          (_) => ApiResponse<List<Map<String, dynamic>>>.failure('', 500),
+        );
+      }
       final response = await _apiClient.post(
         AppConfig.chatroomsListEndpoint,
         data: payload,
@@ -1283,24 +2017,31 @@ class ChatService {
           );
         }).toList();
 
-        // Fetch accounts to map ChId → Account Name
+        // Map ChId â†’ Account Name & NoteCondition menggunakan cache atau parallel fetch
         try {
-          final accountsResponse = await getAccounts();
-          if (!accountsResponse.isError && accountsResponse.data != null) {
-            final accounts = accountsResponse.data!;
-            debugPrint('ChatService: Fetched ${accounts.length} accounts');
+          List<Map<String, dynamic>>? accounts;
+          if (accountsFuture != null) {
+            final accountsResponse = await accountsFuture;
+            if (!accountsResponse.isError && accountsResponse.data != null) {
+              accounts = accountsResponse.data!;
+            }
+          } else if (_cachedAccounts.isNotEmpty) {
+            accounts = _cachedAccounts;
+          }
+          if (accounts != null && accounts.isNotEmpty) {
+            debugPrint('ChatService: Using ${accounts.length} accounts');
 
             // Debug: print all account fields
             for (final acc in accounts) {
               debugPrint(
-                'ChatService: Account → ${acc.entries.map((e) => "${e.key}=${e.value}").join(", ")}',
+                'ChatService: Account â†’ ${acc.entries.map((e) => "${e.key}=${e.value}").join(", ")}',
               );
             }
 
             // Build lookup maps
-            final accountByChannel = <int, String>{}; // Channel number → Name
+            final accountByChannel = <int, String>{}; // Channel number â†’ Name
             final accountIdByChannel =
-                <int, String>{}; // Channel number → AccountId
+                <int, String>{}; // Channel number â†’ AccountId
 
             for (final acc in accounts) {
               final name = _extractAccountName(acc);
@@ -1450,6 +2191,7 @@ class ChatService {
 
                   String? resolvedIdExt = conversations[i].idExt;
                   if ((resolvedIdExt.isEmpty) &&
+                      _isCachedLinksForCurrentTenant &&
                       _cachedLinks != null &&
                       _cachedLinks!.isNotEmpty) {
                     final targetLinkId = conversations[i].contactId.isNotEmpty
@@ -1757,7 +2499,7 @@ class ChatService {
 
   /// Fetch message history for a chatroom.
   /// [roomId] must be the RoomId (Id from Chatrooms/List), NOT the ContactId (CtId).
-  // 🛑 [API ENDPOINT: AMBIL RIWAYAT CHAT]
+  // ðŸ›‘ [API ENDPOINT: AMBIL RIWAYAT CHAT]
   // Endpoint ini memanggil rute `/Chatmessages/List` untuk menyedot jutaan baris data obrolan
   // dari database server ke layar HP. Ini bertugas melayani fitur pagination / tarik layar ke bawah.
   Future<ApiResponse<List<Message>>> getMessageHistory(
@@ -1773,7 +2515,7 @@ class ChatService {
     bool isTelegram = false,
   }) async {
     if (roomId.isEmpty || roomId == '0' || roomId == 'null') {
-      // 🛡️ ANTI-BLEED: HANYA promosikan ID yang memang ber-scope ke room (groupId/link).
+      // ðŸ›¡ï¸ ANTI-BLEED: HANYA promosikan ID yang memang ber-scope ke room (groupId/link).
       // contactId (CtId) dan ctRealId (CtRealId) adalah ID LEVEL KONTAK, bukan RoomId.
       // Mempromosikannya ke RoomId akan mengambil seluruh riwayat lama kontak tersebut,
       // termasuk riwayat percakapan yang sudah diarsipkan, sehingga bocor ke room baru.
@@ -1783,11 +2525,13 @@ class ChatService {
         roomId = link;
       } else {
         debugPrint(
-          'ChatService: 🛑 getMessageHistory called without a valid RoomId (only contact-level IDs available)! Returning empty list to prevent archive bleed.',
+          'ChatService: ðŸ›‘ getMessageHistory called without a valid RoomId (only contact-level IDs available)! Returning empty list to prevent archive bleed.',
         );
         return ApiResponse.success([], 200);
       }
-      debugPrint('ChatService: ⚠️ Promoted room-scoped ID to RoomId: $roomId');
+      debugPrint(
+        'ChatService: âš ï¸ Promoted room-scoped ID to RoomId: $roomId',
+      );
     }
     if (currentTenantId == null) {
       // Ensure we have TenantId before fetching messages to construct WhatsApp image URLs
@@ -1802,7 +2546,7 @@ class ChatService {
       // karena bisa memicu Int32 overflow / HTTP 500 di Serenity.
       if (RegExp(r'^1[6-9]\d{11}$').hasMatch(cleanRoomStr.trim())) {
         debugPrint(
-          'ChatService: ⚠️ Skipping getMessageHistory for local timestamp roomId=$cleanRoomStr',
+          'ChatService: âš ï¸ Skipping getMessageHistory for local timestamp roomId=$cleanRoomStr',
         );
         return ApiResponse.success([], 200);
       }
@@ -1817,9 +2561,9 @@ class ChatService {
         'EqualityFilter': {'RoomId': numericRoomId ?? roomId},
       };
 
-      debugPrint('ChatService: ┌── getMessageHistory ──');
-      debugPrint('ChatService: │ Endpoint: ${AppConfig.getMessagesEndpoint}');
-      debugPrint('ChatService: │ RoomId: $roomId');
+      debugPrint('ChatService: â”Œâ”€â”€ getMessageHistory â”€â”€');
+      debugPrint('ChatService: â”‚ Endpoint: ${AppConfig.getMessagesEndpoint}');
+      debugPrint('ChatService: â”‚ RoomId: $roomId');
 
       Response response;
       try {
@@ -1832,7 +2576,7 @@ class ChatService {
           // Fallback ala Nobox AI: gunakan ColumnSelection: 1 + IncludeColumns eksplisit
           // untuk menghindari error join/kolom berat di server Serenity.
           debugPrint(
-            'ChatService: ⚠️ HTTP 500 on getMessageHistory, retrying with Nobox AI IncludeColumns...',
+            'ChatService: âš ï¸ HTTP 500 on getMessageHistory, retrying with Nobox AI IncludeColumns...',
           );
           final slimPayload = {
             'Take': take,
@@ -1888,6 +2632,7 @@ class ChatService {
               'IsEdited',
               'Edited',
               'EditDate',
+              'InteractiveType',
             ],
             'EqualityFilter': {'RoomId': numericRoomId ?? roomId},
           };
@@ -1900,12 +2645,14 @@ class ChatService {
         }
       }
 
-      debugPrint('ChatService: │ Status: ${response.statusCode}');
+      debugPrint('ChatService: â”‚ Status: ${response.statusCode}');
       final respStr = response.data?.toString() ?? 'null';
       debugPrint(
-        'ChatService: │ Response (first 300): ${respStr.length > 300 ? respStr.substring(0, 300) : respStr}',
+        'ChatService: â”‚ Response (first 300): ${respStr.length > 300 ? respStr.substring(0, 300) : respStr}',
       );
-      debugPrint('ChatService: └──────────────────────');
+      debugPrint(
+        'ChatService: â””â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€',
+      );
 
       if (response.statusCode == 200) {
         final dynamic rawData = response.data;
@@ -1966,7 +2713,7 @@ class ChatService {
               fallbackIds.add(afterUnderscore);
           }
 
-          // 🛡️ ANTI-BLEED: JANGAN PERNAH gunakan contactId/ctRealId/link sebagai fallback
+          // ðŸ›¡ï¸ ANTI-BLEED: JANGAN PERNAH gunakan contactId/ctRealId/link sebagai fallback
           // ketika roomId utama sudah valid. Room baru yang baru dibuat memang wajar
           // mengembalikan 0 pesan; mengambil riwayat kontak lamanya di sini justru
           // membocorkan pesan percakapan lama (termasuk yang sudah diarsipkan).
@@ -2001,7 +2748,7 @@ class ChatService {
 
             for (final fId in fallbackIds) {
               debugPrint(
-                'ChatService: │ [UNIVERSAL FALLBACK] Fetching fallback ID: $fId (chId=$roomId)',
+                'ChatService: â”‚ [UNIVERSAL FALLBACK] Fetching fallback ID: $fId (chId=$roomId)',
               );
               try {
                 final payload2 = Map<String, dynamic>.from(payload);
@@ -2029,6 +2776,7 @@ class ChatService {
                             json,
                             currentUserEmail,
                             tenantId: currentTenantId,
+                            contactId: contactId,
                           ),
                         )
                         .toList();
@@ -2048,7 +2796,7 @@ class ChatService {
                 }
               } catch (e) {
                 debugPrint(
-                  'ChatService: │ [UNIVERSAL FALLBACK] Error fetching $fId: $e',
+                  'ChatService: â”‚ [UNIVERSAL FALLBACK] Error fetching $fId: $e',
                 );
               }
             }
@@ -2077,7 +2825,9 @@ class ChatService {
           }
         }
 
-        debugPrint('ChatService: │ Total merged messages: ${messages.length}');
+        debugPrint(
+          'ChatService: â”‚ Total merged messages: ${messages.length}',
+        );
 
         // Balik urutan: API kirim DESC (terbaru dulu),
         // tapi tampilan chat butuh ASC (terlama di atas)
@@ -2093,13 +2843,13 @@ class ChatService {
         );
       }
     } on DioException catch (e) {
-      // 🛑 [ERROR HANDLING: DIO EXCEPTION]
+      // ðŸ›‘ [ERROR HANDLING: DIO EXCEPTION]
       // Blok ini menangkap error yang berasal dari protokol HTTP/API (contoh: 503 Service Unavailable).
       // Jika server Nobox sibuk/down dan membalas dengan 503, aplikasi TIDAK AKAN CRASH.
       // Melainkan, `DioException` ini mengubahnya menjadi status `ApiResponse.failure`
       // agar UI bisa merespons dengan menampilkan pesan ramah kepada user ("Gagal memuat pesan").
       //
-      // 🛑 [ERROR HANDLING: NO INTERNET / KONEKSI MATI]
+      // ðŸ›‘ [ERROR HANDLING: NO INTERNET / KONEKSI MATI]
       // Jika HP user sedang offline (tidak ada paket data/WiFi mati), DioException
       // akan melempar tipe `connectionError` atau `unknown` (SocketException: Failed host lookup).
       // Sama seperti 503, aplikasi tidak akan macet/putih, melainkan akan me-return
@@ -2113,7 +2863,7 @@ class ChatService {
       }
       return ApiResponse.failure(errorMessage, e.response?.statusCode ?? 500);
     } catch (e) {
-      // 🛑 [ERROR HANDLING: SOCKET / GENERAL EXCEPTION]
+      // ðŸ›‘ [ERROR HANDLING: SOCKET / GENERAL EXCEPTION]
       // Blok catch paling bawah ini berfungsi sebagai jaring pengaman terakhir.
       // Seringkali menangkap error OS tingkat rendah seperti "Connection reset by peer",
       // yaitu saat komputer server secara brutal memutus koneksi internet di tengah proses.
@@ -2123,50 +2873,50 @@ class ChatService {
     }
   }
 
-  /// Get archived room detail — returns raw Data map (like mentor's api_service.dart).
+  /// Get archived room detail â€” returns raw Data map (like mentor's api_service.dart).
   /// The caller is responsible for extracting Messages from this map.
   Future<ApiResponse<Map<String, dynamic>>> getArchivedRoomDetail(
     String roomId,
   ) async {
     try {
-      debugPrint('📦 ChatService: getArchivedRoomDetail - RoomId: $roomId');
+      debugPrint('ðŸ“¦ ChatService: getArchivedRoomDetail - RoomId: $roomId');
 
       final response = await _apiClient.post(
         AppConfig.detailArchivedEndpoint,
         data: {'EntityId': roomId},
       );
 
-      debugPrint('📦 ChatService: Response status: ${response.statusCode}');
+      debugPrint('ðŸ“¦ ChatService: Response status: ${response.statusCode}');
 
       if (response.statusCode == 200) {
         final isError = response.data['IsError'];
         final hasError = isError == true;
 
-        debugPrint('📦 ChatService: HasError: $hasError');
+        debugPrint('ðŸ“¦ ChatService: HasError: $hasError');
         debugPrint(
-          '📦 ChatService: Response top-level keys: ${(response.data as Map?)?.keys.toList()}',
+          'ðŸ“¦ ChatService: Response top-level keys: ${(response.data as Map?)?.keys.toList()}',
         );
 
         if (!hasError && response.data['Data'] != null) {
           final data = response.data['Data'] as Map<String, dynamic>;
-          debugPrint('✅ ChatService: Got archived room detail');
-          debugPrint('📦 ChatService: Data keys: ${data.keys.toList()}');
+          debugPrint('âœ… ChatService: Got archived room detail');
+          debugPrint('ðŸ“¦ ChatService: Data keys: ${data.keys.toList()}');
 
           // Log deeper structure for debugging
           data.forEach((key, value) {
             if (value is List) {
-              debugPrint('📦   $key: List with ${value.length} items');
+              debugPrint('ðŸ“¦   $key: List with ${value.length} items');
               if (value.isNotEmpty) {
                 debugPrint(
-                  '📦     First item keys: ${(value.first as Map?)?.keys.toList()}',
+                  'ðŸ“¦     First item keys: ${(value.first as Map?)?.keys.toList()}',
                 );
               }
             } else if (value is Map) {
-              debugPrint('📦   $key: Map with keys ${value.keys.toList()}');
+              debugPrint('ðŸ“¦   $key: Map with keys ${value.keys.toList()}');
             } else {
               final valStr = value?.toString() ?? 'null';
               debugPrint(
-                '📦   $key: ${valStr.length > 80 ? valStr.substring(0, 80) : valStr}',
+                'ðŸ“¦   $key: ${valStr.length > 80 ? valStr.substring(0, 80) : valStr}',
               );
             }
           });
@@ -2177,7 +2927,7 @@ class ChatService {
               response.data['ErrorMsg']?.toString() ??
               response.data['Error']?.toString() ??
               'Failed to load archived room detail';
-          debugPrint('❌ ChatService: Archived error: $errorMsg');
+          debugPrint('âŒ ChatService: Archived error: $errorMsg');
           return ApiResponse.failure(errorMsg, response.statusCode!);
         }
       } else {
@@ -2188,14 +2938,14 @@ class ChatService {
       }
     } on DioException catch (e) {
       debugPrint(
-        '❌ ChatService: getArchivedRoomDetail DioException: ${e.message}',
+        'âŒ ChatService: getArchivedRoomDetail DioException: ${e.message}',
       );
       return ApiResponse.failure(
         e.message ?? 'Connection error',
         e.response?.statusCode ?? 500,
       );
     } catch (e) {
-      debugPrint('❌ ChatService: getArchivedRoomDetail error: $e');
+      debugPrint('âŒ ChatService: getArchivedRoomDetail error: $e');
       return ApiResponse.failure('Failed to load archived detail: $e', 500);
     }
   }
@@ -2304,8 +3054,116 @@ class ChatService {
     return null;
   }
 
-  /// Create a new conversation room via Inbox/CreateNewRoom API
-  /// This matches the mentor project's approach – create room first, then send messages.
+  /// Payload khusus Private Conversation (To: 1 Contact, To: 2 Link, To: 3 Manual).
+  static Map<String, dynamic> buildPrivateCreateRoomPayload({
+    required int accountId,
+    required int channelId,
+    int? contactId,
+    int? linkId,
+    String? manualNumber,
+    int? toType,
+  }) {
+    final int finalToType;
+    if (toType != null && (toType == 1 || toType == 2 || toType == 3)) {
+      finalToType = toType;
+    } else if (manualNumber != null && manualNumber.trim().isNotEmpty) {
+      finalToType = 3;
+    } else if (linkId != null && linkId > 0) {
+      finalToType = 2;
+    } else {
+      finalToType = 1;
+    }
+
+    if (finalToType == 1) {
+      return {
+        "AccId": accountId,
+        "ChId": channelId,
+        "LinkId": 0,
+        "GrpId": 0,
+        "Chat": 0,
+        "CtId": contactId ?? 0,
+        "To": 1,
+      };
+    }
+    if (finalToType == 2) {
+      return {
+        "AccId": accountId,
+        "ChId": channelId,
+        "LinkId": linkId ?? 0,
+        "GrpId": 0,
+        "Chat": 0,
+        "CtId": 0,
+        "To": 2,
+      };
+    }
+    return {
+      "AccId": accountId,
+      "ChId": channelId,
+      "LinkId": 0,
+      "GrpId": 0,
+      "Chat": 0,
+      "CtId": 0,
+      "Manual": (manualNumber ?? "").trim(),
+      "To": 3,
+    };
+  }
+
+  /// Payload khusus Group Conversation (Chat=1, GrpId=groupId).
+  static Map<String, dynamic> buildGroupCreateRoomPayload({
+    required int accountId,
+    required int channelId,
+    required int groupId,
+    int? linkId,
+    String? manualNumber,
+    int? toType,
+  }) {
+    final int finalToType = toType ?? (linkId != null && linkId > 0 ? 2 : 3);
+    return {
+      "AccId": accountId,
+      "ChId": channelId,
+      "LinkId": finalToType == 2 ? (linkId ?? 0) : 0,
+      "GrpId": groupId,
+      "Chat": 1,
+      "CtId": 0,
+      "Manual": manualNumber ?? "",
+      "To": finalToType,
+    };
+  }
+
+  /// Bangun payload POST /Inbox/CreateRoom sesuai kontrak backend:
+  /// - Private: `buildPrivateCreateRoomPayload`
+  /// - Group:   `buildGroupCreateRoomPayload`
+  static Map<String, dynamic> buildCreateRoomPayload({
+    required int accountId,
+    required int channelId,
+    int? contactId,
+    int? linkId,
+    String? manualNumber,
+    int? groupId,
+    bool isGroup = false,
+    int? toType,
+  }) {
+    if (isGroup) {
+      return buildGroupCreateRoomPayload(
+        accountId: accountId,
+        channelId: channelId,
+        groupId: groupId ?? 0,
+        linkId: linkId,
+        manualNumber: manualNumber,
+        toType: toType,
+      );
+    }
+    return buildPrivateCreateRoomPayload(
+      accountId: accountId,
+      channelId: channelId,
+      contactId: contactId,
+      linkId: linkId,
+      manualNumber: manualNumber,
+      toType: toType,
+    );
+  }
+
+  /// Create a new conversation room via Inbox/CreateRoom API
   Future<Map<String, dynamic>> createNewRoom({
     String? receiver,
     required int accountId,
@@ -2318,39 +3176,60 @@ class ChatService {
     int? toType,
   }) async {
     try {
-      // Determine "To" flag per mentor contract:
-      // 1 = Contact, 2 = Link, 3 = Manual/Group
-      int finalToType = toType ?? 1;
-      if (toType == null) {
-        if (linkId != null) finalToType = 2;
-        if ((manualNumber != null && manualNumber.isNotEmpty) || isGroup) {
-          finalToType = 3;
-        }
+      final data = buildCreateRoomPayload(
+        accountId: accountId,
+        channelId: channelId,
+        contactId: contactId,
+        linkId: linkId,
+        manualNumber: manualNumber,
+        groupId: groupId,
+        isGroup: isGroup,
+        toType: toType,
+      );
+      final finalToType = data['To'] as int;
+      final isManualMode = finalToType == 3 && !isGroup;
+
+      // Room manual (To: 3) wajib memakai AccId milik channel di tenant aktif.
+      // Jangan pernah membuat room dengan AccId 0 / milik tenant lain.
+      if (isManualMode && accountId <= 0) {
+        debugPrint(
+          'ChatService: createNewRoom dibatalkan — AccId manual tidak valid ($accountId)',
+        );
+        return {
+          'success': false,
+          'error': 'AccId tidak valid untuk tenant aktif',
+        };
       }
 
-      final data = {
-        "AccId": accountId,
-        "ChId": channelId,
-        "LinkId": linkId ?? 0,
-        "GrpId": isGroup ? (groupId ?? 0) : 0,
-        "Chat": isGroup ? 1 : 0,
-        "CtId": isGroup ? 0 : (contactId ?? 0),
-        "Manual": manualNumber ?? "",
-        "To": finalToType,
-      };
+      if (isGroup &&
+          (groupId == null || groupId == 0) &&
+          (linkId == null || linkId <= 0) &&
+          (manualNumber == null || manualNumber.trim().isEmpty)) {
+        debugPrint(
+          'ChatService: createNewRoom dibatalkan — GroupId tidak valid ($groupId)',
+        );
+        return {
+          'success': false,
+          'error': 'Data grup tidak valid atau tidak tersedia',
+        };
+      }
 
-      debugPrint('ChatService: ┌── createNewRoom ──');
-      debugPrint('ChatService: │ Endpoint: ${AppConfig.createNewRoomEndpoint}');
-      debugPrint('ChatService: │ Payload: $data');
+      debugPrint('ChatService: â”Œâ”€â”€ createNewRoom â”€â”€');
+      debugPrint(
+        'ChatService: â”‚ Endpoint: ${AppConfig.createNewRoomEndpoint}',
+      );
+      debugPrint('ChatService: â”‚ Payload: $data');
 
       final response = await _apiClient.post(
         AppConfig.createNewRoomEndpoint,
         data: data,
       );
 
-      debugPrint('ChatService: │ Response status: ${response.statusCode}');
-      debugPrint('ChatService: │ Response data: ${response.data}');
-      debugPrint('ChatService: └──────────────────');
+      debugPrint('ChatService: â”‚ Response status: ${response.statusCode}');
+      debugPrint('ChatService: â”‚ Response data: ${response.data}');
+      debugPrint(
+        'ChatService: â””â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€',
+      );
 
       if (response.statusCode == 200) {
         final responseData = response.data;
@@ -2377,6 +3256,8 @@ class ChatService {
           String? extractedLinkId;
           String? extractedAccId;
           String? extractedCtRealId;
+          String? extractedGroupId;
+          String? extractedGroupName;
 
           if (dataObj is Map) {
             extractedRoomId =
@@ -2400,6 +3281,16 @@ class ChatService {
             extractedCtRealId =
                 dataObj['CtRealId']?.toString() ??
                 dataObj['ctRealId']?.toString();
+            extractedGroupId =
+                dataObj['GrpId']?.toString() ??
+                dataObj['GroupId']?.toString() ??
+                dataObj['grpId']?.toString() ??
+                dataObj['groupId']?.toString();
+            extractedGroupName =
+                dataObj['GroupNm']?.toString() ??
+                dataObj['GroupName']?.toString() ??
+                dataObj['GrpNm']?.toString() ??
+                dataObj['Name']?.toString();
           } else if (dataObj != null && dataObj is! List) {
             extractedRoomId = dataObj.toString();
           }
@@ -2420,14 +3311,28 @@ class ChatService {
               result['AccId']?.toString() ?? result['accId']?.toString();
           extractedCtRealId ??=
               result['CtRealId']?.toString() ?? result['ctRealId']?.toString();
+          extractedGroupId ??=
+              result['GrpId']?.toString() ??
+              result['GroupId']?.toString() ??
+              result['grpId']?.toString();
+          extractedGroupName ??=
+              result['GroupNm']?.toString() ??
+              result['GroupName']?.toString() ??
+              result['GrpNm']?.toString();
 
-          // Aman: normalisasi nilai placeholder ('0'/'null'/'' ) agar field ID
+          // Aman: normalisasi nilai placeholder ('0'/'null'/'undefined'/'' ) agar field ID
           // TIDAK membawa nilai rusak ke ChatModel & proses kirim pesan.
           String? scrub(String? v) {
             if (v == null) return null;
             final t = v.trim();
-            if (t.isEmpty || t == '0' || t.toLowerCase() == 'null') return null;
-            return v;
+            final lower = t.toLowerCase();
+            if (t.isEmpty ||
+                t == '0' ||
+                lower == 'null' ||
+                lower == 'undefined') {
+              return null;
+            }
+            return t;
           }
 
           extractedRoomId = scrub(extractedRoomId);
@@ -2435,9 +3340,11 @@ class ChatService {
           extractedLinkId = scrub(extractedLinkId);
           extractedAccId = scrub(extractedAccId);
           extractedCtRealId = scrub(extractedCtRealId);
+          extractedGroupId = scrub(extractedGroupId);
+          extractedGroupName = scrub(extractedGroupName);
 
           debugPrint(
-            'ChatService: ✅ Extracted RoomId from createNewRoom: $extractedRoomId | CtId: $extractedCtId | LinkId: $extractedLinkId | AccId: $extractedAccId',
+            'ChatService: âœ… Extracted RoomId from createNewRoom: $extractedRoomId | CtId: $extractedCtId | LinkId: $extractedLinkId | AccId: $extractedAccId | GrpId: $extractedGroupId',
           );
           return {
             'success': true,
@@ -2446,12 +3353,13 @@ class ChatService {
             'linkId': extractedLinkId,
             'accountId': extractedAccId,
             'ctRealId': extractedCtRealId,
-            'groupId': groupId?.toString(),
+            'groupId': extractedGroupId ?? scrub(groupId?.toString()),
+            'groupName': extractedGroupName,
             'data': result['Data'] ?? responseData,
           };
         } else if (responseData != null) {
           debugPrint(
-            'ChatService: ✅ Raw Response as RoomId from createNewRoom: $responseData',
+            'ChatService: âœ… Raw Response as RoomId from createNewRoom: $responseData',
           );
           return {
             'success': true,
@@ -2467,20 +3375,52 @@ class ChatService {
         'error': 'HTTP ${response.statusCode}: ${response.statusMessage}',
       };
     } on DioException catch (e) {
-      debugPrint('ChatService: ❌ CreateNewRoom DioError: ${e.message}');
-      debugPrint('ChatService: ❌ Response: ${e.response?.data}');
+      debugPrint('ChatService: âŒ CreateNewRoom DioError: ${e.message}');
+      debugPrint('ChatService: âŒ Response: ${e.response?.data}');
       return {
         'success': false,
         'error': 'API Error: ${e.message}',
         'statusCode': e.response?.statusCode,
       };
     } catch (e) {
-      debugPrint('ChatService: ❌ CreateNewRoom error: $e');
+      debugPrint('ChatService: âŒ CreateNewRoom error: $e');
       return {'success': false, 'error': e.toString()};
     }
   }
 
-  // 🛑 [API ENDPOINT: KIRIM PESAN & MEDIA]
+  /// Bangun payload dasar POST /Inbox/Send sesuai ketentuan backend:
+  /// - BodyType: 1 (teks), 2 (audio/voice), 3 (image), 4 (video), 5 (document)
+  /// - ChannelId: int ID channel percakapan aktif
+  /// - AccountIds: String ID akun pengirim
+  /// - Body: isi pesan
+  /// - Attachment: "[]" untuk pesan teks biasa (atau JSON lampiran jika ada)
+  /// - ExtId: opsional (diisi untuk percakapan 1-on-1)
+  static Map<String, dynamic> buildSendMessagePayload({
+    required int bodyType,
+    required int channelId,
+    required String accountIds,
+    required String body,
+    String? attachment,
+    String? extId,
+  }) {
+    final trimmedAttachment = (attachment ?? '').trim();
+    final resolvedAttachment = trimmedAttachment.isNotEmpty
+        ? trimmedAttachment
+        : '[]';
+    final payload = <String, dynamic>{
+      'BodyType': bodyType,
+      'ChannelId': channelId,
+      'AccountIds': accountIds,
+      'Body': body,
+      'Attachment': resolvedAttachment,
+    };
+    if (extId != null && extId.isNotEmpty) {
+      payload['ExtId'] = extId;
+    }
+    return payload;
+  }
+
+  // ðŸ›‘ [API ENDPOINT: KIRIM PESAN & MEDIA]
   // Endpoint `/Inbox/Send` adalah nyawa utama aplikasi. Fungsi ini bertugas mentransmisikan
   // teks balasan, gambar, dokumen, hingga rekaman suara ke API server agar diteruskan ke WhatsApp.
   Future<ApiResponse<bool>> sendMessage(MessageRequest request) async {
@@ -2503,17 +3443,17 @@ class ChatService {
       cleanRoomId = cleanRoomId.replaceAll(RegExp(r'[^0-9\-]'), '');
       if (cleanRoomId.isEmpty || cleanRoomId == '0' || cleanRoomId == 'null') {
         debugPrint(
-          'ChatService: ❌ sendMessage DIBATALKAN: RoomId tidak valid ($roomIdStr).',
+          'ChatService: âŒ sendMessage DIBATALKAN: RoomId tidak valid ($roomIdStr).',
         );
         return ApiResponse.failure('RoomId is empty or invalid', 400);
       }
 
-      debugPrint('ChatService: ┌── sendMessage (REST API) ──');
-      debugPrint('ChatService: │ RoomId: $roomIdStr');
-      debugPrint('ChatService: │ CleanRoomId: $cleanRoomId');
-      debugPrint('ChatService: │ Content: $content');
+      debugPrint('ChatService: â”Œâ”€â”€ sendMessage (REST API) â”€â”€');
+      debugPrint('ChatService: â”‚ RoomId: $roomIdStr');
+      debugPrint('ChatService: â”‚ CleanRoomId: $cleanRoomId');
+      debugPrint('ChatService: â”‚ Content: $content');
       debugPrint(
-        'ChatService: │ Endpoint: ${AppConfig.inboxSendEndpoint}?Id=$cleanRoomId',
+        'ChatService: â”‚ Endpoint: ${AppConfig.inboxSendEndpoint}?Id=$cleanRoomId',
       );
 
       // Mentor instruction: AccountIds must be a single string (comma-separated if multiple), NOT an array.
@@ -2524,6 +3464,7 @@ class ChatService {
       }
 
       final String channelIdRaw = (request.channelId ?? '1').trim();
+      final int? parsedChannelId = int.tryParse(channelIdRaw);
       final bool isTelegramChannel =
           request.isTelegram ||
           channelIdRaw == '2' ||
@@ -2534,9 +3475,11 @@ class ChatService {
           channelIdRaw == '1561' ||
           channelIdRaw.toLowerCase() == 'whatsapp' ||
           channelIdRaw.toLowerCase() == 'wa';
-      final int channelId = isTelegramChannel
-          ? 2
-          : (isWaChannel ? 1 : (int.tryParse(channelIdRaw) ?? 1));
+      final int channelId = parsedChannelId != null && parsedChannelId > 0
+          ? parsedChannelId
+          : (isTelegramChannel ? 2 : 1);
+
+      ensureTenantContext(currentTenantId ?? globalTenantId);
 
       if (safeAccountId.isEmpty && _accountIdByChannel.containsKey(channelId)) {
         safeAccountId = _accountIdByChannel[channelId]!;
@@ -2549,6 +3492,14 @@ class ChatService {
           _singleAccountId != null &&
           _singleAccountId!.isNotEmpty) {
         safeAccountId = _singleAccountId!;
+      }
+      if (safeAccountId.isEmpty) {
+        await getAccounts();
+        if (_accountIdByChannel.containsKey(channelId)) {
+          safeAccountId = _accountIdByChannel[channelId]!;
+        } else if (_singleAccountId != null && _singleAccountId!.isNotEmpty) {
+          safeAccountId = _singleAccountId!;
+        }
       }
       safeAccountId = safeAccountId
           .replaceAll('[', '')
@@ -2630,7 +3581,7 @@ class ChatService {
       }
 
       // Normalisasi nomor WhatsApp ke format internasional 628... agar konsisten dengan Nobox AI
-      if (extId.isNotEmpty && channelId == 1) {
+      if (extId.isNotEmpty && isWaChannel) {
         final waDigits = extId.replaceAll(RegExp(r'[^0-9]'), '');
         if (waDigits.startsWith('08')) {
           extId = '628${waDigits.substring(2)}';
@@ -2652,13 +3603,13 @@ class ChatService {
         }
       }
 
-      final Map<String, dynamic> payload = {
-        'Body': content,
-        'BodyType': request.bodyType,
-        'ChannelId': channelId,
-        'AccountIds': safeAccountId,
-        'Attachment': request.attachment ?? '',
-      };
+      final Map<String, dynamic> payload = buildSendMessagePayload(
+        bodyType: request.bodyType,
+        channelId: channelId,
+        accountIds: safeAccountId,
+        body: content,
+        attachment: request.attachment,
+      );
       if (request.replyId != null) {
         // Backend menolak payload jika kita mengirim ReplyId atau ReplyTo secara langsung (menyebabkan crash 500).
         // Sehingga context balasan hanya bisa hidup di memori lokal saat ini untuk API Inbox/Send.
@@ -2686,8 +3637,8 @@ class ChatService {
           }
         }
 
-        // Auto-resolve via DetailRoom jika ExtId dan LinkId keduanya kosong (konsisten dengan Nobox AI)
-        if (finalExtId.isEmpty && resolvedLinkId == null) {
+        // Auto-resolve via DetailRoom jika ExtId masih kosong (konsisten dengan Nobox AI)
+        if (finalExtId.isEmpty) {
           try {
             final detailResp = await _apiClient.post(
               AppConfig.detailRoomEndpoint,
@@ -2696,16 +3647,50 @@ class ChatService {
             if (detailResp.statusCode == 200 && detailResp.data is Map) {
               final d = detailResp.data['Data'] ?? detailResp.data;
               final roomObj = d is Map ? (d['Room'] ?? d) : null;
+              final contactObj = d is Map && d['Contact'] is Map
+                  ? d['Contact'] as Map
+                  : null;
+              final contactRealObj = d is Map && d['ContactReal'] is Map
+                  ? d['ContactReal'] as Map
+                  : null;
               if (roomObj is Map) {
+                String leadLinkExt = '';
+                final rawLinks =
+                    contactRealObj?['LeadLinks'] ??
+                    (d is Map ? d['LeadLinks'] : null);
+                if (rawLinks is List) {
+                  for (final link in rawLinks) {
+                    if (link is Map) {
+                      final lCh = (link['ChId'] ?? link['Ch'] ?? '').toString();
+                      final lExt =
+                          (link['IdExt'] ?? link['ExtId'] ?? link['Link'] ?? '')
+                              .toString()
+                              .trim();
+                      if (lExt.isNotEmpty && lExt != 'null') {
+                        if (lCh == channelId.toString() ||
+                            leadLinkExt.isEmpty) {
+                          leadLinkExt = lExt;
+                          if (lCh == channelId.toString()) break;
+                        }
+                      }
+                    }
+                  }
+                }
                 final candExt =
                     (roomObj['CtIdExt'] ??
                             roomObj['ExtId'] ??
+                            roomObj['LinkTmp'] ??
                             roomObj['CtTmp'] ??
+                            contactObj?['IdExt'] ??
+                            contactObj?['ExtId'] ??
+                            (leadLinkExt.isNotEmpty ? leadLinkExt : null) ??
+                            contactRealObj?['Phone'] ??
+                            contactRealObj?['Hp'] ??
                             '')
                         .toString()
                         .trim();
                 if (candExt.isNotEmpty && candExt != 'null') {
-                  if (channelId == 1) {
+                  if (isWaChannel) {
                     final digits = candExt.replaceAll(RegExp(r'[^0-9]'), '');
                     if (digits.startsWith('08')) {
                       finalExtId = '628${digits.substring(2)}';
@@ -2720,14 +3705,16 @@ class ChatService {
                     finalExtId = candExt;
                   }
                 }
-                final candLink = (roomObj['CtId'] ?? roomObj['LinkId'] ?? '')
-                    .toString()
-                    .trim();
-                final candLinkInt = int.tryParse(candLink);
-                if (candLinkInt != null &&
-                    candLinkInt > 0 &&
-                    candLink != cleanRoomId) {
-                  resolvedLinkId = candLinkInt;
+                if (resolvedLinkId == null) {
+                  final candLink = (roomObj['CtId'] ?? roomObj['LinkId'] ?? '')
+                      .toString()
+                      .trim();
+                  final candLinkInt = int.tryParse(candLink);
+                  if (candLinkInt != null &&
+                      candLinkInt > 0 &&
+                      candLink != cleanRoomId) {
+                    resolvedLinkId = candLinkInt;
+                  }
                 }
               }
             }
@@ -2746,37 +3733,84 @@ class ChatService {
         }
       }
 
-      debugPrint('ChatService: ┌── sendMessage PAYLOAD FINAL ──');
+      debugPrint('ChatService: â”Œâ”€â”€ sendMessage PAYLOAD FINAL â”€â”€');
       debugPrint(jsonEncode(payload));
-      debugPrint('ChatService: └──────────────────────────────');
+      debugPrint(
+        'ChatService: â””â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€',
+      );
 
       final response = await _apiClient.post(
-        'https://id.nobox.ai/Inbox/Send?Id=$cleanRoomId',
+        '${AppConfig.inboxSendEndpoint}?Id=$cleanRoomId',
         data: payload,
       );
 
-      debugPrint('ChatService: │ Status: ${response.statusCode}');
+      debugPrint('ChatService: â”‚ Status: ${response.statusCode}');
 
       if (response.statusCode == 200) {
         final rawData = response.data;
-        if (rawData is Map &&
-            (rawData['IsError'] == true ||
-                (rawData['Error'] != null &&
-                    rawData['Error'].toString() != 'null'))) {
+        final hasErrorField =
+            rawData is Map &&
+            rawData['Error'] != null &&
+            rawData['Error'].toString().trim().isNotEmpty &&
+            rawData['Error'].toString().trim().toLowerCase() != 'null';
+        if (rawData is Map && (rawData['IsError'] == true || hasErrorField)) {
           final errorMsg = rawData['Error']?.toString() ?? 'Send error';
+          if (payload.containsKey('LinkId') && finalExtId.isNotEmpty) {
+            final retryPayload = Map<String, dynamic>.from(payload)
+              ..remove('LinkId');
+            debugPrint(
+              'ChatService: LinkId ditolak ($errorMsg), retry Inbox/Send dengan ExtId=$finalExtId',
+            );
+            final retryResp = await _apiClient.post(
+              '${AppConfig.inboxSendEndpoint}?Id=$cleanRoomId',
+              data: retryPayload,
+            );
+            final retryRaw = retryResp.data;
+            final retryHasErrorField =
+                retryRaw is Map &&
+                retryRaw['Error'] != null &&
+                retryRaw['Error'].toString().trim().isNotEmpty &&
+                retryRaw['Error'].toString().trim().toLowerCase() != 'null';
+            if (retryResp.statusCode == 200 &&
+                !(retryRaw is Map &&
+                    (retryRaw['IsError'] == true || retryHasErrorField))) {
+              if (!isGroupReq) {
+                final plainExt = extId.isNotEmpty ? extId : finalExtId;
+                if (plainExt.isNotEmpty && !plainExt.startsWith('{')) {
+                  ensureRoomPhoneDisplay(
+                    cleanRoomId,
+                    plainExt,
+                  ).catchError((_) {});
+                }
+              }
+              return ApiResponse.success(true, 200);
+            }
+          }
           // Hapus fallback otomatis ke SignalR agar pesan error dari server NoBox
           // bisa langsung terlihat di UI aplikasi.
-          debugPrint('ChatService: │ ❌ Server error: $errorMsg');
-          debugPrint('ChatService: └─────────────────────────');
+          debugPrint('ChatService: â”‚ âŒ Server error: $errorMsg');
+          debugPrint(
+            'ChatService: â””â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€',
+          );
           return ApiResponse.failure(errorMsg, 200);
         }
-        debugPrint('ChatService: │ ✅ Message sent via REST API!');
-        debugPrint('ChatService: │ Send Response Body: ${response.data}');
-        debugPrint('ChatService: └─────────────────────────');
+        debugPrint('ChatService: â”‚ âœ… Message sent via REST API!');
+        debugPrint('ChatService: â”‚ Send Response Body: ${response.data}');
+        debugPrint(
+          'ChatService: â””â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€',
+        );
+        if (!isGroupReq) {
+          final plainExt = extId.isNotEmpty ? extId : finalExtId;
+          if (plainExt.isNotEmpty && !plainExt.startsWith('{')) {
+            ensureRoomPhoneDisplay(cleanRoomId, plainExt).catchError((_) {});
+          }
+        }
         return ApiResponse.success(true, 200);
       } else {
-        debugPrint('ChatService: │ ❌ HTTP ${response.statusCode}');
-        debugPrint('ChatService: └─────────────────────────');
+        debugPrint('ChatService: â”‚ âŒ HTTP ${response.statusCode}');
+        debugPrint(
+          'ChatService: â””â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€',
+        );
         return ApiResponse.failure(
           'Failed: ${response.statusCode}',
           response.statusCode!,
@@ -2878,6 +3912,11 @@ class ChatService {
     bool forceDocument = false,
     String? customFileName,
     String? caption,
+    String? replyId,
+    String? replyMsg,
+    String? replyFrom,
+    String? replyType,
+    String? replyFiles,
   }) async {
     try {
       final normalizedPath = filePath.replaceAll('/', Platform.pathSeparator);
@@ -2962,24 +4001,41 @@ class ChatService {
         bodyType = 5; // Force as document if requested by the user
       }
 
-      // Pastikan pengiriman foto (bodyType == 3 dan bukan dokumen) selalu terkompres ke WebP
-      if (bodyType == 3 && !forceDocument && extension != 'webp') {
-        final compressedFile = await ImageCompressHelper.compressToWebP(
-          uploadFile,
-        );
-        if (compressedFile.path != uploadFile.path) {
-          uploadFile = compressedFile;
-          uploadPath = compressedFile.path;
-          final baseName = fileName.contains('.')
-              ? fileName.substring(0, fileName.lastIndexOf('.'))
-              : fileName;
-          // Hindari kata sticker/stiker agar tidak salah diklasifikasi sebagai stiker
-          final safeBase = baseName.toLowerCase().contains('sticker') ||
-                  baseName.toLowerCase().contains('stiker')
-              ? 'photo_${DateTime.now().millisecondsSinceEpoch}'
-              : baseName;
-          fileName = '$safeBase.webp';
-          extension = 'webp';
+      final bool isTelegram = (channelId == '2' || channelId == 'Telegram');
+      final bool isExplicitStickerName =
+          fileName.toLowerCase().contains('sticker') ||
+          fileName.toLowerCase().contains('stiker');
+
+      // Pastikan pengiriman foto (bodyType == 3 dan bukan dokumen) selalu terkompres:
+      // - Untuk Telegram: Telegram memperlakukan .webp sebagai Stiker, jadi kirim sebagai JPEG terkompres agar tetap menjadi Foto.
+      // - Untuk channel lain (WhatsApp, dll): kompres menjadi WebP.
+      if (bodyType == 3 && !forceDocument && !isExplicitStickerName) {
+        if (isTelegram && extension != 'jpg' && extension != 'jpeg') {
+          final compressedJpg = await ImageCompressHelper.compressToJpeg(
+            uploadFile,
+          );
+          if (compressedJpg.path != uploadFile.path) {
+            uploadFile = compressedJpg;
+            uploadPath = compressedJpg.path;
+            final baseName = fileName.contains('.')
+                ? fileName.substring(0, fileName.lastIndexOf('.'))
+                : fileName;
+            fileName = '$baseName.jpg';
+            extension = 'jpg';
+          }
+        } else if (!isTelegram && extension != 'webp') {
+          final compressedFile = await ImageCompressHelper.compressToWebP(
+            uploadFile,
+          );
+          if (compressedFile.path != uploadFile.path) {
+            uploadFile = compressedFile;
+            uploadPath = compressedFile.path;
+            final baseName = fileName.contains('.')
+                ? fileName.substring(0, fileName.lastIndexOf('.'))
+                : fileName;
+            fileName = '$baseName.webp';
+            extension = 'webp';
+          }
         }
       }
 
@@ -2989,7 +4045,6 @@ class ChatService {
       // - Untuk Foto WA (bodyType 3) dan Gambar yang dipaksa jadi Dokumen: Pakai TemporaryUpload (Multipart).
       String? serverFileName;
       String? actualError;
-      final bool isTelegram = (channelId == '2' || channelId == 'Telegram');
 
       // PENTING: SignalR WAJIB menggunakan TemporaryUpload agar file masuk ke folder 'temporary/'
       // Sesuai dengan payload Web NoBox, server backend akan gagal memproses (tidak muncul di web) jika menggunakan Base64 tanpa temporary.
@@ -3189,10 +4244,16 @@ class ChatService {
           ? null
           : ((link != null && link.isNotEmpty) ? link : contactId);
       debugPrint(
-        'ChatService: SignalR Media (All Channels) → idLink=$idLinkValue, idGroup=$resolvedMediaGrpId, idRoom=$conversationId, type=${bodyType.toString()}, File=$fileJsonObj',
+        'ChatService: SignalR Media (All Channels) â†’ idLink=$idLinkValue, idGroup=$resolvedMediaGrpId, idRoom=$conversationId, type=${bodyType.toString()}, File=$fileJsonObj',
       );
 
       final trimmedCaption = caption?.trim() ?? '';
+
+      if (!SignalRService().isConnected) {
+        try {
+          await SignalRService().connect();
+        } catch (_) {}
+      }
 
       final signalRError = await SignalRService().invokeKirimPesan(
         idLink: idLinkValue,
@@ -3202,6 +4263,11 @@ class ChatService {
         type: bodyType.toString(),
         msg: trimmedCaption,
         fileJson: jsonEncode(fileJsonObj),
+        replyId: replyId,
+        replyMsg: replyMsg,
+        replyFrom: replyFrom,
+        replyType: replyType,
+        replyFiles: replyFiles,
       );
 
       if (signalRError == null) {
@@ -3289,7 +4355,7 @@ class ChatService {
       if (msgId.isEmpty || msgId.startsWith('temp_')) {
         return ApiResponse.success(true, 200);
       }
-      debugPrint('🗑️ [Delete Message] Deleting message: $msgId');
+      debugPrint('ðŸ—‘ï¸ [Delete Message] Deleting message: $msgId');
       final isNumeric = int.tryParse(msgId) != null;
       final parsedId = isNumeric ? int.parse(msgId) : msgId;
 
@@ -3301,8 +4367,8 @@ class ChatService {
       );
 
       if (response.statusCode == 200 || response.statusCode == 204) {
-        debugPrint('✅ [Delete Message] Response received');
-        debugPrint('📦 [Delete Message] Response data: ${response.data}');
+        debugPrint('âœ… [Delete Message] Response received');
+        debugPrint('ðŸ“¦ [Delete Message] Response data: ${response.data}');
 
         final data = response.data;
         if (data is Map) {
@@ -3310,7 +4376,7 @@ class ChatService {
           final errorMsg = data['ErrorMsg'] ?? data['Error'];
 
           if (isError || errorMsg != null) {
-            debugPrint('❌ [Delete Message] Backend error: $errorMsg');
+            debugPrint('âŒ [Delete Message] Backend error: $errorMsg');
             return ApiResponse.failure(
               errorMsg?.toString() ?? 'Failed to delete message',
               response.statusCode!,
@@ -3318,7 +4384,7 @@ class ChatService {
           }
         }
 
-        debugPrint('✅ [Delete Message] Message deleted successfully');
+        debugPrint('âœ… [Delete Message] Message deleted successfully');
         return ApiResponse.success(true, response.statusCode!);
       }
       return ApiResponse.failure(
@@ -3329,13 +4395,13 @@ class ChatService {
       final status = e.response?.statusCode ?? 500;
       if (status == 404) {
         debugPrint(
-          '🗑️ [Delete Message] Message already deleted on server (404)',
+          'ðŸ—‘ï¸ [Delete Message] Message already deleted on server (404)',
         );
         return ApiResponse.success(true, 404);
       }
 
       final errorData = e.response?.data;
-      debugPrint('❌ [Delete Message] Dio Error ($status): $errorData');
+      debugPrint('âŒ [Delete Message] Dio Error ($status): $errorData');
 
       String errorMsg = e.message ?? 'Unknown error';
       if (errorData != null) {
@@ -3352,7 +4418,7 @@ class ChatService {
       }
       return ApiResponse.failure('Error $status: $errorMsg', status);
     } catch (e) {
-      debugPrint('❌ [Delete Message] Error: $e');
+      debugPrint('âŒ [Delete Message] Error: $e');
       return ApiResponse.failure(e.toString(), 500);
     }
   }
@@ -3361,28 +4427,30 @@ class ChatService {
   Future<ApiResponse<List<Map<String, dynamic>>>>
   getCampaignsListActive() async {
     try {
-      debugPrint('📋 [Get Campaigns] Loading active campaigns...');
+      debugPrint('ðŸ“‹ [Get Campaigns] Loading active campaigns...');
 
       final response = await _apiClient.post(
         'Services/Nobox/Campaign/ListActive',
         data: {'Take': 100, 'Skip': 0},
       );
 
-      debugPrint('📋 [Get Campaigns] Response status: ${response.statusCode}');
+      debugPrint(
+        'ðŸ“‹ [Get Campaigns] Response status: ${response.statusCode}',
+      );
 
       if (response.statusCode == 200 && response.data['Entities'] != null) {
         final entities = response.data['Entities'] as List;
-        debugPrint('✅ [Get Campaigns] Loaded ${entities.length} campaigns');
+        debugPrint('âœ… [Get Campaigns] Loaded ${entities.length} campaigns');
         return ApiResponse.success(entities.cast<Map<String, dynamic>>(), 200);
       }
 
-      debugPrint('❌ [Get Campaigns] Failed to load campaigns');
+      debugPrint('âŒ [Get Campaigns] Failed to load campaigns');
       return ApiResponse.failure(
         'Failed to load campaigns',
         response.statusCode ?? 500,
       );
     } catch (e) {
-      debugPrint('❌ [Get Campaigns] Error: $e');
+      debugPrint('âŒ [Get Campaigns] Error: $e');
       return ApiResponse.failure('Failed to load campaigns: $e', 500);
     }
   }
@@ -3403,10 +4471,10 @@ class ChatService {
       final tagsIdsString = tags.join(',');
 
       debugPrint(
-        '🏷️ [Update Tags] Updating room tags for room $contactId with tag IDs: $tags',
+        'ðŸ·ï¸ [Update Tags] Updating room tags for room $contactId with tag IDs: $tags',
       );
       debugPrint(
-        '🏷️ [Update Tags] Converted to comma-separated string: $tagsIdsString',
+        'ðŸ·ï¸ [Update Tags] Converted to comma-separated string: $tagsIdsString',
       );
 
       // 1. Fetch current Room Detail to prevent overwriting or server rejecting partial update
@@ -3438,7 +4506,7 @@ class ChatService {
           }
         }
       } catch (e) {
-        debugPrint('🏷️ [Update Tags] DetailRoom fetch failed: $e');
+        debugPrint('ðŸ·ï¸ [Update Tags] DetailRoom fetch failed: $e');
       }
 
       // 2. Build entity preserving existing critical fields
@@ -3468,18 +4536,18 @@ class ChatService {
         'Entity': entityToUpdate,
       };
 
-      debugPrint('🏷️ [Update Tags] Request data: $requestData');
+      debugPrint('ðŸ·ï¸ [Update Tags] Request data: $requestData');
 
       final response = await _apiClient.post(
         AppConfig.updateChatroomEndpoint,
         data: requestData,
       );
 
-      debugPrint('🏷️ [Update Tags] Response: ${response.data}');
+      debugPrint('ðŸ·ï¸ [Update Tags] Response: ${response.data}');
 
       if (response.statusCode == 200 &&
           (response.data is! Map || response.data['IsError'] != true)) {
-        debugPrint('✅ [Update Tags] Room tags updated successfully');
+        debugPrint('âœ… [Update Tags] Room tags updated successfully');
 
         // 3. KASUS KHUSUS NOBOX API: Update Tag juga ke tabel Contact (Contact/Update)
         try {
@@ -3488,7 +4556,7 @@ class ChatService {
               ctId != '0' &&
               ctId != 'null') {
             debugPrint(
-              '🏷️ [Update Tags] Updating also to Contact table with ID: $ctId',
+              'ðŸ·ï¸ [Update Tags] Updating also to Contact table with ID: $ctId',
             );
             await _apiClient.post(
               AppConfig.contactUpdateEndpoint,
@@ -3498,12 +4566,12 @@ class ChatService {
               },
             );
             debugPrint(
-              '✅ [Update Tags] Contact table tags updated successfully',
+              'âœ… [Update Tags] Contact table tags updated successfully',
             );
           }
         } catch (e) {
           debugPrint(
-            '⚠️ [Update Tags] Non-critical error updating Contact table: $e',
+            'âš ï¸ [Update Tags] Non-critical error updating Contact table: $e',
           );
         }
 
@@ -3516,16 +4584,16 @@ class ChatService {
                     'Failed to update tags')
                 .toString()
           : 'Failed to update tags';
-      debugPrint('❌ [Update Tags] API error: $errorMsg');
+      debugPrint('âŒ [Update Tags] API error: $errorMsg');
       return ApiResponse.failure(errorMsg, response.statusCode ?? 500);
     } on DioException catch (e) {
-      debugPrint('❌ [Update Tags] DioException: ${e.message}');
+      debugPrint('âŒ [Update Tags] DioException: ${e.message}');
       return ApiResponse.failure(
         e.message ?? 'Connection error',
         e.response?.statusCode ?? 500,
       );
     } catch (e) {
-      debugPrint('❌ [Update Tags] Error: $e');
+      debugPrint('âŒ [Update Tags] Error: $e');
       return ApiResponse.failure(e.toString(), 500);
     }
   }
@@ -3534,7 +4602,7 @@ class ChatService {
   /// Gets current tags first, then adds the new tag if not already present
   Future<ApiResponse<bool>> addTagToRoom(String roomId, String tagId) async {
     try {
-      debugPrint('🏷️ [Add Tag] Adding tag $tagId to room $roomId');
+      debugPrint('ðŸ·ï¸ [Add Tag] Adding tag $tagId to room $roomId');
 
       // Get current tags from room detail
       final detailResponse = await getDetailRoom(roomId);
@@ -3559,10 +4627,10 @@ class ChatService {
         return await updateContactTags(roomId, currentTagIds);
       }
 
-      debugPrint('🏷️ [Add Tag] Tag already exists, skipping');
+      debugPrint('ðŸ·ï¸ [Add Tag] Tag already exists, skipping');
       return ApiResponse.success(true, 200); // Tag already exists
     } catch (e) {
-      debugPrint('❌ [Add Tag] Error adding tag to room: $e');
+      debugPrint('âŒ [Add Tag] Error adding tag to room: $e');
       return ApiResponse.failure(e.toString(), 500);
     }
   }
@@ -3574,7 +4642,7 @@ class ChatService {
     String tagId,
   ) async {
     try {
-      debugPrint('🏷️ [Remove Tag] Removing tag $tagId from room $roomId');
+      debugPrint('ðŸ·ï¸ [Remove Tag] Removing tag $tagId from room $roomId');
 
       // Get current tags from room detail
       final detailResponse = await getDetailRoom(roomId);
@@ -3597,7 +4665,7 @@ class ChatService {
       currentTagIds.remove(tagId);
       return await updateContactTags(roomId, currentTagIds);
     } catch (e) {
-      debugPrint('❌ [Remove Tag] Error removing tag from room: $e');
+      debugPrint('âŒ [Remove Tag] Error removing tag from room: $e');
       return ApiResponse.failure(e.toString(), 500);
     }
   }
@@ -3610,7 +4678,7 @@ class ChatService {
   }) async {
     try {
       debugPrint(
-        '🎯 [Update Funnel] Updating funnel for room $contactId to $funnel',
+        'ðŸŽ¯ [Update Funnel] Updating funnel for room $contactId to $funnel',
       );
       final dynamic fnId = funnel.isEmpty
           ? null
@@ -3641,7 +4709,7 @@ class ChatService {
       }
       return ApiResponse.success(true, 200); // optimistic success
     } catch (e) {
-      debugPrint('❌ [Update Funnel] Exception: $e');
+      debugPrint('âŒ [Update Funnel] Exception: $e');
       return ApiResponse.success(true, 200);
     }
   }
@@ -3831,7 +4899,7 @@ class ChatService {
     return s;
   }
 
-  /// Update Contact Info — splits into Chatrooms/Update (room fields) and Contact/Update (contact fields)
+  /// Update Contact Info â€” splits into Chatrooms/Update (room fields) and Contact/Update (contact fields)
   Future<ApiResponse<bool>> updateContactInfo(
     String contactId,
     Map<String, dynamic> contactData,
@@ -3841,10 +4909,12 @@ class ChatService {
       final roomFields = <String, dynamic>{};
       final contactFields = <String, dynamic>{};
 
-      // Fields that belong to ChatroomsRow
+      // Fields that belong to ChatroomsRow (jangan kirim CtTmp, LinkTmp, Name, Phone ke Chatrooms/Update)
       const chatroomKeys = {
         'CtRealNm',
         'CtRealId',
+        'IsGrp',
+        'GrpId',
         'IsPin',
         'CtIsBlock',
         'TagsIds',
@@ -3855,8 +4925,25 @@ class ChatService {
       };
 
       for (final entry in contactData.entries) {
+        if (entry.key == 'CtId' ||
+            entry.key == 'CtTmp' ||
+            entry.key == 'LinkTmp') {
+          continue;
+        }
         if (chatroomKeys.contains(entry.key)) {
-          roomFields[entry.key] = entry.value;
+          if (entry.key == 'CtRealId') {
+            final parsedRealId = extractEntityId(entry.value);
+            if (parsedRealId != null && parsedRealId > 0) {
+              roomFields['CtRealId'] = parsedRealId;
+            }
+          } else if (entry.key == 'CtRealNm') {
+            final cleanName = entry.value?.toString().trim() ?? '';
+            if (!isBlankOrInvalidLabel(cleanName)) {
+              roomFields['CtRealNm'] = cleanName;
+            }
+          } else {
+            roomFields[entry.key] = entry.value;
+          }
         } else {
           contactFields[entry.key] = entry.value;
         }
@@ -3871,10 +4958,12 @@ class ChatService {
         // Kasus khusus untuk Nama Kontak: harus di-update di tabel Kontak utama juga
         // agar percakapan baru & percakapan lain dengan kontak yang sama ikut ter-update.
         if (entry.key == 'CtRealNm') {
-          final nameVal = entry.value;
-          contactFields['CtRealNm'] = nameVal;
-          contactFields['Nm'] = nameVal;
-          contactFields['Name'] = nameVal;
+          final rawVal = entry.value?.toString().trim() ?? '';
+          if (!isBlankOrInvalidLabel(rawVal)) {
+            contactFields['CtRealNm'] = rawVal;
+            contactFields['Nm'] = rawVal;
+            contactFields['Name'] = rawVal;
+          }
         }
       }
 
@@ -3904,37 +4993,42 @@ class ChatService {
       bool roomSuccess = true;
       bool contactSuccess = true;
 
+      // Clean room EntityId (strip composite tenantId_roomId prefix if present)
+      var cleanEntityIdStr = contactId.trim();
+      if (cleanEntityIdStr.contains('_')) {
+        cleanEntityIdStr = cleanEntityIdStr.split('_').last;
+      }
+      final dynamic resolvedRoomEntityId =
+          int.tryParse(cleanEntityIdStr) ?? cleanEntityIdStr;
+
       // 1) Update Chatrooms row if there are room-level fields
       if (roomFields.isNotEmpty) {
-        debugPrint('ChatService: updateContactInfo (Room) => $roomFields');
-        try {
-          final roomResponse = await _apiClient.post(
-            AppConfig.updateChatroomEndpoint,
-            data: {
-              "EntityId": int.tryParse(contactId) ?? contactId,
-              "Entity": roomFields,
-            },
-          );
-          debugPrint(
-            'ChatService: Room update statusCode=${roomResponse.statusCode}',
-          );
-          debugPrint('ChatService: Room update response=${roomResponse.data}');
-          if (roomResponse.statusCode == 200 ||
-              roomResponse.statusCode == 204) {
-            // Cek IsError tapi tetap anggap sukses jika hanya false positive
-            final respData = roomResponse.data;
-            if (respData is Map && respData['IsError'] == true) {
-              debugPrint(
-                'ChatService: Room update IsError=true, treating as success (NoBox API quirk)',
-              );
-            }
-            roomSuccess = true;
-          } else {
-            roomSuccess = false;
-          }
-        } on DioException catch (e) {
-          debugPrint('ChatService: Room update error: ${e.response?.data}');
-          roomSuccess = (e.response?.statusCode == 200);
+        debugPrint(
+          'ChatService: updateContactInfo (Room) => EntityId=$resolvedRoomEntityId, Entity=$roomFields',
+        );
+        roomSuccess = await _postSerenityUpdateWithRetry(
+          AppConfig.updateChatroomEndpoint,
+          resolvedRoomEntityId,
+          roomFields,
+          optionalFields: const ['IsGrp', 'GrpId'],
+        );
+
+        // Jika CtRealId disediakan, panggil juga ContactReal/Assign agar relasi resmi
+        // antara Room dan Contact tersinkronisasi di sistem Nobox AI.
+        final explicitCtRealId = roomFields['CtRealId']?.toString().trim();
+        if (explicitCtRealId != null &&
+            explicitCtRealId.isNotEmpty &&
+            explicitCtRealId != '0' &&
+            explicitCtRealId != 'null') {
+          try {
+            await _apiClient.post(
+              AppConfig.assignContactEndpoint,
+              data: {
+                "RoomId": resolvedRoomEntityId,
+                "ContactId": int.tryParse(explicitCtRealId) ?? explicitCtRealId,
+              },
+            );
+          } catch (_) {}
         }
       }
 
@@ -3949,15 +5043,55 @@ class ChatService {
           // First, get the CtRealId from DetailRoom since Contact/Update needs contact ID, not room ID
           final detailResponse = await _apiClient.post(
             AppConfig.detailRoomEndpoint,
-            data: {"EntityId": int.tryParse(contactId) ?? contactId},
+            data: {"EntityId": resolvedRoomEntityId},
           );
 
           String? ctRealId;
+          String? linkCtId = contactData['CtId']?.toString().trim();
+          String roomPhoneFallback =
+              (contactData['Phone'] ??
+                      contactData['Hp'] ??
+                      contactData['Mobile'] ??
+                      contactData['CtNo'] ??
+                      '')
+                  .toString()
+                  .trim();
+          if (linkCtId == '0' ||
+              linkCtId == 'null' ||
+              linkCtId?.isEmpty == true) {
+            linkCtId = null;
+          }
           if (detailResponse.statusCode == 200 && detailResponse.data != null) {
             final data = detailResponse.data;
             debugPrint(
               'ChatService: DetailRoom Data.Room keys: ${data['Data']?['Room']?.keys?.toList() ?? 'null'}',
             );
+
+            final rMap = data['Data']?['Room'];
+            if (rMap is Map && isBlankOrInvalidLabel(roomPhoneFallback)) {
+              final rawFallback =
+                  (rMap['CtIdExt'] ??
+                          rMap['ExtId'] ??
+                          rMap['CtNo'] ??
+                          rMap['CtTmp'] ??
+                          rMap['LinkTmp'] ??
+                          '')
+                      .toString()
+                      .trim();
+              if (!isBlankOrInvalidLabel(rawFallback)) {
+                roomPhoneFallback = rawFallback;
+              }
+            }
+
+            linkCtId ??=
+                (data['Data']?['Room']?['CtId'] ??
+                        data['Data']?['Contact']?['Id'])
+                    ?.toString();
+            if (linkCtId == '0' ||
+                linkCtId == 'null' ||
+                linkCtId?.isEmpty == true) {
+              linkCtId = null;
+            }
 
             ctRealId = roomFields['CtRealId']?.toString();
             if (ctRealId == null ||
@@ -4101,26 +5235,29 @@ class ChatService {
                       createResp.data?['id']?.toString();
                   if (newCtId != null && newCtId.isNotEmpty && newCtId != '0') {
                     debugPrint(
-                      'ChatService: ✅ Auto-registered contact for Nobox AI integration: ID=$newCtId',
+                      'ChatService: âœ… Auto-registered contact for Nobox AI integration: ID=$newCtId',
                     );
-                    // Tautkan CtRealId ke Chatroom agar Nobox AI mengenali relasi kontak
-                    await _apiClient.post(
-                      AppConfig.updateChatroomEndpoint,
-                      data: {
-                        "EntityId": int.tryParse(contactId) ?? contactId,
-                        "Entity": {
-                          "CtRealId": int.tryParse(newCtId) ?? newCtId,
+                    // Tautkan CtRealId & CtRealNm ke Chatroom agar Nobox AI mengenali relasi kontak
+                    final parsedNewCtId = int.tryParse(newCtId);
+                    if (parsedNewCtId != null && parsedNewCtId > 0) {
+                      await _postSerenityUpdateWithRetry(
+                        AppConfig.updateChatroomEndpoint,
+                        resolvedRoomEntityId,
+                        {
+                          "CtRealId": parsedNewCtId,
                           if (roomFields.containsKey('CtRealNm'))
                             "CtRealNm": roomFields['CtRealNm'],
                         },
-                      },
-                    );
+                        optionalFields: const [],
+                      );
+                    }
+                    ctRealId = newCtId;
                     // Coba assign contact jika endpoint tersedia
                     try {
                       await _apiClient.post(
                         AppConfig.assignContactEndpoint,
                         data: {
-                          "RoomId": int.tryParse(contactId) ?? contactId,
+                          "RoomId": resolvedRoomEntityId,
                           "ContactId": int.tryParse(newCtId) ?? newCtId,
                         },
                       );
@@ -4134,12 +5271,47 @@ class ChatService {
               );
             }
           }
+
+          // Sinkronisasi nama & CtRealId ke Chatlinkcontacts (Room.CtId) agar kolom Ct di Nobox AI tidak bernilai null/undefined
+          final rawLinkName =
+              (contactFields['Name'] ??
+                      contactFields['Nm'] ??
+                      contactFields['CtRealNm'] ??
+                      roomFields['CtRealNm'] ??
+                      roomFields['CtTmp'] ??
+                      '')
+                  .toString()
+                  .trim();
+          final linkDisplayName = resolveSafeDisplayLabel(
+            rawLinkName,
+            phone: !isBlankOrInvalidLabel(roomPhoneFallback)
+                ? roomPhoneFallback
+                : roomFields['LinkTmp']?.toString(),
+          );
+          if (linkCtId != null &&
+              linkCtId.isNotEmpty &&
+              linkCtId != '0' &&
+              linkCtId != ctRealId &&
+              linkDisplayName.isNotEmpty) {
+            await _postSerenityUpdateWithRetry(
+              'Services/Chat/Chatlinkcontacts/Update',
+              int.tryParse(linkCtId) ?? linkCtId,
+              {
+                'Name': linkDisplayName,
+                if (!isBlankOrInvalidLabel(roomPhoneFallback))
+                  'IdExt': roomPhoneFallback,
+                if (ctRealId != null && ctRealId.isNotEmpty && ctRealId != '0')
+                  'CtRealId': int.tryParse(ctRealId) ?? ctRealId,
+              },
+              optionalFields: const ['CtRealId', 'IdExt'],
+            );
+          }
         } catch (e) {
           debugPrint(
             'ChatService: Contact update process error (non-critical): $e',
           );
         }
-        // Data lokasi selalu dianggap sukses — tidak boleh memblokir save
+        // Data lokasi selalu dianggap sukses â€” tidak boleh memblokir save
         contactSuccess = true;
       }
 
@@ -4155,23 +5327,188 @@ class ChatService {
     }
   }
 
-  /// Sync room contact name to server
-  Future<void> syncChatroomContactName(String roomId, String name) async {
+  /// Delete a contact in Serenity (Services/Nobox/Contact/Delete)
+  Future<ApiResponse<bool>> deleteContact(String contactId) async {
     try {
+      var cleanId = contactId.trim();
+      if (cleanId.contains('_')) {
+        cleanId = cleanId.split('_').last;
+      }
+      final parsedId = extractEntityId(cleanId);
+      if (parsedId == null || parsedId <= 0) {
+        return ApiResponse.failure('Invalid contact ID for delete', 400);
+      }
+
+      final response = await _apiClient.post(
+        'Services/Nobox/Contact/Delete',
+        data: {'EntityId': parsedId},
+      );
+      if (response.statusCode == 200 || response.statusCode == 204) {
+        final data = response.data;
+        if (data is Map && data['Error'] != null && data['Error'] != 'null') {
+          final err = data['Error'];
+          final msg = err is Map ? err['Message']?.toString() : err.toString();
+          return ApiResponse.failure(msg ?? 'Failed to delete contact', 400);
+        }
+        return ApiResponse.success(true, response.statusCode!);
+      }
+      return ApiResponse.failure(
+        'Failed to delete contact (${response.statusCode})',
+        response.statusCode ?? 500,
+      );
+    } catch (e) {
+      return ApiResponse.failure(e.toString(), 500);
+    }
+  }
+
+  /// Helper untuk memanggil endpoint Serenity Update dengan retry otomatis
+  /// jika ada field read-only atau tidak dikenal pada schema tenant tertentu.
+  Future<bool> _postSerenityUpdateWithRetry(
+    String endpoint,
+    dynamic entityId,
+    Map<String, dynamic> fields, {
+    List<String> optionalFields = const [],
+  }) async {
+    final entity = Map<String, dynamic>.from(fields);
+    if (entity.isEmpty) return true;
+
+    final fieldRegex = RegExp(
+      r"(?:Could not find field|Field)\s+'([^']+)'",
+      caseSensitive: false,
+    );
+    final remainingOptional = List<String>.from(optionalFields);
+
+    for (int attempt = 0; attempt < 6 && entity.isNotEmpty; attempt++) {
+      try {
+        final response = await _apiClient.post(
+          endpoint,
+          data: {"EntityId": entityId, "Entity": entity},
+        );
+        debugPrint(
+          'ChatService: $endpoint (attempt ${attempt + 1}) status=${response.statusCode} response=${response.data}',
+        );
+        if (response.statusCode == 200 || response.statusCode == 204) {
+          final respData = response.data;
+          final bool hasErrorFlag =
+              respData is Map &&
+              (respData['IsError'] == true ||
+                  respData['isError'] == true ||
+                  (respData['Error'] != null &&
+                      respData['Error'].toString() != 'null'));
+          if (hasErrorFlag) {
+            final errMsg = respData['Error'] is Map
+                ? (respData['Error']['Message']?.toString() ??
+                      respData['Error'].toString())
+                : respData['Error'].toString();
+            final match = fieldRegex.firstMatch(errMsg);
+            if (match != null && match.groupCount >= 1) {
+              final badField = match.group(1);
+              if (badField != null && entity.containsKey(badField)) {
+                entity.remove(badField);
+                continue;
+              }
+            }
+            if (remainingOptional.isNotEmpty) {
+              bool removed = false;
+              while (remainingOptional.isNotEmpty) {
+                final opt = remainingOptional.removeAt(0);
+                if (entity.containsKey(opt)) {
+                  entity.remove(opt);
+                  removed = true;
+                  break;
+                }
+              }
+              if (removed && entity.isNotEmpty) continue;
+            }
+            return false;
+          }
+          return true;
+        }
+      } on DioException catch (e) {
+        final errData = e.response?.data;
+        final errMsg = errData is Map
+            ? (errData['Error'] is Map
+                  ? (errData['Error']['Message']?.toString() ??
+                        errData.toString())
+                  : errData.toString())
+            : (errData?.toString() ?? e.message ?? '');
+        debugPrint('ChatService: $endpoint DioException: $errMsg');
+        final match = fieldRegex.firstMatch(errMsg);
+        if (match != null && match.groupCount >= 1) {
+          final badField = match.group(1);
+          if (badField != null && entity.containsKey(badField)) {
+            entity.remove(badField);
+            continue;
+          }
+        }
+        if (remainingOptional.isNotEmpty) {
+          bool removed = false;
+          while (remainingOptional.isNotEmpty) {
+            final opt = remainingOptional.removeAt(0);
+            if (entity.containsKey(opt)) {
+              entity.remove(opt);
+              removed = true;
+              break;
+            }
+          }
+          if (removed && entity.isNotEmpty) continue;
+        }
+        return e.response?.statusCode == 200;
+      } catch (e) {
+        debugPrint('ChatService: $endpoint error: $e');
+        return false;
+      }
+    }
+    return false;
+  }
+
+  /// Sync room contact name to server.
+  /// Hanya mengirim CtRealNm dan CtRealId (jika valid) ke Chatrooms/Update.
+  /// Jangan pernah mengirim CtTmp, LinkTmp, Name, atau Phone ke endpoint ini.
+  Future<void> syncChatroomContactName(
+    String roomId,
+    String name, {
+    String? ctRealId,
+  }) async {
+    try {
+      final cleanName = name.trim();
+      if (cleanName.isEmpty || cleanName.toLowerCase() == 'null') return;
+
       final cleanRoomId =
           int.tryParse(roomId) ??
           int.tryParse(roomId.replaceAll(RegExp(r'[^0-9]'), '')) ??
           roomId;
-      await _apiClient.post(
+
+      final parsedCtRealId =
+          int.tryParse(ctRealId?.trim() ?? '') ?? extractEntityId(ctRealId);
+
+      await _postSerenityUpdateWithRetry(
         AppConfig.updateChatroomEndpoint,
-        data: {
-          "EntityId": cleanRoomId,
-          "Entity": {"CtRealNm": name},
+        cleanRoomId,
+        {
+          "CtRealNm": cleanName,
+          if (parsedCtRealId != null && parsedCtRealId > 0)
+            "CtRealId": parsedCtRealId,
         },
       );
     } catch (e) {
       debugPrint('ChatService: syncChatroomContactName error: $e');
     }
+  }
+
+  /// Bangun payload Entity untuk update/edit pesan sesuai kontrak backend NoBox AI (`InteractiveType: 99`).
+  static Map<String, dynamic> buildUpdateMessageEntity({
+    required String newText,
+    dynamic roomId,
+    String? idAlias,
+  }) {
+    return <String, dynamic>{
+      'Msg': newText,
+      'InteractiveType': 99,
+      'IsEdited': 1,
+      if (roomId != null) 'RoomId': roomId,
+      if (idAlias != null && idAlias.isNotEmpty) 'IdAlias': idAlias,
+    };
   }
 
   /// Update an existing chat message
@@ -4181,22 +5518,35 @@ class ChatService {
     String? roomId,
     String? idAlias,
   }) async {
-    final cleanId =
-        int.tryParse(messageId) ??
-        int.tryParse(messageId.replaceAll(RegExp(r'[^0-9]'), '')) ??
-        messageId;
-    final entity = <String, dynamic>{
-      'Msg': newText,
-      'IsEdited': 1,
-      if (roomId != null) 'RoomId': int.tryParse(roomId) ?? roomId,
-      if (idAlias != null && idAlias.isNotEmpty) 'IdAlias': idAlias,
-    };
+    final trimmedId = messageId.trim();
+    final idParts = trimmedId.split('_');
+    final dynamic cleanId =
+        int.tryParse(trimmedId) ??
+        (idParts.length > 1 ? int.tryParse(idParts.last) : null) ??
+        trimmedId;
+
+    dynamic cleanRoomId;
+    if (roomId != null && roomId.trim().isNotEmpty) {
+      final rTrim = roomId.trim();
+      final rParts = rTrim.split('_');
+      cleanRoomId =
+          int.tryParse(rTrim) ??
+          (rParts.length > 1 ? int.tryParse(rParts.last) : null) ??
+          rTrim;
+    }
+
+    final entity = buildUpdateMessageEntity(
+      newText: newText,
+      roomId: cleanRoomId,
+      idAlias: idAlias,
+    );
     final fieldRegex = RegExp(
-      r"Could not find field '([^']+)' on row of type",
+      r"(?:Could not find field|Field)\s+'([^']+)'",
       caseSensitive: false,
     );
+    final optionalDropOrder = ['IdAlias', 'RoomId', 'IsEdited'];
 
-    for (int attempt = 0; attempt < 5; attempt++) {
+    for (int attempt = 0; attempt < 6; attempt++) {
       try {
         final response = await _apiClient.post(
           'Services/Chat/ChatMessages/Update',
@@ -4222,6 +5572,16 @@ class ChatService {
                 continue;
               }
             }
+            bool dropped = false;
+            while (optionalDropOrder.isNotEmpty) {
+              final opt = optionalDropOrder.removeAt(0);
+              if (entity.containsKey(opt)) {
+                entity.remove(opt);
+                dropped = true;
+                break;
+              }
+            }
+            if (dropped) continue;
             return ApiResponse.failure(errMsg, 200);
           }
           return ApiResponse.success(true, response.statusCode!);
@@ -4247,6 +5607,16 @@ class ChatService {
             continue;
           }
         }
+        bool dropped = false;
+        while (optionalDropOrder.isNotEmpty) {
+          final opt = optionalDropOrder.removeAt(0);
+          if (entity.containsKey(opt)) {
+            entity.remove(opt);
+            dropped = true;
+            break;
+          }
+        }
+        if (dropped) continue;
         debugPrint('ChatService: updateMessage DioException: $e');
         return ApiResponse.failure(
           e.message ?? e.toString(),
@@ -4354,7 +5724,7 @@ class ChatService {
   ) async {
     try {
       debugPrint(
-        '🎙️ [Toggle AI] Updating MuteBot status for room $contactId to $isMuted',
+        'ðŸŽ™ï¸ [Toggle AI] Updating MuteBot status for room $contactId to $isMuted',
       );
 
       final requestData = {
@@ -4371,17 +5741,17 @@ class ChatService {
       final data = response.data;
       if (response.statusCode == 200 &&
           (data is Map && data['IsError'] != true)) {
-        debugPrint('✅ [Toggle AI] Successfully updated MuteBot status');
+        debugPrint('âœ… [Toggle AI] Successfully updated MuteBot status');
         return ApiResponse.success(true, 200);
       }
 
       final errorMsg = data is Map
           ? (data['ErrorMsg'] ?? data['Error'] ?? data.toString())
           : data.toString();
-      debugPrint('❌ [Toggle AI] API Error: $errorMsg');
+      debugPrint('âŒ [Toggle AI] API Error: $errorMsg');
       return ApiResponse.failure(errorMsg, response.statusCode!);
     } catch (e) {
-      debugPrint('❌ [Toggle AI] Exception: $e');
+      debugPrint('âŒ [Toggle AI] Exception: $e');
       return ApiResponse.failure(e.toString(), 500);
     }
   }
@@ -4393,7 +5763,7 @@ class ChatService {
   ) async {
     try {
       debugPrint(
-        '⚠️ [Toggle Need Reply] Updating NeedReply status for room $contactId to $needReply',
+        'âš ï¸ [Toggle Need Reply] Updating NeedReply status for room $contactId to $needReply',
       );
 
       final requestData = {
@@ -4411,7 +5781,7 @@ class ChatService {
       if (response.statusCode == 200 &&
           (data is Map && data['IsError'] != true)) {
         debugPrint(
-          '✅ [Toggle Need Reply] Successfully updated NeedReply status',
+          'âœ… [Toggle Need Reply] Successfully updated NeedReply status',
         );
         return ApiResponse.success(true, 200);
       }
@@ -4419,10 +5789,10 @@ class ChatService {
       final errorMsg = data is Map
           ? (data['ErrorMsg'] ?? data['Error'] ?? data.toString())
           : data.toString();
-      debugPrint('❌ [Toggle Need Reply] API Error: $errorMsg');
+      debugPrint('âŒ [Toggle Need Reply] API Error: $errorMsg');
       return ApiResponse.failure(errorMsg, response.statusCode!);
     } catch (e) {
-      debugPrint('❌ [Toggle Need Reply] Exception: $e');
+      debugPrint('âŒ [Toggle Need Reply] Exception: $e');
       return ApiResponse.failure(e.toString(), 500);
     }
   }
@@ -4612,7 +5982,7 @@ class ChatService {
           cleanContactId == '0' ||
           cleanContactId == 'null') {
         debugPrint(
-          '❌ [Resolve Chat] DIBATALKAN: ID "$contactId" tidak valid untuk MarkResolved.',
+          'âŒ [Resolve Chat] DIBATALKAN: ID "$contactId" tidak valid untuk MarkResolved.',
         );
         return ApiResponse.failure(
           'ID Obrolan tidak valid ($contactId). Harap muat ulang daftar obrolan.',
@@ -4621,7 +5991,7 @@ class ChatService {
       }
 
       debugPrint(
-        '✅ [Resolve Chat] Marking room $contactId (cleanId: $cleanContactId) as resolved by $userName (ID: $userId, accountId: $accountId)',
+        'âœ… [Resolve Chat] Marking room $contactId (cleanId: $cleanContactId) as resolved by $userName (ID: $userId, accountId: $accountId)',
       );
 
       final String cleanUserId = userId.toString().replaceAll(
@@ -4635,7 +6005,7 @@ class ChatService {
         'Entity': {'ReById': reByIdStr, 'ReByNm': userName},
       };
 
-      debugPrint('🔄 [Resolve Chat] Payload: ${jsonEncode(requestData)}');
+      debugPrint('ðŸ”„ [Resolve Chat] Payload: ${jsonEncode(requestData)}');
 
       final response = await _apiClient.post(
         AppConfig.resolveConversationEndpoint,
@@ -4660,20 +6030,20 @@ class ChatService {
         debugPrint('Universal resolve fallback update error: $e');
       }
 
-      debugPrint('🔄 [Resolve Chat] Response status: ${response.statusCode}');
-      debugPrint('🔄 [Resolve Chat] Response data: ${response.data}');
+      debugPrint('ðŸ”„ [Resolve Chat] Response status: ${response.statusCode}');
+      debugPrint('ðŸ”„ [Resolve Chat] Response data: ${response.data}');
 
       if (response.statusCode == 200 || response.statusCode == 204) {
         final isError = response.data is Map ? response.data['IsError'] : false;
         if (isError != true) {
-          debugPrint('✅ [Resolve Chat] Room marked as resolved successfully');
+          debugPrint('âœ… [Resolve Chat] Room marked as resolved successfully');
           return ApiResponse.success(true, response.statusCode!);
         }
         final errorMsg =
             response.data['ErrorMsg'] ??
             response.data['Error'] ??
             'Failed to mark resolved';
-        debugPrint('❌ [Resolve Chat] Error: $errorMsg');
+        debugPrint('âŒ [Resolve Chat] Error: $errorMsg');
         return ApiResponse.failure(errorMsg.toString(), response.statusCode!);
       }
 
@@ -4682,13 +6052,13 @@ class ChatService {
         response.statusCode ?? 500,
       );
     } on DioException catch (e) {
-      debugPrint('❌ [Resolve Chat] DioException: ${e.message}');
+      debugPrint('âŒ [Resolve Chat] DioException: ${e.message}');
       return ApiResponse.failure(
         e.message ?? 'Connection error',
         e.response?.statusCode ?? 500,
       );
     } catch (e) {
-      debugPrint('❌ [Resolve Chat] Exception: $e');
+      debugPrint('âŒ [Resolve Chat] Exception: $e');
       return ApiResponse.failure(e.toString(), 500);
     }
   }
@@ -4735,7 +6105,7 @@ class ChatService {
   }) async {
     try {
       debugPrint(
-        '📋 [Update FormTemplate] Assigning form template $formTemplateId to room $contactId',
+        'ðŸ“‹ [Update FormTemplate] Assigning form template $formTemplateId to room $contactId',
       );
 
       final entity = <String, dynamic>{'FormTemplateId': formTemplateId};
@@ -4757,7 +6127,7 @@ class ChatService {
       if (response.statusCode == 200 &&
           (data is Map && data['IsError'] != true)) {
         debugPrint(
-          '✅ [Update FormTemplate] Successfully assigned form template',
+          'âœ… [Update FormTemplate] Successfully assigned form template',
         );
         return ApiResponse.success(true, 200);
       }
@@ -4765,10 +6135,10 @@ class ChatService {
       final errorMsg = data is Map
           ? (data['ErrorMsg'] ?? data['Error'] ?? data.toString())
           : data.toString();
-      debugPrint('❌ [Update FormTemplate] API Error: $errorMsg');
+      debugPrint('âŒ [Update FormTemplate] API Error: $errorMsg');
       return ApiResponse.failure(errorMsg, response.statusCode!);
     } catch (e) {
-      debugPrint('❌ [Update FormTemplate] Exception: $e');
+      debugPrint('âŒ [Update FormTemplate] Exception: $e');
       return ApiResponse.failure(e.toString(), 500);
     }
   }
@@ -4776,7 +6146,7 @@ class ChatService {
   /// Fetch list of Form Templates from API
   Future<ApiResponse<List<Map<String, dynamic>>>> getFormTemplates() async {
     try {
-      debugPrint('📋 [Get FormTemplates] Loading form templates...');
+      debugPrint('ðŸ“‹ [Get FormTemplates] Loading form templates...');
       final response = await _apiClient.post(
         AppConfig.formTemplateListEndpoint,
         data: {'Take': 100, 'Skip': 0},
@@ -4800,7 +6170,7 @@ class ChatService {
         }
 
         debugPrint(
-          '✅ [Get FormTemplates] Loaded ${dataList.length} form templates',
+          'âœ… [Get FormTemplates] Loaded ${dataList.length} form templates',
         );
         final templates = dataList.whereType<Map<String, dynamic>>().toList();
         return ApiResponse.success(templates, response.statusCode!);
@@ -4810,7 +6180,7 @@ class ChatService {
         response.statusCode!,
       );
     } catch (e) {
-      debugPrint('❌ [Get FormTemplates] Error: $e');
+      debugPrint('âŒ [Get FormTemplates] Error: $e');
       return ApiResponse.failure(e.toString(), 500);
     }
   }
@@ -4818,7 +6188,7 @@ class ChatService {
   /// Fetch list of Form Results from API
   Future<ApiResponse<List<Map<String, dynamic>>>> getFormResults() async {
     try {
-      debugPrint('📋 [Get FormResults] Loading form results...');
+      debugPrint('ðŸ“‹ [Get FormResults] Loading form results...');
       final response = await _apiClient.post(
         AppConfig.formResultsListEndpoint,
         data: {'Take': 100, 'Skip': 0},
@@ -4842,7 +6212,7 @@ class ChatService {
         }
 
         debugPrint(
-          '✅ [Get FormResults] Loaded ${dataList.length} form results',
+          'âœ… [Get FormResults] Loaded ${dataList.length} form results',
         );
         final results = dataList.whereType<Map<String, dynamic>>().toList();
         return ApiResponse.success(results, response.statusCode!);
@@ -4852,7 +6222,7 @@ class ChatService {
         response.statusCode!,
       );
     } catch (e) {
-      debugPrint('❌ [Get FormResults] Error: $e');
+      debugPrint('âŒ [Get FormResults] Error: $e');
       return ApiResponse.failure(e.toString(), 500);
     }
   }
@@ -5007,7 +6377,7 @@ class ChatService {
 
         if (newId.isNotEmpty) {
           debugPrint(
-            '✅ Funnel "$trimmedName" berhasil dibuat di Web NoBox dengan EntityId: $newId',
+            'âœ… Funnel "$trimmedName" berhasil dibuat di Web NoBox dengan EntityId: $newId',
           );
           return ApiResponse.success({'id': newId, 'name': trimmedName}, 200);
         }
@@ -5088,25 +6458,76 @@ class ChatService {
     }
   }
 
-  // ─── PIN AND ARCHIVE ───
+  // â”€â”€â”€ PIN AND ARCHIVE â”€â”€â”€
 
   Future<ApiResponse<bool>> togglePinRoom(String roomId, bool isPinned) async {
     try {
+      final isUuid = int.tryParse(roomId) == null;
+      final dynamic parsedEntityId = isUuid
+          ? roomId
+          : (int.tryParse(roomId) ?? roomId);
+
+      // Fetch current Room Detail to prevent server rejecting partial update
+      // or overwriting existing room fields (same pattern as updateTags/updateFunnel).
+      final Map<String, dynamic> entityToUpdate = {'IsPin': isPinned ? 2 : 1};
+      try {
+        final detailRes = await getDetailRoom(roomId);
+        if (!detailRes.isError && detailRes.data != null) {
+          final raw = detailRes.data!;
+          final roomData = raw['Data'] ?? raw;
+          if (roomData is Map && roomData['Room'] is Map) {
+            final fullRoomEntity = Map<String, dynamic>.from(
+              roomData['Room'] as Map,
+            );
+            const keysToPreserve = [
+              'AssigneeId',
+              'Status',
+              'ChId',
+              'AccId',
+              'AgentId',
+              'TagsIds',
+              'IsBlock',
+              'FnId',
+              'CampaignId',
+              'DealId',
+            ];
+            for (final key in keysToPreserve) {
+              if (fullRoomEntity.containsKey(key)) {
+                entityToUpdate[key] = fullRoomEntity[key];
+              }
+            }
+          }
+        }
+      } catch (e) {
+        debugPrint('ðŸ“Œ [TogglePin] DetailRoom fetch failed: $e');
+      }
+
+      entityToUpdate['IsPin'] = isPinned ? 2 : 1;
+
       final response = await _apiClient.post(
         AppConfig.updateChatroomEndpoint,
-        data: {
-          'EntityId': roomId,
-          'Entity': {'IsPin': isPinned ? 2 : 1},
-        },
+        data: {'EntityId': parsedEntityId, 'Entity': entityToUpdate},
       );
 
-      if (response.statusCode == 200 || response.statusCode == 204) {
+      debugPrint(
+        'ðŸ“Œ [TogglePin] roomId=$roomId isPinned=$isPinned status=${response.statusCode} data=${response.data}',
+      );
+
+      final data = response.data;
+      if ((response.statusCode == 200 || response.statusCode == 204) &&
+          (data is! Map ||
+              (data['IsError'] != true && data['Error'] == null))) {
         return ApiResponse.success(true, response.statusCode!);
       }
-      return ApiResponse.failure(
-        'Gagal memperbarui pin',
-        response.statusCode ?? 500,
-      );
+      final errorMsg = data is Map
+          ? (data['ErrorMsg'] ??
+                    (data['Error'] is Map
+                        ? data['Error']['Message']
+                        : data['Error']) ??
+                    'Gagal memperbarui pin')
+                .toString()
+          : 'Gagal memperbarui pin';
+      return ApiResponse.failure(errorMsg, response.statusCode ?? 500);
     } on DioException catch (e) {
       return ApiResponse.failure(
         e.message ?? 'Connection error',
@@ -5129,7 +6550,7 @@ class ChatService {
 
   Future<ApiResponse<bool>> moveToArchive(String roomId) async {
     try {
-      debugPrint('📦 ChatService: Moving room $roomId to archive');
+      debugPrint('ðŸ“¦ ChatService: Moving room $roomId to archive');
       final cleanRoomId = roomId.replaceAll(RegExp(r'[^0-9]'), '');
       final parsedId =
           int.tryParse(cleanRoomId) ?? int.tryParse(roomId) ?? roomId;
@@ -5149,17 +6570,17 @@ class ChatService {
       final errorMsg = data is Map
           ? (data['ErrorMsg'] ?? data['Error'] ?? data.toString())
           : data.toString();
-      debugPrint('❌ ChatService: Error moving to archive: $errorMsg');
+      debugPrint('âŒ ChatService: Error moving to archive: $errorMsg');
       return ApiResponse.failure(errorMsg, response.statusCode!);
     } catch (e) {
-      debugPrint('❌ ChatService: Exception moving to archive: $e');
+      debugPrint('âŒ ChatService: Exception moving to archive: $e');
       return ApiResponse.failure(e.toString(), 500);
     }
   }
 
   Future<ApiResponse<bool>> restoreArchived(String roomId) async {
     try {
-      debugPrint('📦 ChatService: Restoring room $roomId from archive');
+      debugPrint('ðŸ“¦ ChatService: Restoring room $roomId from archive');
       final cleanRoomId = roomId.replaceAll(RegExp(r'[^0-9]'), '');
       final parsedId =
           int.tryParse(cleanRoomId) ?? int.tryParse(roomId) ?? roomId;
@@ -5179,10 +6600,10 @@ class ChatService {
       final errorMsg = data is Map
           ? (data['ErrorMsg'] ?? data['Error'] ?? data.toString())
           : data.toString();
-      debugPrint('❌ ChatService: Error restoring from archive: $errorMsg');
+      debugPrint('âŒ ChatService: Error restoring from archive: $errorMsg');
       return ApiResponse.failure(errorMsg, response.statusCode!);
     } catch (e) {
-      debugPrint('❌ ChatService: Exception restoring from archive: $e');
+      debugPrint('âŒ ChatService: Exception restoring from archive: $e');
       return ApiResponse.failure(e.toString(), 500);
     }
   }
@@ -5228,7 +6649,9 @@ class ChatService {
             final errorMsg =
                 rawData['Error']?.toString() ??
                 'Server error fetching templates';
-            debugPrint('❌ ChatService: Error fetching Quick Reply: $errorMsg');
+            debugPrint(
+              'âŒ ChatService: Error fetching Quick Reply: $errorMsg',
+            );
             return ApiResponse.failure(errorMsg, 200);
           }
 
@@ -5238,7 +6661,7 @@ class ChatService {
                 .map((json) => QuickReplyTemplate.fromJson(json))
                 .toList();
             debugPrint(
-              '✅ ChatService: Fetched ${templates.length} templates successfully.',
+              'âœ… ChatService: Fetched ${templates.length} templates successfully.',
             );
             return ApiResponse.success(templates, 200);
           }
@@ -5252,14 +6675,14 @@ class ChatService {
       }
     } on DioException catch (e) {
       debugPrint(
-        '❌ ChatService: DioException fetching templates: ${e.message}',
+        'âŒ ChatService: DioException fetching templates: ${e.message}',
       );
       return ApiResponse.failure(
         e.message ?? 'Connection error',
         e.response?.statusCode ?? 500,
       );
     } catch (e) {
-      debugPrint('❌ ChatService: Exception fetching templates: $e');
+      debugPrint('âŒ ChatService: Exception fetching templates: $e');
       return ApiResponse.failure(e.toString(), 500);
     }
   }

@@ -8,6 +8,8 @@ import 'package:provider/provider.dart';
 import '../../../core/providers/auth_provider.dart';
 import '../../../core/providers/theme_provider.dart';
 import '../../../core/providers/chat_settings_provider.dart';
+import '../../../core/providers/locale_provider.dart';
+import '../../widgets/language_selection_dialog.dart';
 import '../../../core/app_config.dart';
 import '../../../core/services/api_client.dart';
 import '../../../core/utils/date_time_helper.dart';
@@ -1057,6 +1059,46 @@ class _UserProfilePageState extends State<UserProfilePage> {
                       displayName,
                       mobilePhone,
                       timezone,
+                    ),
+
+                    const SizedBox(height: 24),
+                    _buildSectionHeader(
+                      context.tr('language'),
+                      textColor,
+                      dividerColor,
+                    ),
+                    Container(
+                      decoration: BoxDecoration(
+                        color: cardColor,
+                        borderRadius: BorderRadius.circular(12),
+                        border: Border.all(color: dividerColor),
+                      ),
+                      child: Consumer<LocaleProvider>(
+                        builder: (context, localeProvider, _) {
+                          return ListTile(
+                            leading: Icon(
+                              Icons.language_rounded,
+                              color: Colors.blue.shade400,
+                            ),
+                            title: Text(
+                              context.tr('language'),
+                              style: TextStyle(
+                                fontWeight: FontWeight.w600,
+                                color: textColor,
+                              ),
+                            ),
+                            subtitle: Text(
+                              localeProvider.nativeLanguageName,
+                              style: TextStyle(color: labelColor),
+                            ),
+                            trailing: Icon(
+                              Icons.chevron_right_rounded,
+                              color: labelColor,
+                            ),
+                            onTap: () => LanguageSelectionDialog.show(context),
+                          );
+                        },
+                      ),
                     ),
 
                     const SizedBox(height: 24),

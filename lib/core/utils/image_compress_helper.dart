@@ -69,4 +69,52 @@ class ImageCompressHelper {
     );
     return result.path;
   }
+
+  /// Mengompres [sourceFile] ke format JPEG terkompres (digunakan untuk channel
+  /// seperti Telegram yang memperlakukan file .webp sebagai stiker).
+  static Future<File> compressToJpeg(
+    File sourceFile, {
+    int quality = 75,
+    int maxWidth = 1280,
+    int maxHeight = 1280,
+  }) async {
+    try {
+      if (!await sourceFile.exists()) {
+        return sourceFile;
+      }
+
+      final tempDir = await getTemporaryDirectory();
+      final timestamp = DateTime.now().millisecondsSinceEpoch;
+      final targetPath = '${tempDir.path}/photo_$timestamp.jpg';
+
+      final XFile? compressed = await FlutterImageCompress.compressAndGetFile(
+        sourceFile.absolute.path,
+        targetPath,
+        format: CompressFormat.jpeg,
+        quality: quality,
+        minWidth: maxWidth,
+        minHeight: maxHeight,
+        keepExif: false,
+      );
+
+      if (compressed != null) {
+        final compressedFile = File(compressed.path);
+        if (await compressedFile.exists() &&
+            await compressedFile.length() > 0) {
+          final originalSize = await sourceFile.length();
+          final compressedSize = await compressedFile.length();
+          debugPrint(
+            'ImageCompressHelper: Compressed ${(originalSize / 1024).toStringAsFixed(1)}KB -> ${(compressedSize / 1024).toStringAsFixed(1)}KB (JPEG)',
+          );
+          return compressedFile;
+        }
+      }
+    } catch (e) {
+      debugPrint(
+        'ImageCompressHelper: JPEG compression failed, using original file: $e',
+      );
+    }
+
+    return sourceFile;
+  }
 }

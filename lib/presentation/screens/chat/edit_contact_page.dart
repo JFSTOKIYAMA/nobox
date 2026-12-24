@@ -75,7 +75,8 @@ class _EditContactPageState extends State<EditContactPage> {
     super.initState();
     _filteredCategories = _categories;
     final chatProvider = Provider.of<ChatProvider>(context, listen: false);
-    _currentAvatarUrl = chatProvider.getSavedAvatarUrl(widget.chat) ?? widget.chat.avatarUrl;
+    _currentAvatarUrl =
+        chatProvider.getSavedAvatarUrl(widget.chat) ?? widget.chat.avatarUrl;
     final savedName = chatProvider.getSavedContactName(widget.chat);
     _nameController = TextEditingController(
       text: savedName ?? widget.chat.sender,
@@ -335,7 +336,6 @@ class _EditContactPageState extends State<EditContactPage> {
             contact is Map ? contact['AvatarUrl']?.toString() : null,
             contact is Map ? contact['avatar_url']?.toString() : null,
             contact is Map ? contact['Picture']?.toString() : null,
-            contact is Map ? contact['UserImage']?.toString() : null,
             room is Map ? room['CtImg']?.toString() : null,
             room is Map ? room['Photo']?.toString() : null,
             room is Map ? room['photo']?.toString() : null,
@@ -355,19 +355,23 @@ class _EditContactPageState extends State<EditContactPage> {
                 ? data['Data']['ContactLink']['CtImg']?.toString()
                 : null,
           ];
-          final photoFinal = photoCandidates.firstWhere(
-                (v) =>
-                    v != null &&
-                    v.trim().isNotEmpty &&
-                    v.trim().toLowerCase() != 'null',
-                orElse: () => null,
-              )?.trim() ??
+          final photoFinal =
+              photoCandidates
+                  .firstWhere(
+                    (v) =>
+                        v != null &&
+                        v.trim().isNotEmpty &&
+                        v.trim().toLowerCase() != 'null',
+                    orElse: () => null,
+                  )
+                  ?.trim() ??
               '';
           if (photoFinal.isNotEmpty) {
             final cp = Provider.of<ChatProvider>(context, listen: false);
             if (!cp.isAvatarRecentlyEdited(widget.chat)) {
-              final formattedPhoto =
-                  AuthenticatedAvatar.formatAvatarUrl(photoFinal);
+              final formattedPhoto = AuthenticatedAvatar.formatAvatarUrl(
+                photoFinal,
+              );
               if (formattedPhoto.isNotEmpty) {
                 _currentAvatarUrl = formattedPhoto;
               }
@@ -576,7 +580,10 @@ class _EditContactPageState extends State<EditContactPage> {
                       duration: Duration(seconds: 2),
                     ),
                   );
-                  Navigator.pop(context, true); // kembali ke ContactInfoPage seketika
+                  Navigator.pop(
+                    context,
+                    true,
+                  ); // kembali ke ContactInfoPage seketika
                 }
 
                 // 4. SINKRONISASI SERVER DI BACKGROUND TANPA MENAHAN PENGGUNA
@@ -636,7 +643,9 @@ class _EditContactPageState extends State<EditContactPage> {
                                     ? CircleAvatar(
                                         radius: 48,
                                         backgroundColor: Colors.blue.shade400,
-                                        backgroundImage: FileImage(_profileImage!),
+                                        backgroundImage: FileImage(
+                                          _profileImage!,
+                                        ),
                                       )
                                     : AuthenticatedAvatar(
                                         imageUrl: _currentAvatarUrl,
@@ -1420,10 +1429,8 @@ class _EditContactPageState extends State<EditContactPage> {
     // Tampil ke atas untuk Country, State, dan City agar nyaman dan tidak menutupi input di bawahnya.
     // Jika ruang di atas sangat sempit (< 150px) dan ruang di bawah lebih lega, baru tampil ke bawah.
     final bool showAbove = spaceAbove >= 150 || spaceAbove >= spaceBelow;
-    final double dynamicMaxHeight = (showAbove
-            ? (spaceAbove - 80)
-            : (spaceBelow - 80))
-        .clamp(140.0, 320.0);
+    final double dynamicMaxHeight =
+        (showAbove ? (spaceAbove - 80) : (spaceBelow - 80)).clamp(140.0, 320.0);
 
     _locationSearchController.clear();
     List<T> filteredItems = List.from(items);

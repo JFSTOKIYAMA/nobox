@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../../../core/model/message.dart';
+import '../../../core/model/conversation.dart';
 import '../../../core/providers/chat_provider.dart';
 import '../../../core/services/signalr_service.dart';
 import 'edit_contact_page.dart';
@@ -50,6 +51,9 @@ class _ContactInfoPageState extends State<ContactInfoPage> {
   late String _currentPipeline;
   late String _currentStage;
   late String _currentDeal;
+  String _currentPipelineId = '';
+  String _currentStageId = '';
+  String _currentDealId = '';
   late String _currentFormTemplate;
   late String _currentFormResult;
   String _agentEmail = '';
@@ -77,7 +81,10 @@ class _ContactInfoPageState extends State<ContactInfoPage> {
   @override
   void initState() {
     super.initState();
-    _needReply = widget.chat.needReply;
+    _needReply = Provider.of<ChatProvider>(
+      context,
+      listen: false,
+    ).needReplyEnabled;
     _muteAIAgent = widget.chat.muteAiAgent;
     _isBlocked = Provider.of<ChatProvider>(
       context,
@@ -89,7 +96,7 @@ class _ContactInfoPageState extends State<ContactInfoPage> {
     _currentNotes = widget.chat.notes;
     if (_currentNotes.isNotEmpty) {
       _currentNotesList = [
-        {'Cnt': _currentNotes, 'Content': _currentNotes, 'Id': ''}
+        {'Cnt': _currentNotes, 'Content': _currentNotes, 'Id': ''},
       ];
     }
     // For now these are just local state, easily migratable to ChatModel if needed
@@ -105,21 +112,19 @@ class _ContactInfoPageState extends State<ContactInfoPage> {
           listen: false,
         ).getSavedAgentName(widget.chat.id) ??
         widget.chat.agentName;
-    final cp = Provider.of<ChatProvider>(
-      context,
-      listen: false,
-    );
-    _currentAvatarUrl = cp.getSavedAvatarUrl(widget.chat) ?? widget.chat.avatarUrl;
+    final cp = Provider.of<ChatProvider>(context, listen: false);
+    _currentAvatarUrl =
+        cp.getSavedAvatarUrl(widget.chat) ?? widget.chat.avatarUrl;
     _currentContactName =
-        cp.getSavedContactName(widget.chat) ??
-        widget.chat.sender;
+        cp.getSavedContactName(widget.chat) ?? widget.chat.sender;
     _currentIdExt = cp.resolveEffectiveContactIdExt(widget.chat);
 
     // Prioritaskan notes list dari cache ChatProvider jika ada
     final savedNotesList = cp.getSavedContactNotesList(widget.chat.id);
     if (savedNotesList != null && savedNotesList.isNotEmpty) {
       _currentNotesList = List.from(savedNotesList);
-      _currentNotes = _currentNotesList.last['Cnt']?.toString() ??
+      _currentNotes =
+          _currentNotesList.last['Cnt']?.toString() ??
           _currentNotesList.last['Content']?.toString() ??
           _currentNotes;
     }
@@ -150,7 +155,28 @@ class _ContactInfoPageState extends State<ContactInfoPage> {
       if (roomId == widget.chat.id ||
           roomId == widget.chat.contactId ||
           roomId == widget.chat.ctRealId) {
-        final rawTags = roomData['TagsIds'] ?? roomData['tags_ids'] ?? roomData['tagsIds'];
+        final serverNeedReply = extractNeedReplyFlag(roomData);
+        if (serverNeedReply != null && mounted) {
+          final chatProvider = Provider.of<ChatProvider>(
+            context,
+            listen: false,
+          );
+          setState(() {
+            _needReply = chatProvider.needReplyEnabled;
+          });
+        }
+        final dynamic rawMuteBot =
+            roomData['IsMuteBot'] ??
+            roomData['isMuteBot'] ??
+            roomData['is_mute_bot'] ??
+            roomData['MuteBot'];
+        if (rawMuteBot != null && mounted) {
+          setState(() {
+            _muteAIAgent = parseFlagValue(rawMuteBot);
+          });
+        }
+        final rawTags =
+            roomData['TagsIds'] ?? roomData['tags_ids'] ?? roomData['tagsIds'];
         if (rawTags != null) {
           final idList = rawTags
               .toString()
@@ -161,9 +187,11 @@ class _ContactInfoPageState extends State<ContactInfoPage> {
               .where((e) => e.isNotEmpty && e != 'null' && e != '0')
               .toSet();
           final resolved = _availableTagsFromServer
-              .where((t) =>
-                  idList.contains(t['Id']?.toString()) ||
-                  idList.contains(t['id']?.toString()))
+              .where(
+                (t) =>
+                    idList.contains(t['Id']?.toString()) ||
+                    idList.contains(t['id']?.toString()),
+              )
               .map((t) => t['Name']?.toString() ?? t['Nm']?.toString() ?? '')
               .where((n) => n.isNotEmpty)
               .toList();
@@ -181,6 +209,17 @@ class _ContactInfoPageState extends State<ContactInfoPage> {
               }
             });
           }
+        }
+        final hasDealUpdate =
+            roomData.containsKey('DealId') ||
+            roomData.containsKey('deal_id') ||
+            roomData.containsKey('Deal') ||
+            roomData.containsKey('DealNm') ||
+            roomData.containsKey('DealName') ||
+            roomData.containsKey('StageId') ||
+            roomData.containsKey('PipelineId');
+        if (hasDealUpdate) {
+          unawaited(_loadDetailRoom());
         }
       }
     });
@@ -268,7 +307,9 @@ class _ContactInfoPageState extends State<ContactInfoPage> {
 
       // Pull variables outside so they are accessible across multiple setState blocks
       final room = roomData is Map ? (roomData['Room'] ?? {}) : {};
-      final contactReal = roomData is Map ? (roomData['ContactReal'] ?? {}) : {};
+      final contactReal = roomData is Map
+          ? (roomData['ContactReal'] ?? {})
+          : {};
       final contactLink = roomData is Map ? (roomData['Contact'] ?? {}) : {};
 
       // Ekstrak IDEXT murni dari data Link (bukan Contact)
@@ -327,18 +368,28 @@ class _ContactInfoPageState extends State<ContactInfoPage> {
               _currentNotes;
         } else if (notesData is String && notesData.isNotEmpty) {
           _currentNotes = notesData;
-          _currentNotesList = [{'Cnt': notesData, 'Content': notesData, 'Id': ''}];
+          _currentNotesList = [
+            {'Cnt': notesData, 'Content': notesData, 'Id': ''},
+          ];
         } else if (_currentNotesList.isEmpty) {
           try {
             SharedPreferences.getInstance().then((prefs) {
-              final savedNotesListJson = prefs.getString('saved_contact_notes_list_${widget.chat.id}');
+              final savedNotesListJson = prefs.getString(
+                chatProvider.tenantScopedKey(
+                  'saved_contact_notes_list_${widget.chat.id}',
+                ),
+              );
               if (savedNotesListJson != null && savedNotesListJson.isNotEmpty) {
                 final list = List<dynamic>.from(jsonDecode(savedNotesListJson));
                 if (list.isNotEmpty && mounted) {
                   setState(() {
-                    _currentNotesList = list.map((item) => Map<String, dynamic>.from(item as Map)).toList();
-                    _currentNotes = _currentNotesList.last['Cnt']?.toString() ??
-                        _currentNotesList.last['Content']?.toString() ?? '';
+                    _currentNotesList = list
+                        .map((item) => Map<String, dynamic>.from(item as Map))
+                        .toList();
+                    _currentNotes =
+                        _currentNotesList.last['Cnt']?.toString() ??
+                        _currentNotesList.last['Content']?.toString() ??
+                        '';
                   });
                 }
               }
@@ -367,39 +418,78 @@ class _ContactInfoPageState extends State<ContactInfoPage> {
                   (contactNode is Map ? contactNode['Deal'] : null))
             : null;
 
-        if (dealData is Map) {
+        final rawDealId =
+            (room['DealId'] ??
+                    (contactNode is Map ? contactNode['DealId'] : null) ??
+                    (dealData is Map ? dealData['Id'] : null))
+                ?.toString()
+                .trim() ??
+            '';
+        final hasValidDealId =
+            rawDealId.isNotEmpty && rawDealId != '0' && rawDealId != 'null';
+
+        if (dealData is Map && dealData.isNotEmpty) {
+          _currentDealId =
+              dealData['Id']?.toString().trim() ??
+              (hasValidDealId ? rawDealId : '');
           _currentDeal =
-              dealData['Name']?.toString() ??
-              dealData['Nm']?.toString() ??
-              _currentDeal;
-          final pipelineData =
+              _extractItemName(Map<String, dynamic>.from(dealData));
+          _currentPipelineId =
+              _extractPipelineId(Map<String, dynamic>.from(dealData));
+          _currentStageId =
+              _extractStageId(Map<String, dynamic>.from(dealData));
+          _currentPipeline =
               dealData['Pipeline']?.toString() ??
               dealData['PipelineName']?.toString() ??
+              dealData['PipelineNm']?.toString() ??
               '';
-          if (pipelineData.isNotEmpty) _currentPipeline = pipelineData;
-          final stageData =
+          _currentStage =
               dealData['Stage']?.toString() ??
               dealData['StageName']?.toString() ??
+              dealData['StageNm']?.toString() ??
               '';
-          if (stageData.isNotEmpty) _currentStage = stageData;
         } else {
           final roomDeal =
               room['Deal']?.toString() ??
+              room['DealNm']?.toString() ??
+              room['DealName']?.toString() ??
               (contactNode is Map ? contactNode['Deal']?.toString() : null) ??
               '';
-          if (roomDeal.isNotEmpty) _currentDeal = roomDeal;
           final roomPipeline =
               room['Pipeline']?.toString() ??
+              room['PipelineName']?.toString() ??
               (contactNode is Map
                   ? contactNode['Pipeline']?.toString()
                   : null) ??
               '';
-          if (roomPipeline.isNotEmpty) _currentPipeline = roomPipeline;
           final roomStage =
               room['Stage']?.toString() ??
+              room['StageName']?.toString() ??
               (contactNode is Map ? contactNode['Stage']?.toString() : null) ??
               '';
-          if (roomStage.isNotEmpty) _currentStage = roomStage;
+
+          if (!hasValidDealId &&
+              (roomDeal.isEmpty || roomDeal == 'null') &&
+              (roomPipeline.isEmpty || roomPipeline == 'null') &&
+              (roomStage.isEmpty || roomStage == 'null')) {
+            _currentDealId = '';
+            _currentPipelineId = '';
+            _currentStageId = '';
+            _currentDeal = '';
+            _currentPipeline = '';
+            _currentStage = '';
+          } else {
+            _currentDealId = hasValidDealId ? rawDealId : '';
+            if (roomDeal.isNotEmpty && roomDeal != 'null') {
+              _currentDeal = roomDeal;
+            }
+            if (roomPipeline.isNotEmpty && roomPipeline != 'null') {
+              _currentPipeline = roomPipeline;
+            }
+            if (roomStage.isNotEmpty && roomStage != 'null') {
+              _currentStage = roomStage;
+            }
+          }
         }
 
         // Form Template
@@ -475,30 +565,81 @@ class _ContactInfoPageState extends State<ContactInfoPage> {
           ? (roomData['ContactReal'] ?? roomData['Contact'])
           : null;
       final dealIdStr =
-          room['DealId']?.toString() ??
-          (contactNode2 is Map ? contactNode2['DealId']?.toString() : null) ??
+          (room['DealId'] ??
+                  (contactNode2 is Map ? contactNode2['DealId'] : null))
+              ?.toString()
+              .trim() ??
           '';
 
-      if (dealIdStr.isNotEmpty && _currentDeal.isEmpty) {
+      if (dealIdStr.isNotEmpty &&
+          dealIdStr != '0' &&
+          dealIdStr != 'null' &&
+          (_currentDeal.isEmpty ||
+              _currentPipeline.isEmpty ||
+              _currentStage.isEmpty)) {
         try {
-          final dealsResp = await chatProvider.getDealsResponse();
+          final results = await Future.wait([
+            chatProvider.getDealsResponse(),
+            chatProvider.getPipelinesResponse(),
+            chatProvider.getStagesResponse(),
+          ]);
+          final dealsResp = results[0];
+          final pipesResp = results[1];
+          final stagesResp = results[2];
+
           if (!dealsResp.isError && dealsResp.data != null) {
             for (final d in dealsResp.data!) {
               if (d['Id']?.toString() == dealIdStr) {
-                if (mounted)
+                final resolvedDealName = _extractItemName(d);
+                final pipeId = _extractPipelineId(d);
+                final stgId = _extractStageId(d);
+                String resolvedPipeName = _currentPipeline;
+                String resolvedStageName = _currentStage;
+
+                if (pipeId.isNotEmpty &&
+                    !pipesResp.isError &&
+                    pipesResp.data != null) {
+                  final p = pipesResp.data!.firstWhere(
+                    (e) => e['Id']?.toString() == pipeId,
+                    orElse: () => {},
+                  );
+                  if (p.isNotEmpty) resolvedPipeName = _extractItemName(p);
+                }
+                if (stgId.isNotEmpty &&
+                    !stagesResp.isError &&
+                    stagesResp.data != null) {
+                  final s = stagesResp.data!.firstWhere(
+                    (e) => e['Id']?.toString() == stgId,
+                    orElse: () => {},
+                  );
+                  if (s.isNotEmpty) resolvedStageName = _extractItemName(s);
+                }
+
+                if (mounted) {
                   setState(() {
-                    _currentDeal =
-                        d['Name']?.toString() ??
-                        d['Nm']?.toString() ??
-                        d['Title']?.toString() ??
-                        dealIdStr;
+                    _currentDealId = dealIdStr;
+                    if (_currentDeal.isEmpty) {
+                      _currentDeal = resolvedDealName.isNotEmpty
+                          ? resolvedDealName
+                          : dealIdStr;
+                    }
+                    if (pipeId.isNotEmpty) _currentPipelineId = pipeId;
+                    if (stgId.isNotEmpty) _currentStageId = stgId;
+                    if (_currentPipeline.isEmpty &&
+                        resolvedPipeName.isNotEmpty) {
+                      _currentPipeline = resolvedPipeName;
+                    }
+                    if (_currentStage.isEmpty && resolvedStageName.isNotEmpty) {
+                      _currentStage = resolvedStageName;
+                    }
                   });
+                }
                 break;
               }
             }
           }
         } catch (e) {
-          debugPrint('Failed to fetch deal name: $e');
+          debugPrint('Failed to fetch deal details: $e');
         }
       }
 
@@ -577,8 +718,10 @@ class _ContactInfoPageState extends State<ContactInfoPage> {
             final idCopy = assignedIds.toList();
             WidgetsBinding.instance.addPostFrameCallback((_) {
               if (!mounted) return;
-              Provider.of<ChatProvider>(context, listen: false)
-                  .updateLocalContactTags(widget.chat.id, idCopy, resolvedCopy);
+              Provider.of<ChatProvider>(
+                context,
+                listen: false,
+              ).updateLocalContactTags(widget.chat.id, idCopy, resolvedCopy);
             });
           }
           final knownIds = _availableTagsFromServer
@@ -619,7 +762,9 @@ class _ContactInfoPageState extends State<ContactInfoPage> {
           try {
             SharedPreferences.getInstance().then((prefs) {
               final savedTagsJson = prefs.getString(
-                'saved_contact_tags_${widget.chat.id}',
+                chatProvider.tenantScopedKey(
+                  'saved_contact_tags_${widget.chat.id}',
+                ),
               );
               if (savedTagsJson != null && savedTagsJson.isNotEmpty) {
                 final savedTags = List<String>.from(jsonDecode(savedTagsJson));
@@ -634,14 +779,16 @@ class _ContactInfoPageState extends State<ContactInfoPage> {
         }
 
         // Update toggles dari Room
-        if (room['IsMuteBot'] != null)
-          _muteAIAgent =
-              room['IsMuteBot'].toString() == 'true' ||
-              room['IsMuteBot'].toString() == '1';
-        if (room['IsNeedReply'] != null)
-          _needReply =
-              room['IsNeedReply'].toString() == 'true' ||
-              room['IsNeedReply'].toString() == '1';
+        final dynamic detailMuteBot =
+            room['IsMuteBot'] ?? room['isMuteBot'] ?? room['is_mute_bot'];
+        if (detailMuteBot != null) {
+          _muteAIAgent = parseFlagValue(detailMuteBot);
+          chatProvider.syncMuteAiState(widget.chat.id, _muteAIAgent);
+        }
+        final serverNeedReply = extractNeedReplyFlag(room);
+        if (serverNeedReply != null) {
+          _needReply = chatProvider.needReplyEnabled;
+        }
 
         final blockVal = room['CtIsBlock'] ?? room['IsBlock'];
         final rawBlock = blockVal != null
@@ -740,7 +887,6 @@ class _ContactInfoPageState extends State<ContactInfoPage> {
               contactNode is Map ? contactNode['AvatarUrl']?.toString() : null,
               contactNode is Map ? contactNode['avatar_url']?.toString() : null,
               contactNode is Map ? contactNode['Picture']?.toString() : null,
-              contactNode is Map ? contactNode['UserImage']?.toString() : null,
               roomNode is Map ? roomNode['CtImg']?.toString() : null,
               roomNode is Map ? roomNode['Photo']?.toString() : null,
               roomNode is Map ? roomNode['photo']?.toString() : null,
@@ -764,17 +910,21 @@ class _ContactInfoPageState extends State<ContactInfoPage> {
                   ? data['Data']['Link']['Photo']?.toString()
                   : null,
             ];
-            final photo = photoCandidates.firstWhere(
-                  (v) =>
-                      v != null &&
-                      v.trim().isNotEmpty &&
-                      v.trim().toLowerCase() != 'null',
-                  orElse: () => null,
-                )?.trim() ??
+            final photo =
+                photoCandidates
+                    .firstWhere(
+                      (v) =>
+                          v != null &&
+                          v.trim().isNotEmpty &&
+                          v.trim().toLowerCase() != 'null',
+                      orElse: () => null,
+                    )
+                    ?.trim() ??
                 '';
             if (photo.isNotEmpty) {
-              final String resolvedPhoto =
-                  AuthenticatedAvatar.formatAvatarUrl(photo);
+              final String resolvedPhoto = AuthenticatedAvatar.formatAvatarUrl(
+                photo,
+              );
               if (resolvedPhoto.isNotEmpty) {
                 if (!chatProvider.isAvatarRecentlyEdited(widget.chat)) {
                   _currentAvatarUrl = resolvedPhoto;
@@ -808,31 +958,24 @@ class _ContactInfoPageState extends State<ContactInfoPage> {
         }
       });
 
-      // --- WORKAROUND LOCAL CACHE OVERRIDE ---
       try {
         final prefs = await SharedPreferences.getInstance();
-        final cachedPipeline = prefs.getString(
-          'deal_pipeline_${widget.chat.id}',
+        // Bersihkan cache lama Deal agar server (Nobox AI / DetailRoom) selalu menjadi acuan utama.
+        await prefs.remove(
+          chatProvider.tenantScopedKey('deal_pipeline_${widget.chat.id}'),
         );
-        final cachedStage = prefs.getString('deal_stage_${widget.chat.id}');
-        final cachedDeal = prefs.getString('deal_deal_${widget.chat.id}');
-
-        if (cachedDeal != null && cachedDeal.isNotEmpty) {
-          if (mounted) {
-            setState(() {
-              _currentPipeline = cachedPipeline ?? _currentPipeline;
-              _currentStage = cachedStage ?? _currentStage;
-              _currentDeal = cachedDeal;
-            });
-            debugPrint(
-              'ContactInfo: Overrode Deal with local cache: $_currentDeal',
-            );
-          }
-        }
+        await prefs.remove(
+          chatProvider.tenantScopedKey('deal_stage_${widget.chat.id}'),
+        );
+        await prefs.remove(
+          chatProvider.tenantScopedKey('deal_deal_${widget.chat.id}'),
+        );
 
         // Notes local override: pastikan note yang sudah dihapus/diedit secara
         // lokal (termasuk string kosong) tidak tertimpa oleh data server stale.
-        final cachedNotesKey = 'saved_contact_notes_${widget.chat.id}';
+        final cachedNotesKey = chatProvider.tenantScopedKey(
+          'saved_contact_notes_${widget.chat.id}',
+        );
         if (prefs.containsKey(cachedNotesKey)) {
           final cachedNotes = prefs.getString(cachedNotesKey) ?? '';
           if (mounted) {
@@ -847,7 +990,9 @@ class _ContactInfoPageState extends State<ContactInfoPage> {
 
         // Funnel local override: pastikan funnel yang baru dipilih tidak
         // tertimpa oleh data server stale.
-        final cachedFunnelKey = 'saved_contact_funnel_${widget.chat.id}';
+        final cachedFunnelKey = chatProvider.tenantScopedKey(
+          'saved_contact_funnel_${widget.chat.id}',
+        );
         if (prefs.containsKey(cachedFunnelKey)) {
           final cachedFunnel = prefs.getString(cachedFunnelKey) ?? '';
           if (mounted && cachedFunnel.isNotEmpty) {
@@ -982,7 +1127,9 @@ class _ContactInfoPageState extends State<ContactInfoPage> {
             if (mounted) {
               setState(() {
                 _currentFunnel = funnelName;
-                if (!_cachedFunnelItems.any((f) => f['id'] == funnelId || f['name'] == funnelName)) {
+                if (!_cachedFunnelItems.any(
+                  (f) => f['id'] == funnelId || f['name'] == funnelName,
+                )) {
                   _cachedFunnelItems.add({'id': funnelId, 'name': funnelName});
                 }
               });
@@ -1028,7 +1175,11 @@ class _ContactInfoPageState extends State<ContactInfoPage> {
     if (funnelData != null) {
       final updatedList = funnelData
           .map((f) {
-            final name = f['Name']?.toString() ?? f['Nm']?.toString() ?? f['name']?.toString() ?? '';
+            final name =
+                f['Name']?.toString() ??
+                f['Nm']?.toString() ??
+                f['name']?.toString() ??
+                '';
             final id = f['Id']?.toString() ?? f['id']?.toString() ?? '';
             return {'name': name, 'id': id};
           })
@@ -1036,12 +1187,15 @@ class _ContactInfoPageState extends State<ContactInfoPage> {
           .toList();
 
       for (final existing in _cachedFunnelItems) {
-        if (!updatedList.any((u) => u['id'] == existing['id'] || u['name'] == existing['name'])) {
+        if (!updatedList.any(
+          (u) => u['id'] == existing['id'] || u['name'] == existing['name'],
+        )) {
           updatedList.add(existing);
         }
       }
 
-      if (_currentFunnel.isNotEmpty && !updatedList.any((u) => u['name'] == _currentFunnel)) {
+      if (_currentFunnel.isNotEmpty &&
+          !updatedList.any((u) => u['name'] == _currentFunnel)) {
         updatedList.insert(0, {'name': _currentFunnel, 'id': ''});
       }
 
@@ -1067,11 +1221,7 @@ class _ContactInfoPageState extends State<ContactInfoPage> {
 
     final provider = Provider.of<ChatProvider>(context, listen: false);
     provider.registerNewFunnel(id: id, name: name);
-    await provider.updateContactFunnel(
-      widget.chat.id,
-      id,
-      funnelName: name,
-    );
+    await provider.updateContactFunnel(widget.chat.id, id, funnelName: name);
     provider.getFunnels(forceRefresh: true);
   }
 
@@ -1083,11 +1233,7 @@ class _ContactInfoPageState extends State<ContactInfoPage> {
     });
 
     final provider = Provider.of<ChatProvider>(context, listen: false);
-    await provider.updateContactFunnel(
-      widget.chat.id,
-      "",
-      funnelName: "",
-    );
+    await provider.updateContactFunnel(widget.chat.id, "", funnelName: "");
   }
 
   void _showFunnelOverlay() {
@@ -1422,8 +1568,14 @@ class _ContactInfoPageState extends State<ContactInfoPage> {
                         // 1. Update UI lokal seketika (realtime)
                         setState(() {
                           _currentTags = newTagsList;
-                          if (!_availableTagsFromServer.any((t) => (t['Name'] ?? t['Nm']) == newTag)) {
-                            _availableTagsFromServer.add({'Id': newTag, 'Name': newTag, 'Nm': newTag});
+                          if (!_availableTagsFromServer.any(
+                            (t) => (t['Name'] ?? t['Nm']) == newTag,
+                          )) {
+                            _availableTagsFromServer.add({
+                              'Id': newTag,
+                              'Name': newTag,
+                              'Nm': newTag,
+                            });
                           }
                         });
                         Navigator.pop(context);
@@ -1479,18 +1631,25 @@ class _ContactInfoPageState extends State<ContactInfoPage> {
             setState(() {
               _currentTags = updatedTags;
               for (final ut in updatedTags) {
-                if (!_availableTagsFromServer.any((t) => (t['Name'] ?? t['Nm']) == ut)) {
-                  _availableTagsFromServer.add({'Id': ut, 'Name': ut, 'Nm': ut});
+                if (!_availableTagsFromServer.any(
+                  (t) => (t['Name'] ?? t['Nm']) == ut,
+                )) {
+                  _availableTagsFromServer.add({
+                    'Id': ut,
+                    'Name': ut,
+                    'Nm': ut,
+                  });
                 }
               }
             });
             final tagIdsList = _convertNamesToIds(updatedTags);
-            final cp = Provider.of<ChatProvider>(
-              context,
-              listen: false,
-            );
+            final cp = Provider.of<ChatProvider>(context, listen: false);
             cp.updateLocalContactTags(widget.chat.id, tagIdsList, updatedTags);
-            cp.updateContactTags(widget.chat.id, tagIdsList, tagNames: updatedTags);
+            cp.updateContactTags(
+              widget.chat.id,
+              tagIdsList,
+              tagNames: updatedTags,
+            );
           }
         },
       ),
@@ -1525,11 +1684,7 @@ class _ContactInfoPageState extends State<ContactInfoPage> {
               ),
               InkWell(
                 onTap: () => Navigator.pop(context),
-                child: const Icon(
-                  Icons.close,
-                  color: Colors.blue,
-                  size: 24,
-                ),
+                child: const Icon(Icons.close, color: Colors.blue, size: 24),
               ),
             ],
           ),
@@ -1599,9 +1754,9 @@ class _ContactInfoPageState extends State<ContactInfoPage> {
                           'Content': newNotes,
                           'InsertDate': DateTime.now().toIso8601String(),
                         };
-                        final updatedList =
-                            List<Map<String, dynamic>>.from(_currentNotesList)
-                              ..add(newNoteItem);
+                        final updatedList = List<Map<String, dynamic>>.from(
+                          _currentNotesList,
+                        )..add(newNoteItem);
                         setState(() {
                           _currentNotesList = updatedList;
                           _currentNotes = newNotes;
@@ -1612,23 +1767,26 @@ class _ContactInfoPageState extends State<ContactInfoPage> {
                           context,
                           listen: false,
                         );
-                        cp.updateLocalContactNotesList(widget.chat.id, updatedList);
+                        cp.updateLocalContactNotesList(
+                          widget.chat.id,
+                          updatedList,
+                        );
 
                         // Kirim ke backend di background
                         ChatService()
                             .createChatnote(widget.chat.id, newNotes)
                             .then((res) {
-                          if (!res.isError &&
-                              res.data != null &&
-                              res.data!['EntityId'] != null) {
-                            newNoteItem['Id'] =
-                                res.data!['EntityId'].toString();
-                            cp.updateLocalContactNotesList(
-                              widget.chat.id,
-                              updatedList,
-                            );
-                          }
-                        });
+                              if (!res.isError &&
+                                  res.data != null &&
+                                  res.data!['EntityId'] != null) {
+                                newNoteItem['Id'] = res.data!['EntityId']
+                                    .toString();
+                                cp.updateLocalContactNotesList(
+                                  widget.chat.id,
+                                  updatedList,
+                                );
+                              }
+                            });
                       } else {
                         Navigator.pop(context);
                       }
@@ -1775,8 +1933,9 @@ class _ContactInfoPageState extends State<ContactInfoPage> {
                     onPressed: () {
                       final updatedNotes = noteController.text.trim();
                       if (updatedNotes.isNotEmpty) {
-                        final updatedList =
-                            List<Map<String, dynamic>>.from(_currentNotesList);
+                        final updatedList = List<Map<String, dynamic>>.from(
+                          _currentNotesList,
+                        );
                         updatedList[idx] = {
                           ...note,
                           'Cnt': updatedNotes,
@@ -1784,7 +1943,8 @@ class _ContactInfoPageState extends State<ContactInfoPage> {
                         };
                         setState(() {
                           _currentNotesList = updatedList;
-                          _currentNotes = updatedList.last['Cnt']?.toString() ??
+                          _currentNotes =
+                              updatedList.last['Cnt']?.toString() ??
                               updatedList.last['Content']?.toString() ??
                               '';
                         });
@@ -1794,7 +1954,10 @@ class _ContactInfoPageState extends State<ContactInfoPage> {
                           context,
                           listen: false,
                         );
-                        cp.updateLocalContactNotesList(widget.chat.id, updatedList);
+                        cp.updateLocalContactNotesList(
+                          widget.chat.id,
+                          updatedList,
+                        );
 
                         // Kirim update ke server di background
                         ChatService().updateChatnote(
@@ -1864,22 +2027,19 @@ class _ContactInfoPageState extends State<ContactInfoPage> {
             ),
             onPressed: () {
               Navigator.pop(dialogCtx);
-              final updatedList =
-                  List<Map<String, dynamic>>.from(_currentNotesList)
-                    ..removeAt(idx);
+              final updatedList = List<Map<String, dynamic>>.from(
+                _currentNotesList,
+              )..removeAt(idx);
               setState(() {
                 _currentNotesList = updatedList;
                 _currentNotes = updatedList.isNotEmpty
                     ? (updatedList.last['Cnt']?.toString() ??
-                        updatedList.last['Content']?.toString() ??
-                        '')
+                          updatedList.last['Content']?.toString() ??
+                          '')
                     : '';
               });
 
-              final cp = Provider.of<ChatProvider>(
-                context,
-                listen: false,
-              );
+              final cp = Provider.of<ChatProvider>(context, listen: false);
               cp.updateLocalContactNotesList(widget.chat.id, updatedList);
 
               // Background delete di server
@@ -1918,12 +2078,21 @@ class _ContactInfoPageState extends State<ContactInfoPage> {
             if (isLoadingData && campaigns.isEmpty && loadError == null) {
               Future.microtask(() async {
                 try {
-                  final resp = await chatProvider.getCampaignsResponse();
+                  final resp = await chatProvider.getCampaignsResponse(
+                    forceRefresh: true,
+                  );
                   setDialogState(() {
                     isLoadingData = false;
                     if (!resp.isError && resp.data != null) {
+                      final seenIds = <String>{};
                       campaigns = resp.data!
                           .map((e) => CampaignItem.fromJson(e))
+                          .where(
+                            (c) =>
+                                c.id.isNotEmpty &&
+                                c.name.isNotEmpty &&
+                                seenIds.add(c.id),
+                          )
                           .toList();
                       // find matching ID if we already have a name
                       if (selectedCampaignName.isNotEmpty) {
@@ -1936,6 +2105,8 @@ class _ContactInfoPageState extends State<ContactInfoPage> {
                           selectedCampaignId = int.tryParse(match.id);
                         } catch (_) {}
                       }
+                    } else if (resp.isError) {
+                      loadError = resp.error ?? 'Failed to load campaigns';
                     }
                   });
                 } catch (e) {
@@ -2137,6 +2308,7 @@ class _ContactInfoPageState extends State<ContactInfoPage> {
                               final success = await chatProvider.updateCampaign(
                                 widget.chat.id,
                                 selectedCampaignId,
+                                campaignName: selectedCampaignName,
                               );
                               if (success) {
                                 if (mounted) {
@@ -2174,35 +2346,156 @@ class _ContactInfoPageState extends State<ContactInfoPage> {
     );
   }
 
+  String _extractItemName(Map<String, dynamic> item) {
+    for (final key in const ['Name', 'Nm', 'Title', 'DisplayName']) {
+      final val = item[key]?.toString().trim();
+      if (val != null && val.isNotEmpty && val != 'null') return val;
+    }
+    return '';
+  }
+
+  String _extractPipelineId(Map<String, dynamic> item) {
+    for (final key in const [
+      'DealpipelinesId',
+      'DealPipelinesId',
+      'DealpipelineId',
+      'DealPipelineId',
+      'PipelineId',
+      'PiplineId',
+      'PipelinesId',
+      'PiplinesId',
+      'project_id',
+      'ProjectId',
+      'IdPipeline',
+    ]) {
+      final val = item[key]?.toString().trim();
+      if (val != null && val.isNotEmpty && val != '0' && val != 'null') {
+        return val;
+      }
+    }
+    return '';
+  }
+
+  String _extractStageId(Map<String, dynamic> item) {
+    for (final key in const [
+      'piplinetypes',
+      'Piplinetypes',
+      'piplinetypes_id',
+      'DealpipelinetypesId',
+      'DealPipelineTypesId',
+      'DealpipelinetypeId',
+      'DealPipelineTypeId',
+      'PipelinetypeId',
+      'PipelineTypeId',
+      'PiplinetypeId',
+      'PiplineTypeId',
+      'StageId',
+      'stage_id',
+    ]) {
+      final val = item[key]?.toString().trim();
+      if (val != null && val.isNotEmpty && val != '0' && val != 'null') {
+        return val;
+      }
+    }
+    return '';
+  }
+
+  List<Map<String, dynamic>> _mergeById(
+    List<Map<String, dynamic>> primary,
+    List<Map<String, dynamic>> secondary,
+  ) {
+    final seen = <String>{};
+    final result = <Map<String, dynamic>>[];
+    for (final list in [primary, secondary]) {
+      for (final item in list) {
+        final id = item['Id']?.toString().trim() ?? '';
+        if (id.isNotEmpty && seen.add(id)) {
+          result.add(item);
+        }
+      }
+    }
+    return result;
+  }
+
   void _showDealDialog() async {
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final chatProvider = Provider.of<ChatProvider>(context, listen: false);
 
     bool isLoading = true;
+    bool isLoadingKanban = false;
+    bool hasInitialized = false;
     String? loadError;
 
     List<Map<String, dynamic>> pipelines = [];
     List<Map<String, dynamic>> stages = [];
     List<Map<String, dynamic>> deals = [];
+    List<Map<String, dynamic>> kanbanStages = [];
+    List<Map<String, dynamic>> kanbanDeals = [];
 
-    String? selectedPipelineId;
-    String? selectedStageId;
-    String? selectedDealId;
+    String? selectedPipelineId =
+        _currentPipelineId.isNotEmpty ? _currentPipelineId : null;
+    String? selectedStageId =
+        _currentStageId.isNotEmpty ? _currentStageId : null;
+    String? selectedDealId = _currentDealId.isNotEmpty ? _currentDealId : null;
 
-    // We will show dialog first, then load pipelines, stages, and deals.
+    Future<void> loadKanbanForPipeline(
+      String pipelineId,
+      StateSetter setDialogState,
+    ) async {
+      setDialogState(() {
+        isLoadingKanban = true;
+      });
+      try {
+        final kanbanResp = await chatProvider.getKanbanData(pipelineId, '');
+        if (!mounted) return;
+        setDialogState(() {
+          isLoadingKanban = false;
+          if (!kanbanResp.isError && kanbanResp.data != null) {
+            final data = kanbanResp.data!;
+            final headers = (data['ArrHeader'] as List?) ?? const [];
+            final items = (data['ArrItem'] as List?) ?? const [];
+            kanbanStages = headers
+                .whereType<Map>()
+                .map((e) => Map<String, dynamic>.from(e))
+                .toList();
+            kanbanDeals = items
+                .whereType<Map>()
+                .map((e) => Map<String, dynamic>.from(e))
+                .toList();
+          } else {
+            kanbanStages = [];
+            kanbanDeals = [];
+          }
+        });
+      } catch (_) {
+        if (!mounted) return;
+        setDialogState(() {
+          isLoadingKanban = false;
+          kanbanStages = [];
+          kanbanDeals = [];
+        });
+      }
+    }
+
     showDialog(
       context: context,
       builder: (context) {
         return StatefulBuilder(
           builder: (context, setDialogState) {
-            // Initial load of all data
-            if (isLoading && pipelines.isEmpty && loadError == null) {
+            if (!hasInitialized) {
+              hasInitialized = true;
               Future.microtask(() async {
                 try {
-                  final pipeResp = await chatProvider.getPipelinesResponse();
-                  final stageResp = await chatProvider.getStagesResponse();
-                  final dealResp = await chatProvider.getDealsResponse();
+                  final results = await Future.wait([
+                    chatProvider.getPipelinesResponse(forceRefresh: true),
+                    chatProvider.getStagesResponse(forceRefresh: true),
+                    chatProvider.getDealsResponse(forceRefresh: true),
+                  ]);
+                  final pipeResp = results[0];
+                  final stageResp = results[1];
+                  final dealResp = results[2];
 
+                  if (!mounted) return;
                   setDialogState(() {
                     isLoading = false;
                     if (!pipeResp.isError && pipeResp.data != null) {
@@ -2216,8 +2509,49 @@ class _ContactInfoPageState extends State<ContactInfoPage> {
                     if (!dealResp.isError && dealResp.data != null) {
                       deals = dealResp.data!;
                     }
+
+                    // Match current pipeline/stage/deal by name if IDs were not available
+                    if (selectedPipelineId == null &&
+                        _currentPipeline.isNotEmpty) {
+                      final matchedPipe = pipelines.firstWhere(
+                        (p) =>
+                            _extractItemName(p).toLowerCase() ==
+                            _currentPipeline.toLowerCase(),
+                        orElse: () => {},
+                      );
+                      final id = matchedPipe['Id']?.toString().trim();
+                      if (id != null && id.isNotEmpty) selectedPipelineId = id;
+                    }
+                    if (selectedStageId == null && _currentStage.isNotEmpty) {
+                      final matchedStage = stages.firstWhere(
+                        (s) =>
+                            _extractItemName(s).toLowerCase() ==
+                            _currentStage.toLowerCase(),
+                        orElse: () => {},
+                      );
+                      final id = matchedStage['Id']?.toString().trim();
+                      if (id != null && id.isNotEmpty) selectedStageId = id;
+                    }
+                    if (selectedDealId == null && _currentDeal.isNotEmpty) {
+                      final matchedDeal = deals.firstWhere(
+                        (d) =>
+                            _extractItemName(d).toLowerCase() ==
+                            _currentDeal.toLowerCase(),
+                        orElse: () => {},
+                      );
+                      final id = matchedDeal['Id']?.toString().trim();
+                      if (id != null && id.isNotEmpty) selectedDealId = id;
+                    }
                   });
+
+                  if (selectedPipelineId != null) {
+                    await loadKanbanForPipeline(
+                      selectedPipelineId!,
+                      setDialogState,
+                    );
+                  }
                 } catch (e) {
+                  if (!mounted) return;
                   setDialogState(() {
                     isLoading = false;
                     loadError = e.toString();
@@ -2225,6 +2559,56 @@ class _ContactInfoPageState extends State<ContactInfoPage> {
                 }
               });
             }
+
+            // Compute active stages & deals for current selection
+            final List<Map<String, dynamic>> activeStages = () {
+              if (selectedPipelineId == null) return stages;
+              if (kanbanStages.isNotEmpty) return kanbanStages;
+              final hasAnyPipelineFk = stages.any(
+                (s) => _extractPipelineId(s).isNotEmpty,
+              );
+              if (!hasAnyPipelineFk) return stages;
+              return stages
+                  .where((s) => _extractPipelineId(s) == selectedPipelineId)
+                  .toList();
+            }();
+
+            final List<Map<String, dynamic>> allKnownStages = _mergeById(
+              kanbanStages,
+              stages,
+            );
+
+            final List<Map<String, dynamic>> activeDeals = () {
+              List<Map<String, dynamic>> baseDeals;
+              if (selectedPipelineId == null) {
+                baseDeals = deals;
+              } else if (kanbanDeals.isNotEmpty) {
+                baseDeals = kanbanDeals;
+              } else {
+                final hasAnyPipelineFk = deals.any(
+                  (d) => _extractPipelineId(d).isNotEmpty,
+                );
+                baseDeals = hasAnyPipelineFk
+                    ? deals
+                        .where(
+                          (d) => _extractPipelineId(d) == selectedPipelineId,
+                        )
+                        .toList()
+                    : deals;
+              }
+
+              if (selectedStageId != null) {
+                return baseDeals
+                    .where((d) => _extractStageId(d) == selectedStageId)
+                    .toList();
+              }
+              return baseDeals;
+            }();
+
+            final List<Map<String, dynamic>> allKnownDeals = _mergeById(
+              kanbanDeals,
+              deals,
+            );
 
             return AlertDialog(
               backgroundColor: isDark ? const Color(0xFF0B141A) : Colors.white,
@@ -2275,8 +2659,11 @@ class _ContactInfoPageState extends State<ContactInfoPage> {
                   mainAxisSize: MainAxisSize.min,
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    if (isLoading && pipelines.isEmpty)
-                      const Center(child: CircularProgressIndicator())
+                    if (isLoading)
+                      const Padding(
+                        padding: EdgeInsets.symmetric(vertical: 24),
+                        child: Center(child: CircularProgressIndicator()),
+                      )
                     else if (loadError != null)
                       Text(
                         loadError!,
@@ -2297,158 +2684,148 @@ class _ContactInfoPageState extends State<ContactInfoPage> {
                         value: selectedPipelineId,
                         options: pipelines
                             .map((p) => p['Id']?.toString() ?? '')
+                            .where((id) => id.isNotEmpty)
                             .toList(),
                         itemAsString: (id) {
                           final p = pipelines.firstWhere(
                             (p) => p['Id']?.toString() == id,
                             orElse: () => {},
                           );
-                          return p['Nm']?.toString() ??
-                              p['Name']?.toString() ??
-                              p['Title']?.toString() ??
-                              '';
+                          return _extractItemName(p);
                         },
                         onChanged: (newValue) {
                           setDialogState(() {
                             selectedPipelineId = newValue;
                             selectedStageId = null;
                             selectedDealId = null;
+                            kanbanStages = [];
+                            kanbanDeals = [];
                           });
+                          if (newValue != null && newValue.isNotEmpty) {
+                            loadKanbanForPipeline(newValue, setDialogState);
+                          }
                         },
                       ),
                       const SizedBox(height: 16),
-                      Text(
-                        'Stage',
-                        style: TextStyle(
-                          fontSize: 14,
-                          fontWeight: FontWeight.bold,
-                          color: isDark ? Colors.white : Colors.black87,
-                        ),
+                      Row(
+                        children: [
+                          Text(
+                            'Stage',
+                            style: TextStyle(
+                              fontSize: 14,
+                              fontWeight: FontWeight.bold,
+                              color: isDark ? Colors.white : Colors.black87,
+                            ),
+                          ),
+                          if (isLoadingKanban) ...[
+                            const SizedBox(width: 8),
+                            const SizedBox(
+                              width: 14,
+                              height: 14,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            ),
+                          ],
+                        ],
                       ),
                       const SizedBox(height: 8),
                       SearchableDropdown<String>(
-                        hint: '--select stage--',
+                        hint: isLoadingKanban
+                            ? 'Loading stages...'
+                            : '--select stage--',
+                        enabled: !isLoadingKanban,
                         value: selectedStageId,
-                        options: () {
-                          if (selectedPipelineId == null) {
-                            return ['empty_not_found'];
-                          }
-                          final filteredStages = stages
-                              .where(
-                                (s) =>
-                                    selectedPipelineId == null ||
-                                    s['DealpipelinesId']?.toString() ==
-                                        selectedPipelineId ||
-                                    s['DealPipelinesId']?.toString() ==
-                                        selectedPipelineId ||
-                                    s['PipelineId']?.toString() ==
-                                        selectedPipelineId ||
-                                    s['project_id']?.toString() ==
-                                        selectedPipelineId ||
-                                    s['ProjectId']?.toString() ==
-                                        selectedPipelineId,
-                              )
-                              .map((s) => s['Id']?.toString() ?? '')
-                              .toList();
-
-                          if (filteredStages.isEmpty) {
-                            return ['empty_not_found'];
-                          }
-                          return filteredStages;
-                        }(),
+                        options: activeStages
+                            .map((s) => s['Id']?.toString() ?? '')
+                            .where((id) => id.isNotEmpty)
+                            .toList(),
                         itemAsString: (id) {
-                          if (id == 'empty_not_found') return 'Not found';
-                          final s = stages.firstWhere(
+                          final s = allKnownStages.firstWhere(
                             (s) => s['Id']?.toString() == id,
                             orElse: () => {},
                           );
-                          return s['Name']?.toString() ??
-                              s['Nm']?.toString() ??
-                              s['Title']?.toString() ??
-                              '';
+                          return _extractItemName(s);
                         },
                         onChanged: (newValue) {
-                          if (newValue == 'empty_not_found') return;
                           setDialogState(() {
                             selectedStageId = newValue;
                             selectedDealId = null;
+                            if (newValue != null &&
+                                selectedPipelineId == null) {
+                              final stageObj = allKnownStages.firstWhere(
+                                (s) => s['Id']?.toString() == newValue,
+                                orElse: () => {},
+                              );
+                              final inferredPipeId =
+                                  _extractPipelineId(stageObj);
+                              if (inferredPipeId.isNotEmpty) {
+                                selectedPipelineId = inferredPipeId;
+                              }
+                            }
                           });
                         },
                       ),
                       const SizedBox(height: 16),
-                      Text(
-                        'Deal',
-                        style: TextStyle(
-                          fontSize: 14,
-                          fontWeight: FontWeight.bold,
-                          color: isDark ? Colors.white : Colors.black87,
-                        ),
+                      Row(
+                        children: [
+                          Text(
+                            'Deal',
+                            style: TextStyle(
+                              fontSize: 14,
+                              fontWeight: FontWeight.bold,
+                              color: isDark ? Colors.white : Colors.black87,
+                            ),
+                          ),
+                          if (isLoadingKanban) ...[
+                            const SizedBox(width: 8),
+                            const SizedBox(
+                              width: 14,
+                              height: 14,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            ),
+                          ],
+                        ],
                       ),
                       const SizedBox(height: 8),
                       SearchableDropdown<String>(
-                        hint: '--select deal--',
+                        hint: isLoadingKanban
+                            ? 'Loading deals...'
+                            : '--select deal--',
+                        enabled: !isLoadingKanban,
                         value: selectedDealId,
-                        options: () {
-                          if (selectedPipelineId == null) {
-                            return ['empty_not_found'];
-                          }
-
-                          final filteredDeals = deals
-                              .where((d) {
-                                bool matchStage =
-                                    selectedStageId == null ||
-                                    d['piplinetypes']?.toString() ==
-                                        selectedStageId ||
-                                    d['DealpipelinetypesId']?.toString() ==
-                                        selectedStageId ||
-                                    d['DealPipelineTypesId']?.toString() ==
-                                        selectedStageId ||
-                                    d['StageId']?.toString() == selectedStageId;
-
-                                bool matchPipeline =
-                                    selectedPipelineId == null ||
-                                    d['DealpipelinesId']?.toString() ==
-                                        selectedPipelineId ||
-                                    d['DealPipelinesId']?.toString() ==
-                                        selectedPipelineId ||
-                                    d['PipelineId']?.toString() ==
-                                        selectedPipelineId ||
-                                    d['project_id']?.toString() ==
-                                        selectedPipelineId ||
-                                    d['ProjectId']?.toString() ==
-                                        selectedPipelineId;
-
-                                if (selectedStageId != null) return matchStage;
-                                if (selectedPipelineId != null)
-                                  return matchPipeline;
-                                return true;
-                              })
-                              .map((d) => d['Id']?.toString() ?? '')
-                              .toList();
-
-                          if (filteredDeals.isEmpty &&
-                              (selectedStageId != null ||
-                                  selectedPipelineId != null)) {
-                            return ['empty_not_found'];
-                          }
-
-                          return filteredDeals;
-                        }(),
+                        options: activeDeals
+                            .map((d) => d['Id']?.toString() ?? '')
+                            .where((id) => id.isNotEmpty)
+                            .toList(),
                         itemAsString: (id) {
-                          if (id == 'empty_not_found') return 'Not found';
-                          final item = deals.firstWhere(
+                          final item = allKnownDeals.firstWhere(
                             (d) => d['Id']?.toString() == id,
                             orElse: () => {},
                           );
-                          return item['Name']?.toString() ??
-                              item['Nm']?.toString() ??
-                              item['Title']?.toString() ??
-                              '';
+                          return _extractItemName(item);
                         },
                         onChanged: (newValue) {
-                          if (newValue == 'empty_not_found') return;
                           setDialogState(() {
                             selectedDealId = newValue;
+                            if (newValue != null) {
+                              final dealObj = allKnownDeals.firstWhere(
+                                (d) => d['Id']?.toString() == newValue,
+                                orElse: () => {},
+                              );
+                              if (selectedPipelineId == null) {
+                                final inferredPipeId =
+                                    _extractPipelineId(dealObj);
+                                if (inferredPipeId.isNotEmpty) {
+                                  selectedPipelineId = inferredPipeId;
+                                }
+                              }
+                              if (selectedStageId == null) {
+                                final inferredStageId =
+                                    _extractStageId(dealObj);
+                                if (inferredStageId.isNotEmpty) {
+                                  selectedStageId = inferredStageId;
+                                }
+                              }
+                            }
                           });
                         },
                       ),
@@ -2473,10 +2850,10 @@ class _ContactInfoPageState extends State<ContactInfoPage> {
                     const SizedBox(width: 8),
                     ElevatedButton(
                       style: ElevatedButton.styleFrom(
-                        backgroundColor: (!isLoading)
+                        backgroundColor: (!isLoading && !isLoadingKanban)
                             ? Colors.blue
                             : Colors.grey.shade300,
-                        foregroundColor: (!isLoading)
+                        foregroundColor: (!isLoading && !isLoadingKanban)
                             ? Colors.white
                             : Colors.grey.shade500,
                         elevation: 0,
@@ -2488,85 +2865,95 @@ class _ContactInfoPageState extends State<ContactInfoPage> {
                           vertical: 12,
                         ),
                       ),
-                      onPressed: isLoading
+                      onPressed: (isLoading || isLoadingKanban)
                           ? null
                           : () async {
                               setDialogState(() => isLoading = true);
+                              String resolvedDealName = '';
+                              if (selectedDealId != null) {
+                                final d = allKnownDeals.firstWhere(
+                                  (e) => e['Id']?.toString() == selectedDealId,
+                                  orElse: () => {},
+                                );
+                                resolvedDealName = _extractItemName(d);
+                              }
                               final success = await chatProvider
                                   .updateContactDeal(
                                     widget.chat.id,
                                     selectedPipelineId ?? '',
                                     selectedStageId ?? '',
                                     selectedDealId ?? '',
+                                    dealName: resolvedDealName,
                                   );
                               if (success) {
-                                setState(() {
-                                  // Find the names
-                                  if (selectedPipelineId != null) {
-                                    final p = pipelines.firstWhere(
-                                      (e) =>
-                                          e['Id']?.toString() ==
-                                          selectedPipelineId,
-                                      orElse: () => {},
-                                    );
-                                    _currentPipeline =
-                                        p['Nm']?.toString() ??
-                                        p['Name']?.toString() ??
-                                        p['Title']?.toString() ??
-                                        selectedPipelineId!;
-                                  }
-                                  if (selectedStageId != null) {
-                                    final s = stages.firstWhere(
-                                      (e) =>
-                                          e['Id']?.toString() ==
-                                          selectedStageId,
-                                      orElse: () => {},
-                                    );
-                                    _currentStage =
-                                        s['Name']?.toString() ??
-                                        s['Nm']?.toString() ??
-                                        s['Title']?.toString() ??
-                                        selectedStageId!;
-                                  } else {
-                                    _currentStage = '';
-                                  }
-                                  if (selectedDealId != null) {
-                                    final d = deals.firstWhere(
-                                      (e) =>
-                                          e['Id']?.toString() == selectedDealId,
-                                      orElse: () => {},
-                                    );
-                                    _currentDeal =
-                                        d['Name']?.toString() ??
-                                        d['Nm']?.toString() ??
-                                        d['Title']?.toString() ??
-                                        selectedDealId!;
-                                  } else {
-                                    _currentDeal = '';
-                                  }
-                                });
+                                if (mounted) {
+                                  setState(() {
+                                    _currentPipelineId =
+                                        selectedPipelineId ?? '';
+                                    _currentStageId = selectedStageId ?? '';
+                                    _currentDealId = selectedDealId ?? '';
 
-                                // --- WORKAROUND LOCAL CACHE ---
+                                    if (selectedPipelineId != null) {
+                                      final p = pipelines.firstWhere(
+                                        (e) =>
+                                            e['Id']?.toString() ==
+                                            selectedPipelineId,
+                                        orElse: () => {},
+                                      );
+                                      final name = _extractItemName(p);
+                                      _currentPipeline = name.isNotEmpty
+                                          ? name
+                                          : selectedPipelineId!;
+                                    } else {
+                                      _currentPipeline = '';
+                                    }
+
+                                    if (selectedStageId != null) {
+                                      final s = allKnownStages.firstWhere(
+                                        (e) =>
+                                            e['Id']?.toString() ==
+                                            selectedStageId,
+                                        orElse: () => {},
+                                      );
+                                      final name = _extractItemName(s);
+                                      _currentStage = name.isNotEmpty
+                                          ? name
+                                          : selectedStageId!;
+                                    } else {
+                                      _currentStage = '';
+                                    }
+
+                                    if (selectedDealId != null) {
+                                      _currentDeal = resolvedDealName.isNotEmpty
+                                          ? resolvedDealName
+                                          : selectedDealId!;
+                                    } else {
+                                      _currentDeal = '';
+                                    }
+                                  });
+                                }
+
                                 SharedPreferences.getInstance()
-                                    .then((prefs) {
-                                      prefs.setString(
-                                        'deal_pipeline_${widget.chat.id}',
-                                        _currentPipeline,
+                                    .then((prefs) async {
+                                      await prefs.remove(
+                                        chatProvider.tenantScopedKey(
+                                          'deal_pipeline_${widget.chat.id}',
+                                        ),
                                       );
-                                      prefs.setString(
-                                        'deal_stage_${widget.chat.id}',
-                                        _currentStage,
+                                      await prefs.remove(
+                                        chatProvider.tenantScopedKey(
+                                          'deal_stage_${widget.chat.id}',
+                                        ),
                                       );
-                                      prefs.setString(
-                                        'deal_deal_${widget.chat.id}',
-                                        _currentDeal,
+                                      await prefs.remove(
+                                        chatProvider.tenantScopedKey(
+                                          'deal_deal_${widget.chat.id}',
+                                        ),
                                       );
                                     })
                                     .catchError((_) {});
-                                // ------------------------------
 
-                                // Dihapus _loadDetailRoom() di sini agar UI Deal tidak ter-reset
-                                // (karena seringkali server terlambat sinkronisasi / cache)
+                                unawaited(_loadDetailRoom());
                               } else {
                                 if (mounted)
                                   ScaffoldMessenger.of(context).showSnackBar(
@@ -3033,7 +3420,8 @@ class _ContactInfoPageState extends State<ContactInfoPage> {
                   children: [
                     Consumer<ChatProvider>(
                       builder: (context, cp, _) {
-                        final av = cp.getSavedAvatarUrl(widget.chat) ??
+                        final av =
+                            cp.getSavedAvatarUrl(widget.chat) ??
                             _currentAvatarUrl;
                         return GestureDetector(
                           onTap: () {
@@ -3156,7 +3544,8 @@ class _ContactInfoPageState extends State<ContactInfoPage> {
                               builder: (context) => EditContactPage(
                                 chat: chat.copyWith(
                                   sender: contactName,
-                                  avatarUrl: _currentAvatarUrl ?? chat.avatarUrl,
+                                  avatarUrl:
+                                      _currentAvatarUrl ?? chat.avatarUrl,
                                 ),
                               ),
                             ),
@@ -3327,7 +3716,9 @@ class _ContactInfoPageState extends State<ContactInfoPage> {
                   ),
                   Builder(
                     builder: (context) {
-                      final effectiveTags = chatProvider.getSavedContactTags(widget.chat.id) ?? _currentTags;
+                      final effectiveTags =
+                          chatProvider.getSavedContactTags(widget.chat.id) ??
+                          _currentTags;
                       if (effectiveTags.isNotEmpty) {
                         return Padding(
                           padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
@@ -3340,7 +3731,9 @@ class _ContactInfoPageState extends State<ContactInfoPage> {
                                   tag,
                                   style: TextStyle(
                                     fontSize: 12,
-                                    color: isDark ? Colors.white : Colors.black87,
+                                    color: isDark
+                                        ? Colors.white
+                                        : Colors.black87,
                                   ),
                                 ),
                                 backgroundColor: isDark
@@ -3348,7 +3741,8 @@ class _ContactInfoPageState extends State<ContactInfoPage> {
                                     : Colors.blue.shade50,
                                 side: BorderSide.none,
                                 deleteIcon: const Icon(Icons.close, size: 16),
-                                onDeleted: () => _showRemoveTagConfirmation(tag),
+                                onDeleted: () =>
+                                    _showRemoveTagConfirmation(tag),
                               );
                             }).toList(),
                           ),
@@ -3393,27 +3787,41 @@ class _ContactInfoPageState extends State<ContactInfoPage> {
                   Builder(
                     builder: (context) {
                       final cp = context.watch<ChatProvider>();
-                      final cachedList = cp.getSavedContactNotesList(widget.chat.id);
-                      final displayList = (cachedList != null && cachedList.isNotEmpty)
+                      final cachedList = cp.getSavedContactNotesList(
+                        widget.chat.id,
+                      );
+                      final displayList =
+                          (cachedList != null && cachedList.isNotEmpty)
                           ? cachedList
                           : (_currentNotesList.isNotEmpty
-                              ? _currentNotesList
-                              : (_currentNotes.isNotEmpty
-                                  ? [{'Cnt': _currentNotes, 'Content': _currentNotes, 'Id': ''}]
-                                  : <Map<String, dynamic>>[]));
+                                ? _currentNotesList
+                                : (_currentNotes.isNotEmpty
+                                      ? [
+                                          {
+                                            'Cnt': _currentNotes,
+                                            'Content': _currentNotes,
+                                            'Id': '',
+                                          },
+                                        ]
+                                      : <Map<String, dynamic>>[]));
 
                       if (displayList.isNotEmpty) {
                         return Padding(
                           padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.stretch,
-                            children: List.generate(displayList.length, (index) {
+                            children: List.generate(displayList.length, (
+                              index,
+                            ) {
                               final noteItem = displayList[index];
-                              final noteText = noteItem['Cnt']?.toString() ??
+                              final noteText =
+                                  noteItem['Cnt']?.toString() ??
                                   noteItem['Content']?.toString() ??
                                   '';
                               return Padding(
-                                padding: EdgeInsets.only(top: index == 0 ? 0 : 8),
+                                padding: EdgeInsets.only(
+                                  top: index == 0 ? 0 : 8,
+                                ),
                                 child: Row(
                                   crossAxisAlignment: CrossAxisAlignment.start,
                                   children: [
@@ -3424,7 +3832,9 @@ class _ContactInfoPageState extends State<ContactInfoPage> {
                                           noteText,
                                           style: TextStyle(
                                             fontSize: 14,
-                                            color: isDark ? Colors.white : Colors.black87,
+                                            color: isDark
+                                                ? Colors.white
+                                                : Colors.black87,
                                           ),
                                         ),
                                       ),
@@ -3440,7 +3850,8 @@ class _ContactInfoPageState extends State<ContactInfoPage> {
                                     ),
                                     const SizedBox(width: 12),
                                     InkWell(
-                                      onTap: () => _showDeleteNoteConfirmation(index),
+                                      onTap: () =>
+                                          _showDeleteNoteConfirmation(index),
                                       child: const Icon(
                                         Icons.delete_outline,
                                         size: 20,
@@ -3996,17 +4407,26 @@ class _ContactInfoPageState extends State<ContactInfoPage> {
               onTap: _toggleFunnelDropdown,
               borderRadius: BorderRadius.circular(6),
               child: Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 10,
+                ),
                 child: Row(
                   children: [
                     Expanded(
                       child: Text(
-                        _currentFunnel.isNotEmpty ? _currentFunnel : 'Select Funnel',
+                        _currentFunnel.isNotEmpty
+                            ? _currentFunnel
+                            : 'Select Funnel',
                         style: TextStyle(
                           fontSize: 14,
                           color: _currentFunnel.isNotEmpty
-                              ? (isDark ? Colors.white : const Color(0xFF37474F))
-                              : (isDark ? Colors.grey.shade500 : Colors.grey.shade400),
+                              ? (isDark
+                                    ? Colors.white
+                                    : const Color(0xFF37474F))
+                              : (isDark
+                                    ? Colors.grey.shade500
+                                    : Colors.grey.shade400),
                         ),
                         overflow: TextOverflow.ellipsis,
                       ),
@@ -4019,7 +4439,9 @@ class _ContactInfoPageState extends State<ContactInfoPage> {
                           child: Icon(
                             Icons.close,
                             size: 15,
-                            color: isDark ? Colors.grey.shade400 : const Color(0xFF546E7A),
+                            color: isDark
+                                ? Colors.grey.shade400
+                                : const Color(0xFF546E7A),
                           ),
                         ),
                       ),
@@ -4030,7 +4452,9 @@ class _ContactInfoPageState extends State<ContactInfoPage> {
                           ? Icons.keyboard_arrow_up
                           : Icons.keyboard_arrow_down,
                       size: 18,
-                      color: isDark ? Colors.grey.shade400 : const Color(0xFF37474F),
+                      color: isDark
+                          ? Colors.grey.shade400
+                          : const Color(0xFF37474F),
                     ),
                   ],
                 ),
@@ -4136,8 +4560,8 @@ class _ContactInfoPageState extends State<ContactInfoPage> {
                                 decoration: BoxDecoration(
                                   color: isSelected
                                       ? (isDark
-                                          ? Colors.white.withOpacity(0.08)
-                                          : const Color(0xFFECEFF1))
+                                            ? Colors.white.withOpacity(0.08)
+                                            : const Color(0xFFECEFF1))
                                       : Colors.transparent,
                                   borderRadius: BorderRadius.circular(4),
                                 ),

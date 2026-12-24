@@ -5,6 +5,7 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../app_config.dart';
 import 'background_service_manager.dart';
+import 'signalr_service.dart';
 
 // =====================================================================
 // FITUR: Klien API (Network)
@@ -208,6 +209,7 @@ class ApiClient {
 
         // Simpan token baru
         _token = newToken;
+        SignalRService.updateCachedToken(newToken);
         try {
           await secureStorage.write(key: AppConfig.tokenKey, value: newToken);
         } catch (e) {
@@ -245,6 +247,7 @@ class ApiClient {
 
   void setToken(String? token) {
     _token = token;
+    SignalRService.updateCachedToken(token);
   }
 
   String? get token => _token;

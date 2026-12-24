@@ -21,6 +21,7 @@ import 'package:flutter_cache_manager/flutter_cache_manager.dart' hide Config;
 import '../../../core/model/message.dart';
 import '../../../core/model/api_response.dart';
 import '../../../core/services/chat_service.dart';
+import '../../../core/services/forward_message_helper.dart';
 import '../../../core/services/signalr_service.dart';
 import '../../../core/model/message_request.dart';
 import '../../../core/providers/chat_status_provider.dart';
@@ -33,7 +34,9 @@ import '../../../core/utils/date_time_helper.dart';
 import '../../../core/utils/image_compress_helper.dart';
 import '../../../core/providers/auth_provider.dart';
 import '../../../core/providers/chat_provider.dart';
+import '../../../core/providers/locale_provider.dart';
 import '../../widgets/authenticated_avatar.dart';
+import '../../widgets/forward_target_dialog.dart';
 import 'contact_info_page.dart';
 import 'starred_messages_page.dart';
 import 'location_picker_page.dart';
@@ -225,6 +228,24 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
   // Bertahan selama app berjalan (static). Dibersihkan setelah 2 jam atau dikonfirmasi AckPolling.
   static final Map<String, List<_CachedSentMessage>> _localSentCache = {};
 
+  String _prefsTenantScope() {
+    final t = (ChatService.globalTenantId ?? _chatService.currentTenantId ?? '')
+        .trim();
+    return (t.isNotEmpty && t != 'null' && t != '0') ? t : '';
+  }
+
+  String _scopedPrefsKey(String baseKey) {
+    final scope = _prefsTenantScope();
+    return scope.isEmpty ? baseKey : '${baseKey}_$scope';
+  }
+
+  /// Key cache pesan lokal yang terisolasi per tenant agar pesan tenant lama
+  /// tidak pernah muncul di room dengan ID sama pada tenant lain.
+  String get _localSentKey {
+    final scope = _prefsTenantScope();
+    return scope.isEmpty ? chat.id : '${scope}_${chat.id}';
+  }
+
   // FITUR: State Pesan Utama
   // FUNGSI: Menyimpan data daftar pesan (_messages) dan state loading saat memuat histori.
   List<Message> _messages = [];
@@ -237,7 +258,8 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
     // yang diarsipkan dan percakapan baru yang aktif). Fallback ke contactId akan
     // membocorkan cache pesan percakapan lama ke room baru.
     if (chat.id.isNotEmpty && chat.id != 'null' && chat.id != '0') {
-      keys.add(chat.id);
+      final scoped = _localSentKey;
+      keys.add(scoped);
       return keys;
     }
     // Room baru yang belum memiliki id valid: JANGAN restore/simpan cache lama.
@@ -272,6 +294,10 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
             'deleted_ids_$key',
             _deletedMessageIds.toList(),
           );
+          await prefs.setStringList(
+            'edited_ids_$key',
+            _editedMessageIds.toList(),
+          );
         }
 
         // Bersihkan cache legacy yang sempat tersimpan menggunakan contactId / phoneOnly
@@ -288,7 +314,7 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
           }
         }
 
-        final cacheList = (_localSentCache[chat.id] ?? [])
+        final cacheList = (_localSentCache[_localSentKey] ?? [])
             .map((c) => c.toMap())
             .toList();
         if (cacheList.isNotEmpty) {
@@ -318,31 +344,172 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
     }
   }
 
+  Set<String> _serverIdentityTokens({String? id, String? idAlias}) {
+    final tokens = <String>{};
+    void add(String? value) {
+      if (value == null) return;
+      final s = value.trim();
+      if (s.isEmpty || s == '0' || s == 'null' || s.startsWith('temp_')) {
+        return;
+      }
+      tokens.add(s);
+      if (s.contains('_')) {
+        final suffix = s.split('_').last;
+        if (suffix.isNotEmpty && suffix != '0' && suffix != 'null') {
+          tokens.add(suffix);
+        }
+      }
+    }
+
+    add(id);
+    add(idAlias);
+    return tokens;
+  }
+
+  bool _sharesServerIdentityValues(
+    Message existing, {
+    String? id,
+    String? idAlias,
+    String? editTargetId,
+  }) {
+    final existingTokens = _serverIdentityTokens(
+      id: existing.id,
+      idAlias: existing.idAlias,
+    );
+    final incomingTokens = _serverIdentityTokens(id: id, idAlias: idAlias);
+    if (incomingTokens.any(existingTokens.contains)) return true;
+
+    final target = editTargetId?.trim();
+    if (target != null &&
+        target.isNotEmpty &&
+        target != '0' &&
+        target != 'null' &&
+        existingTokens.contains(target)) {
+      return true;
+    }
+    final existingTarget = existing.editTargetId?.trim();
+    if (existingTarget != null &&
+        existingTarget.isNotEmpty &&
+        incomingTokens.contains(existingTarget)) {
+      return true;
+    }
+    return false;
+  }
+
+  bool _sharesServerIdentity(Message existing, Message incoming) {
+    return _sharesServerIdentityValues(
+      existing,
+      id: incoming.id,
+      idAlias: incoming.idAlias,
+      editTargetId: incoming.editTargetId,
+    );
+  }
+
+  bool _isRecentlyLocallyEditedContent(String content) {
+    final norm = content.trim().toLowerCase().replaceAll(RegExp(r'\s+'), '');
+    if (norm.isEmpty) return false;
+    final editedAt = _recentlyEditedTexts[norm];
+    return editedAt != null &&
+        DateTime.now().difference(editedAt).inSeconds <= 15;
+  }
+
+  /// Perubahan teks bermakna dari server untuk pesan yang sudah ada dengan
+  /// identitas server yang sama dianggap sebagai edit in-place.
+  bool _isMeaningfulServerEdit({
+    required Message existing,
+    required String incomingContent,
+    required bool sameServerIdentity,
+  }) {
+    return Message.isMeaningfulServerEdit(
+      existingContent: existing.content,
+      incomingContent: incomingContent,
+      sameServerIdentity: sameServerIdentity,
+      existingIsEdited: existing.isEdited,
+      recentlyLocallyEdited: _isRecentlyLocallyEditedContent(
+        existing.content,
+      ),
+    );
+  }
+
+  /// Hapus bubble sementara dari TerimaSubSpv (temp_sub_) bila pesan resmi
+  /// dengan konten sama sudah ada, agar edit atau balasan Web Nobox AI
+  /// tidak menyisakan bubble Customer duplikat.
+  void _removeDuplicateTempSubBubbles() {
+    if (_messages.isEmpty) return;
+    String norm(String content) =>
+        content.trim().toLowerCase().replaceAll(RegExp(r'\s+'), '');
+    final confirmedContents = <String>{};
+    for (final m in _messages) {
+      if (m.id.startsWith('temp_sub_') || m.id.isEmpty) continue;
+      final n = norm(m.content);
+      if (n.isNotEmpty) confirmedContents.add(n);
+    }
+    if (confirmedContents.isEmpty) return;
+    _messages.removeWhere((m) {
+      if (!m.id.startsWith('temp_sub_')) return false;
+      final n = norm(m.content);
+      return n.isNotEmpty && confirmedContents.contains(n);
+    });
+  }
+
   void _addMessageInOrder(Message newMessage) {
-    if (newMessage.id.isNotEmpty && _deletedMessageIds.contains(newMessage.id)) {
+    if (newMessage.id.isNotEmpty &&
+        _deletedMessageIds.contains(newMessage.id)) {
       return;
     }
 
     // ANTI-DUPLICATE GUARD: Cegah penambahan bubble dengan ID atau alias yang sama
-    final cleanNew = newMessage.content.trim().toLowerCase().replaceAll(RegExp(r'\s+'), '');
+    final cleanNew = newMessage.content.trim().toLowerCase().replaceAll(
+      RegExp(r'\s+'),
+      '',
+    );
     final existingIdx = _messages.indexWhere((m) {
-      if (newMessage.id.isNotEmpty && m.id.isNotEmpty && m.id == newMessage.id) return true;
-      if (newMessage.idAlias != null && m.idAlias != null && m.idAlias == newMessage.idAlias && m.idAlias!.isNotEmpty) return true;
-      if (newMessage.editTargetId != null && (m.id == newMessage.editTargetId || m.idAlias == newMessage.editTargetId)) return true;
+      if (newMessage.id.isNotEmpty && m.id.isNotEmpty && m.id == newMessage.id)
+        return true;
+      if (newMessage.idAlias != null &&
+          m.idAlias != null &&
+          m.idAlias == newMessage.idAlias &&
+          m.idAlias!.isNotEmpty)
+        return true;
+      if (newMessage.editTargetId != null &&
+          (m.id == newMessage.editTargetId ||
+              m.idAlias == newMessage.editTargetId))
+        return true;
 
-      // Pencocokan pesan lokal sementara (temp_/pending) dengan pesan konfirmasi server yang baru masuk:
-      if (m.isMe && newMessage.isMe && (m.id.isEmpty || m.id.startsWith('temp_')) && newMessage.id.isNotEmpty && !newMessage.id.startsWith('temp_')) {
+      // Pencocokan bubble sementara (temp_/temp_sub_/pending) dengan pesan resmi server:
+      // Catatan: temp_sub_ kadang dibuat sebelum identitas pengirim lengkap tersedia,
+      // sehingga harus tetap tergantikan oleh pesan resmi server dengan konten yang sama.
+      final bool isLocalTemp = m.id.isEmpty || m.id.startsWith('temp_');
+      final bool isConfirmedServer =
+          newMessage.id.isNotEmpty && !newMessage.id.startsWith('temp_');
+      if (isLocalTemp &&
+          isConfirmedServer &&
+          (m.id.startsWith('temp_sub_') || m.isMe == newMessage.isMe)) {
         if (m.messageType == newMessage.messageType) {
-          final cleanM = m.content.trim().toLowerCase().replaceAll(RegExp(r'\s+'), '');
-          final bool isBothImage = m.messageType == MessageType.image && newMessage.messageType == MessageType.image;
-          final bool isContentMatch = (cleanM.isNotEmpty && cleanNew.isNotEmpty && cleanM == cleanNew) ||
+          final cleanM = m.content.trim().toLowerCase().replaceAll(
+            RegExp(r'\s+'),
+            '',
+          );
+          final bool isBothImage =
+              m.messageType == MessageType.image &&
+              newMessage.messageType == MessageType.image;
+          final bool isContentMatch =
+              (cleanM.isNotEmpty &&
+                  cleanNew.isNotEmpty &&
+                  cleanM == cleanNew) ||
               isBothImage ||
               (cleanM.contains('photo') && cleanNew.contains('photo'));
           if (isContentMatch) {
             if (m.rawTime.isNotEmpty && newMessage.rawTime.isNotEmpty) {
               try {
-                final tm = DateTime.parse(m.rawTime.replaceFirst(' ', 'T').replaceAll('ZZ', 'Z'));
-                final tn = DateTime.parse(newMessage.rawTime.replaceFirst(' ', 'T').replaceAll('ZZ', 'Z'));
+                final tm = DateTime.parse(
+                  m.rawTime.replaceFirst(' ', 'T').replaceAll('ZZ', 'Z'),
+                );
+                final tn = DateTime.parse(
+                  newMessage.rawTime
+                      .replaceFirst(' ', 'T')
+                      .replaceAll('ZZ', 'Z'),
+                );
                 if (tn.difference(tm).inSeconds.abs() <= 120) return true;
               } catch (_) {
                 return true;
@@ -358,21 +525,41 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
 
     if (existingIdx != -1) {
       final old = _messages[existingIdx];
-      final bool isEdited = old.isEdited || newMessage.isEdited;
-      // Jangan timpa pesan yang sudah diedit dengan pesan lama dari server yang belum terupdate status editnya
-      final String finalContent = (old.isEdited && !newMessage.isEdited)
-          ? old.content
-          : (newMessage.content.isNotEmpty && !isUnsupportedWhatsAppContent(newMessage.content)
-              ? newMessage.content
-              : old.content);
+      final bool sameServerIdentity = _sharesServerIdentity(old, newMessage);
+      final bool isServerMeaningfulEdit = _isMeaningfulServerEdit(
+        existing: old,
+        incomingContent: newMessage.content,
+        sameServerIdentity: sameServerIdentity,
+      );
+      final bool newContentUsable =
+          newMessage.content.isNotEmpty &&
+          !isUnsupportedWhatsAppContent(newMessage.content);
+      // Jangan timpa pesan yang sudah diedit dengan pesan lama dari server yang belum terupdate status editnya,
+      // kecuali perubahan teks bermakna dari server dengan identitas pesan yang sama.
+      final String finalContent =
+          newContentUsable &&
+              (newMessage.isEdited || isServerMeaningfulEdit || !old.isEdited)
+          ? newMessage.content
+          : old.content;
       _messages[existingIdx] = old.copyWith(
-        id: (old.id.isEmpty || old.id.startsWith('temp_')) && newMessage.id.isNotEmpty ? newMessage.id : old.id,
-        idAlias: (old.idAlias == null || old.idAlias!.isEmpty) && newMessage.idAlias != null ? newMessage.idAlias : old.idAlias,
+        id:
+            (old.id.isEmpty || old.id.startsWith('temp_')) &&
+                newMessage.id.isNotEmpty
+            ? newMessage.id
+            : old.id,
+        idAlias:
+            (old.idAlias == null || old.idAlias!.isEmpty) &&
+                newMessage.idAlias != null
+            ? newMessage.idAlias
+            : old.idAlias,
         content: finalContent,
         ack: newMessage.ack > old.ack ? newMessage.ack : old.ack,
         status: newMessage.ack >= 3 ? MessageStatus.delivered : old.status,
-        imageUrl: (newMessage.imageUrl != null && newMessage.imageUrl!.isNotEmpty) ? newMessage.imageUrl : old.imageUrl,
-        isEdited: isEdited,
+        imageUrl:
+            (newMessage.imageUrl != null && newMessage.imageUrl!.isNotEmpty)
+            ? newMessage.imageUrl
+            : old.imageUrl,
+        isEdited: old.isEdited || newMessage.isEdited || isServerMeaningfulEdit,
       );
       return;
     }
@@ -440,7 +627,8 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
         }
         if (m.editTargetId != null && m.editTargetId!.isNotEmpty) {
           mIds.add(m.editTargetId!);
-          if (m.editTargetId!.contains('_')) mIds.add(m.editTargetId!.split('_').last);
+          if (m.editTargetId!.contains('_'))
+            mIds.add(m.editTargetId!.split('_').last);
         }
 
         if (candidateIds.any((cid) => mIds.contains(cid))) return true;
@@ -459,7 +647,10 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
               final isCidNumeric = RegExp(r'^[0-9]+$').hasMatch(cid);
               final isMidNumeric = RegExp(r'^[0-9]+$').hasMatch(mid);
               if (!isCidNumeric || !isMidNumeric) {
-                if (mid.endsWith(cid) || cid.endsWith(mid) || mid.contains(cid) || cid.contains(mid)) {
+                if (mid.endsWith(cid) ||
+                    cid.endsWith(mid) ||
+                    mid.contains(cid) ||
+                    cid.contains(mid)) {
                   return true;
                 }
               }
@@ -474,21 +665,38 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
 
     // 3. Fallback content + sender + time match jika ID belum sinkron (hanya untuk pesan lokal temp_/kosong)
     if (content != null && content.isNotEmpty && isMe != null) {
-      final cleanContent = content.trim().toLowerCase().replaceAll(RegExp(r'\s+'), '');
-      final incomingHasRealId = id != null && id.isNotEmpty && !id.startsWith('temp_');
+      final cleanContent = content.trim().toLowerCase().replaceAll(
+        RegExp(r'\s+'),
+        '',
+      );
+      final incomingHasRealId =
+          id != null && id.isNotEmpty && !id.startsWith('temp_');
       return _messages.indexWhere((m) {
-        if (m.isMe != isMe || m.isSystemMessage || m.messageType != MessageType.text) return false;
+        if (m.isMe != isMe ||
+            m.isSystemMessage ||
+            m.messageType != MessageType.text)
+          return false;
         final existingHasRealId = m.id.isNotEmpty && !m.id.startsWith('temp_');
         if (incomingHasRealId && existingHasRealId && m.id != id) return false;
-        final cleanM = m.content.trim().toLowerCase().replaceAll(RegExp(r'\s+'), '');
-        final bool isContentMatched = (cleanM.isNotEmpty && cleanContent.isNotEmpty && cleanM == cleanContent) ||
+        final cleanM = m.content.trim().toLowerCase().replaceAll(
+          RegExp(r'\s+'),
+          '',
+        );
+        final bool isContentMatched =
+            (cleanM.isNotEmpty &&
+                cleanContent.isNotEmpty &&
+                cleanM == cleanContent) ||
             Message.isLocationMatch(m.content, content);
         if (isContentMatched) {
           if (time != null && m.time.isNotEmpty && m.time == time) return true;
           if (rawTime != null && rawTime.isNotEmpty && m.rawTime.isNotEmpty) {
             try {
-              final t1 = DateTime.parse(m.rawTime.replaceFirst(' ', 'T').replaceAll('ZZ', 'Z'));
-              final t2 = DateTime.parse(rawTime.replaceFirst(' ', 'T').replaceAll('ZZ', 'Z'));
+              final t1 = DateTime.parse(
+                m.rawTime.replaceFirst(' ', 'T').replaceAll('ZZ', 'Z'),
+              );
+              final t2 = DateTime.parse(
+                rawTime.replaceFirst(' ', 'T').replaceAll('ZZ', 'Z'),
+              );
               if (t1.difference(t2).inSeconds.abs() <= 60) return true;
             } catch (_) {}
           }
@@ -510,6 +718,8 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
       for (final key in keys) {
         final delList = prefs.getStringList('deleted_ids_$key');
         if (delList != null) _deletedMessageIds.addAll(delList);
+        final editedList = prefs.getStringList('edited_ids_$key');
+        if (editedList != null) _editedMessageIds.addAll(editedList);
       }
 
       for (final key in keys) {
@@ -530,6 +740,11 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
                 }
                 return true;
               })
+              .map(
+                (m) => _isPersistedEditedMessage(m) && !m.isEdited
+                    ? m.copyWith(isEdited: true)
+                    : m,
+              )
               .toList();
           if (restored.isNotEmpty) {
             debugPrint(
@@ -564,9 +779,9 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
                     !_deletedMessageIds.contains(c.message.id),
               )
               .toList();
-          _localSentCache[chat.id] = loaded;
+          _localSentCache[_localSentKey] = loaded;
           debugPrint(
-            'ChatDetail: ⚡ RESTORED ${_localSentCache[chat.id]!.length} _localSentCache items from key sent_cache_$key',
+            'ChatDetail: ⚡ RESTORED ${_localSentCache[_localSentKey]!.length} _localSentCache items from key sent_cache_$key',
           );
           break;
         }
@@ -580,6 +795,40 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
   Message? _repliedMessage;
   Message? _editingMessage;
   final Map<String, DateTime> _recentlyEditedTexts = {};
+  final Set<String> _editedMessageIds = {};
+
+  bool _isPersistedEditedMessage(Message msg) {
+    if (msg.isEdited) return true;
+    if (msg.id.isNotEmpty && _editedMessageIds.contains(msg.id)) return true;
+    if (msg.idAlias != null &&
+        msg.idAlias!.isNotEmpty &&
+        _editedMessageIds.contains(msg.idAlias!)) {
+      return true;
+    }
+    return false;
+  }
+
+  void _markMessageAsEditedPersisted(Message msg) {
+    bool added = false;
+    if (msg.id.isNotEmpty && !msg.id.startsWith('temp_')) {
+      added = _editedMessageIds.add(msg.id) || added;
+    }
+    if (msg.idAlias != null && msg.idAlias!.isNotEmpty) {
+      added = _editedMessageIds.add(msg.idAlias!) || added;
+    }
+    if (!added) return;
+    unawaited(() async {
+      try {
+        final prefs = await SharedPreferences.getInstance();
+        for (final key in _getPersistenceKeys()) {
+          await prefs.setStringList(
+            'edited_ids_$key',
+            _editedMessageIds.toList(),
+          );
+        }
+      } catch (_) {}
+    }());
+  }
   Timer? _subSpvSyncTimer;
   ChatStatusProvider? _statusProvider;
   ChatProvider? _chatProvider;
@@ -1125,6 +1374,213 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
 
   String _debugApiState = '';
 
+  /// Menormalisasi flag `isMe` menggunakan identitas akun bisnis dan identitas pelanggan
+  /// pada room aktif agar balasan dari NoBox AI maupun agen selalu tampil di sisi kanan.
+  bool _isCustomerSender(Message m) {
+    String normDigits(String raw) {
+      final d = raw.replaceAll(RegExp(r'[^0-9]'), '');
+      if (d.startsWith('08')) return '628${d.substring(2)}';
+      if (d.startsWith('8') && d.length >= 9 && d.length <= 13) {
+        return '62$d';
+      }
+      return d;
+    }
+
+    final customerIdentifiers = <String>{
+      for (final raw in [
+        chat.effectiveIdExt,
+        chat.extId,
+        chat.ctRealId,
+        chat.contactId,
+        chat.link,
+      ])
+        if (raw.trim().isNotEmpty && raw.trim() != '0') ...[
+          raw.replaceAll(RegExp(r'[^0-9]'), ''),
+          normDigits(raw),
+        ],
+    }..removeWhere((s) => s.isEmpty);
+
+    final rawFrom = (m.fromId ?? '').replaceAll(RegExp(r'[^0-9]'), '');
+    final normFrom = normDigits(m.fromId ?? '');
+    return (rawFrom.isNotEmpty && customerIdentifiers.contains(rawFrom)) ||
+        (normFrom.isNotEmpty && customerIdentifiers.contains(normFrom));
+  }
+
+  bool _isWithinSeconds(String rawTimeA, String rawTimeB, int maxSeconds) {
+    if (rawTimeA.isEmpty || rawTimeB.isEmpty) return true;
+    try {
+      String norm(String s) {
+        var t = s.trim().replaceFirst(' ', 'T').replaceAll('ZZ', 'Z');
+        if (!t.endsWith('Z') && !t.contains('+') && t.length >= 19) {
+          t += 'Z';
+        }
+        return t;
+      }
+
+      final a = DateTime.parse(norm(rawTimeA)).toUtc();
+      final b = DateTime.parse(norm(rawTimeB)).toUtc();
+      return a.difference(b).inSeconds.abs() <= maxSeconds;
+    } catch (_) {
+      return true;
+    }
+  }
+
+  bool _matchesPendingLocalSent(
+    String content, {
+    String? fromId,
+    String? rawTime,
+  }) {
+    final clean = content.trim().toLowerCase().replaceAll(RegExp(r'\s+'), '');
+    if (clean.isEmpty) return false;
+    if (fromId != null &&
+        fromId.trim().isNotEmpty &&
+        _isCustomerSender(
+          Message(content: content, isMe: false, time: '', fromId: fromId),
+        )) {
+      return false;
+    }
+    final targetTime =
+        (rawTime != null && rawTime.isNotEmpty)
+            ? rawTime
+            : DateTime.now().toUtc().toIso8601String();
+    return _messages.any(
+      (m) =>
+          m.isMe &&
+          m.content.trim().toLowerCase().replaceAll(RegExp(r'\s+'), '') ==
+              clean &&
+          (m.id.isEmpty ||
+              m.id.startsWith('temp_') ||
+              _isWithinSeconds(m.rawTime, targetTime, 120)),
+    );
+  }
+
+  bool _matchesRecentOwnReplyEcho(
+    String content, {
+    String? rawTime,
+    String? replyTargetId,
+  }) {
+    final clean = content.trim().toLowerCase().replaceAll(RegExp(r'\s+'), '');
+    final targetId = (replyTargetId ?? '').trim();
+    final hasReplyTarget =
+        targetId.isNotEmpty && targetId != '0' && targetId != 'null';
+    if (clean.isEmpty && !hasReplyTarget) return false;
+
+    final targetTime =
+        (rawTime != null && rawTime.isNotEmpty)
+            ? rawTime
+            : DateTime.now().toUtc().toIso8601String();
+
+    bool isRecentSent(Message m) =>
+        m.id.isEmpty ||
+        m.id.startsWith('temp_') ||
+        _isWithinSeconds(m.rawTime, targetTime, 120);
+
+    // Identitas reply: echo dari reply kita selalu membawa ReplyId yang sama
+    // dengan pesan yang kita kutip. Ini membedakannya dari pesan customer asli
+    // yang kebetulan membalas pesan lain.
+    if (hasReplyTarget) {
+      final isOwnReplyEcho = _messages.any((m) {
+        if (!m.isMe || m.isSystemMessage || m.repliedMessage == null) {
+          return false;
+        }
+        final localTargetId = m.effectiveReplyId?.trim() ?? '';
+        if (localTargetId.isEmpty || localTargetId != targetId) return false;
+        if (!isRecentSent(m)) return false;
+        if (clean.isEmpty) return true;
+
+        final localClean = m.content.trim().toLowerCase().replaceAll(
+          RegExp(r'\s+'),
+          '',
+        );
+        if (localClean.isEmpty) return true;
+        // Server terkadang menambahkan konteks kutipan di DEPAN Msg echo,
+        // jadi teks lokal harus menjadi bagian akhir teks echo (bukan substring bebas),
+        // agar pesan customer asli tidak ikut tertelan.
+        return localClean == clean ||
+            (localClean.length >= 3 && clean.endsWith(localClean));
+      });
+      if (isOwnReplyEcho) {
+        debugPrint(
+          'ChatDetail: 🔁 Reply echo dikenali via ReplyId=$targetId — mencegah bubble customer duplikat.',
+        );
+        return true;
+      }
+    }
+
+    if (clean.isEmpty) return false;
+    return _messages.any(
+      (m) =>
+          m.isMe &&
+          m.repliedMessage != null &&
+          m.content.trim().toLowerCase().replaceAll(RegExp(r'\s+'), '') ==
+              clean &&
+          (m.id.isEmpty ||
+              m.id.startsWith('temp_') ||
+              _isWithinSeconds(m.rawTime, targetTime, 30)),
+    );
+  }
+
+  Message _normalizeMessageDirection(Message m) {
+    if (m.isSystemMessage) return m;
+
+    String normDigits(String raw) {
+      final d = raw.replaceAll(RegExp(r'[^0-9]'), '');
+      if (d.startsWith('08')) return '628${d.substring(2)}';
+      if (d.startsWith('8') && d.length >= 9 && d.length <= 13) {
+        return '62$d';
+      }
+      return d;
+    }
+
+    final customerIdentifiers = <String>{
+      for (final raw in [
+        chat.effectiveIdExt,
+        chat.extId,
+        chat.ctRealId,
+        chat.contactId,
+        chat.link,
+      ])
+        if (raw.trim().isNotEmpty && raw.trim() != '0') ...[
+          raw.replaceAll(RegExp(r'[^0-9]'), ''),
+          normDigits(raw),
+        ],
+    }..removeWhere((s) => s.isEmpty);
+
+    final rawTo = (m.toId ?? '').replaceAll(RegExp(r'[^0-9]'), '');
+    final normTo = normDigits(m.toId ?? '');
+    final rawFrom = (m.fromId ?? '').replaceAll(RegExp(r'[^0-9]'), '');
+    final normFrom = normDigits(m.fromId ?? '');
+
+    final bool fromCustomer =
+        (rawFrom.isNotEmpty && customerIdentifiers.contains(rawFrom)) ||
+        (normFrom.isNotEmpty && customerIdentifiers.contains(normFrom));
+    final bool toCustomer =
+        (rawTo.isNotEmpty && customerIdentifiers.contains(rawTo)) ||
+        (normTo.isNotEmpty && customerIdentifiers.contains(normTo));
+
+    final rawAcc = chat.accountId.replaceAll(RegExp(r'[^0-9]'), '');
+    final normAcc = normDigits(chat.accountId);
+    final bool fromOurAccount =
+        rawAcc.isNotEmpty &&
+        rawAcc != '0' &&
+        (rawFrom == rawAcc || (normAcc.isNotEmpty && normFrom == normAcc));
+
+    if (!m.isMe && fromOurAccount && !fromCustomer) {
+      return m.copyWith(isMe: true);
+    }
+
+    if (!chat.isGroupChat && customerIdentifiers.isNotEmpty) {
+      if (toCustomer && !fromCustomer) {
+        return m.copyWith(isMe: true);
+      }
+      if (!m.isMe && fromCustomer && !toCustomer) {
+        return m.copyWith(isMe: false);
+      }
+    }
+
+    return m;
+  }
+
   // FITUR: Memuat Daftar Pesan (API Call)
   // FUNGSI: Mengambil daftar pesan dari backend untuk ruang chat aktif (menggunakan GraphQL/REST) atau arsip (REST), kemudian di-parse ke model Message.
   void _loadInitialMessages() async {
@@ -1260,11 +1716,13 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
             // Parse ke List<Message>
             try {
               _messages = messagesList.map((json) {
-                return Message.fromJson(
-                  json,
-                  currentUserEmail,
-                  tenantId: _chatService.currentTenantId,
-                  contactId: chat.contactId,
+                return _normalizeMessageDirection(
+                  Message.fromJson(
+                    json,
+                    currentUserEmail,
+                    tenantId: _chatService.currentTenantId,
+                    contactId: chat.contactId,
+                  ),
                 );
               }).toList();
               _debugApiState =
@@ -1381,62 +1839,10 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
                   } catch (e) {}
                 }
 
-                // Lakukan sorting lokal untuk memastikan urutan sesuai waktu
-                String normDigits(String raw) {
-                  final d = raw.replaceAll(RegExp(r'[^0-9]'), '');
-                  if (d.startsWith('08')) return '628${d.substring(2)}';
-                  if (d.startsWith('8') && d.length >= 9 && d.length <= 13) {
-                    return '62$d';
-                  }
-                  return d;
-                }
-
-                final customerIdentifiers = <String>{
-                  for (final raw in [
-                    chat.effectiveIdExt,
-                    chat.extId,
-                    chat.ctRealId,
-                    chat.contactId,
-                    chat.link,
-                  ])
-                    if (raw.trim().isNotEmpty && raw.trim() != '0') ...[
-                      raw.replaceAll(RegExp(r'[^0-9]'), ''),
-                      normDigits(raw),
-                    ],
-                }..removeWhere((s) => s.isEmpty);
-
-                final sortedList = List<Message>.from(response.data!).map((m) {
-                  if (!m.isSystemMessage && customerIdentifiers.isNotEmpty) {
-                    final rawTo = (m.toId ?? '').replaceAll(
-                      RegExp(r'[^0-9]'),
-                      '',
-                    );
-                    final normTo = normDigits(m.toId ?? '');
-                    final rawFrom = (m.fromId ?? '').replaceAll(
-                      RegExp(r'[^0-9]'),
-                      '',
-                    );
-                    final normFrom = normDigits(m.fromId ?? '');
-
-                    final bool toCustomer =
-                        (rawTo.isNotEmpty &&
-                            customerIdentifiers.contains(rawTo)) ||
-                        (normTo.isNotEmpty &&
-                            customerIdentifiers.contains(normTo));
-                    final bool fromCustomer =
-                        (rawFrom.isNotEmpty &&
-                            customerIdentifiers.contains(rawFrom)) ||
-                        (normFrom.isNotEmpty &&
-                            customerIdentifiers.contains(normFrom));
-
-                    if (toCustomer && !fromCustomer) {
-                      m = m.copyWith(isMe: true);
-                    } else if (fromCustomer && !toCustomer) {
-                      m = m.copyWith(isMe: false);
-                    }
-                  }
-                  return m;
-                }).toList();
+                // Normalisasi arah pesan (isMe) dan sorting lokal agar urutan sesuai waktu
+                final sortedList = List<Message>.from(
+                  response.data!,
+                ).map(_normalizeMessageDirection).toList();
                 sortedList.sort((a, b) {
                   if (a.rawTime.isEmpty || b.rawTime.isEmpty) return 0;
                   try {
@@ -1466,7 +1872,53 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
                 final List<Message> mergedList = [];
                 final Set<String> seenApiKeys = {};
 
-                for (final msg in sortedList) {
+                final listForMerge = sortedList.map((rawMsg) {
+            if (!rawMsg.isMe &&
+                (_matchesPendingLocalSent(
+                      rawMsg.content,
+                      fromId: rawMsg.fromId,
+                      rawTime: rawMsg.rawTime,
+                    ) ||
+                    _matchesRecentOwnReplyEcho(
+                      rawMsg.content,
+                      rawTime: rawMsg.rawTime,
+                      replyTargetId: rawMsg.effectiveReplyId,
+                    ))) {
+              return rawMsg.copyWith(isMe: true);
+            }
+            return rawMsg;
+          });
+          final outgoingRepliesInBatch = sortedList
+              .where((m) => m.isMe && m.repliedMessage != null)
+              .toList();
+          for (final msg in listForMerge) {
+                  // Jika server mengembalikan echo duplikat (isMe: false) untuk reply keluar yang sudah ada di batch yang sama, lewati
+                  if (!msg.isMe &&
+                      outgoingRepliesInBatch.any((outMsg) {
+                        if (msg.idAlias != null &&
+                            msg.idAlias!.isNotEmpty &&
+                            (outMsg.idAlias == msg.idAlias ||
+                                outMsg.id == msg.idAlias)) {
+                          return true;
+                        }
+                        final cleanOut = outMsg.content
+                            .trim()
+                            .toLowerCase()
+                            .replaceAll(RegExp(r'\s+'), '');
+                        final cleanIn = msg.content
+                            .trim()
+                            .toLowerCase()
+                            .replaceAll(RegExp(r'\s+'), '');
+                        return cleanOut.isNotEmpty &&
+                            cleanOut == cleanIn &&
+                            _isWithinSeconds(
+                              outMsg.rawTime,
+                              msg.rawTime,
+                              30,
+                            );
+                      })) {
+                    continue;
+                  }
                   // Tambahkan sedikit salt dari time/content untuk mencegah penimpaan pesan yang dikirim sangat cepat
                   final k = msg.id.isNotEmpty && msg.id != '0'
                       ? '${msg.id}_${msg.content.hashCode}'
@@ -1496,18 +1948,44 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
 
                   // 1. Cek apakah pesan lokal ini sudah ada di mergedList (berdasarkan ID, Alias, atau konten + waktu)
                   final existingServerIdx = mergedList.indexWhere((s) {
-                    if (localMsg.id.isNotEmpty && s.id.isNotEmpty && s.id == localMsg.id) return true;
-                    if (localMsg.idAlias != null && s.idAlias != null && s.idAlias == localMsg.idAlias && s.idAlias!.isNotEmpty) return true;
-                    if (s.isMe == localMsg.isMe && s.messageType == localMsg.messageType) {
-                      final cleanS = s.content.trim().toLowerCase().replaceAll(RegExp(r'\s+'), '');
-                      final cleanL = localMsg.content.trim().toLowerCase().replaceAll(RegExp(r'\s+'), '');
-                      if (cleanS.isNotEmpty && cleanL.isNotEmpty && cleanS == cleanL) {
+                    if (localMsg.id.isNotEmpty &&
+                        s.id.isNotEmpty &&
+                        s.id == localMsg.id)
+                      return true;
+                    if (localMsg.idAlias != null &&
+                        s.idAlias != null &&
+                        s.idAlias == localMsg.idAlias &&
+                        s.idAlias!.isNotEmpty)
+                      return true;
+                    if (s.isMe == localMsg.isMe &&
+                        s.messageType == localMsg.messageType) {
+                      final cleanS = s.content.trim().toLowerCase().replaceAll(
+                        RegExp(r'\s+'),
+                        '',
+                      );
+                      final cleanL = localMsg.content
+                          .trim()
+                          .toLowerCase()
+                          .replaceAll(RegExp(r'\s+'), '');
+                      if (cleanS.isNotEmpty &&
+                          cleanL.isNotEmpty &&
+                          cleanS == cleanL) {
                         if (s.time == localMsg.time) return true;
-                        if (s.rawTime.isNotEmpty && localMsg.rawTime.isNotEmpty) {
+                        if (s.rawTime.isNotEmpty &&
+                            localMsg.rawTime.isNotEmpty) {
                           try {
-                            final ta = DateTime.parse(s.rawTime.replaceFirst(' ', 'T').replaceAll('ZZ', 'Z'));
-                            final tb = DateTime.parse(localMsg.rawTime.replaceFirst(' ', 'T').replaceAll('ZZ', 'Z'));
-                            if (ta.difference(tb).inSeconds.abs() <= 90) return true;
+                            final ta = DateTime.parse(
+                              s.rawTime
+                                  .replaceFirst(' ', 'T')
+                                  .replaceAll('ZZ', 'Z'),
+                            );
+                            final tb = DateTime.parse(
+                              localMsg.rawTime
+                                  .replaceFirst(' ', 'T')
+                                  .replaceAll('ZZ', 'Z'),
+                            );
+                            if (ta.difference(tb).inSeconds.abs() <= 90)
+                              return true;
                           } catch (_) {}
                         }
                       }
@@ -1516,12 +1994,40 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
                   });
 
                   if (existingServerIdx != -1) {
-                    // Pesan sudah ada di server! Jika versi lokal ditandai diedit, pertahankan status editnya
+                    // Pesan sudah ada di server! Jika versi lokal ditandai diedit, pertahankan status editnya.
+                    // Konten yang berubah tanpa flag/event edit resmi TIDAK boleh menandai pesan sebagai diedit.
                     final sMsg = mergedList[existingServerIdx];
+                    final bool sameServerIdentity = _sharesServerIdentity(
+                      localMsg,
+                      sMsg,
+                    );
+                    final bool serverChangedExistingText =
+                        sameServerIdentity &&
+                        Message.isMeaningfulTextEdit(
+                          localMsg.content,
+                          sMsg.content,
+                        );
                     if (localMsg.isEdited && !sMsg.isEdited) {
+                      // Pertahankan hasil edit lokal & badge tanpa bergantung pada
+                      // _recentlyEditedTexts (yang kosong setelah restart), jangan
+                      // revert ke teks server lama.
                       mergedList[existingServerIdx] = sMsg.copyWith(
                         content: localMsg.content,
                         isEdited: true,
+                      );
+                      _markMessageAsEditedPersisted(
+                        mergedList[existingServerIdx],
+                      );
+                    } else if (!localMsg.isEdited &&
+                        !sMsg.isEdited &&
+                        serverChangedExistingText) {
+                      // Server mengembalikan teks berbeda untuk pesan yang sama
+                      // (identitas server sama) -> edit in-place dari server.
+                      mergedList[existingServerIdx] = sMsg.copyWith(
+                        isEdited: true,
+                      );
+                      _markMessageAsEditedPersisted(
+                        mergedList[existingServerIdx],
                       );
                     }
                     continue; // Jangan tambahkan duplikat!
@@ -1552,8 +2058,11 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
                         if (localCandidate == null || localCandidate.isEmpty) {
                           continue;
                         }
-                        final localFileName =
-                            localCandidate.split('?').first.split('/').last;
+                        final localFileName = localCandidate
+                            .split('?')
+                            .first
+                            .split('/')
+                            .last;
                         if (serverUrl.isNotEmpty &&
                             (localCandidate == serverUrl ||
                                 (localFileName.isNotEmpty &&
@@ -1570,7 +2079,9 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
                           localMsg.rawTime.isNotEmpty) {
                         try {
                           final ta = DateTime.parse(
-                            s.rawTime.replaceFirst(' ', 'T').replaceAll('ZZ', 'Z'),
+                            s.rawTime
+                                .replaceFirst(' ', 'T')
+                                .replaceAll('ZZ', 'Z'),
                           );
                           final tb = DateTime.parse(
                             localMsg.rawTime
@@ -1612,6 +2123,28 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
                         }
                       } catch (_) {}
                     }
+                    // c. Echo reply: identitas pesan yang dikutip sama + waktu berdekatan
+                    if (s.isMe == localMsg.isMe &&
+                        s.repliedMessage != null &&
+                        localMsg.repliedMessage != null &&
+                        s.effectiveReplyId != null &&
+                        s.effectiveReplyId == localMsg.effectiveReplyId &&
+                        _isWithinSeconds(s.rawTime, localMsg.rawTime, 120)) {
+                      final cleanS = s.content.trim().toLowerCase().replaceAll(
+                        RegExp(r'\s+'),
+                        '',
+                      );
+                      final cleanL = localMsg.content
+                          .trim()
+                          .toLowerCase()
+                          .replaceAll(RegExp(r'\s+'), '');
+                      if (cleanS.isEmpty ||
+                          cleanL.isEmpty ||
+                          cleanS == cleanL ||
+                          (cleanL.length >= 3 && cleanS.endsWith(cleanL))) {
+                        return true;
+                      }
+                    }
                     return false;
                   });
 
@@ -1652,63 +2185,137 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
                 // FIX: Konsolidasi pesan edit protokol yang memiliki editTargetId spesifik pada riwayat percakapan
                 final Set<Message> protocolMessagesToRemove = {};
                 for (final editProtocolMsg in finalSorted) {
-                  if (protocolMessagesToRemove.contains(editProtocolMsg)) continue;
+                  if (protocolMessagesToRemove.contains(editProtocolMsg))
+                    continue;
 
                   final targetId = editProtocolMsg.editTargetId;
                   // Hanya cari dan gabungkan jika ada targetId terpisah (berbeda dengan ID pesan ini)
-                  if (targetId != null && targetId.isNotEmpty && targetId != editProtocolMsg.id) {
-                    final targetIdx = finalSorted.indexWhere((m) =>
-                        m != editProtocolMsg &&
-                        !protocolMessagesToRemove.contains(m) &&
-                        (m.id == targetId ||
-                            m.idAlias == targetId ||
-                            (m.idAlias != null && (m.idAlias!.endsWith(targetId) || targetId.endsWith(m.idAlias!))) ||
-                            (m.id.isNotEmpty && (m.id.endsWith(targetId) || targetId.endsWith(m.id)))));
+                  if (targetId != null &&
+                      targetId.isNotEmpty &&
+                      targetId != editProtocolMsg.id) {
+                    final targetIdx = finalSorted.indexWhere(
+                      (m) =>
+                          m != editProtocolMsg &&
+                          !protocolMessagesToRemove.contains(m) &&
+                          (m.id == targetId ||
+                              m.idAlias == targetId ||
+                              (m.idAlias != null &&
+                                  (m.idAlias!.endsWith(targetId) ||
+                                      targetId.endsWith(m.idAlias!))) ||
+                              (m.id.isNotEmpty &&
+                                  (m.id.endsWith(targetId) ||
+                                      targetId.endsWith(m.id)))),
+                    );
 
                     if (targetIdx != -1) {
                       final old = finalSorted[targetIdx];
-                      final bool isChanged = editProtocolMsg.content.isNotEmpty &&
-                          !isUnsupportedWhatsAppContent(editProtocolMsg.content);
-                      finalSorted[targetIdx] = old.copyWith(
-                        content: isChanged ? editProtocolMsg.content : old.content,
-                        isEdited: true,
-                      );
+                      final bool isChanged =
+                          editProtocolMsg.content.isNotEmpty &&
+                          !isUnsupportedWhatsAppContent(
+                            editProtocolMsg.content,
+                          ) &&
+                          editProtocolMsg.content.trim() != old.content.trim();
+                      if (isChanged || old.isEdited) {
+                        finalSorted[targetIdx] = old.copyWith(
+                          content: isChanged
+                              ? editProtocolMsg.content
+                              : old.content,
+                          isEdited: true,
+                        );
+                      } else {
+                        // Protocol edit resmi: tandai diedit meski teks kebetulan sama.
+                        finalSorted[targetIdx] = old.copyWith(isEdited: true);
+                      }
                       protocolMessagesToRemove.add(editProtocolMsg);
                     }
-                  } else if (isUnsupportedWhatsAppContent(editProtocolMsg.content) &&
+                  } else if (isUnsupportedWhatsAppContent(
+                        editProtocolMsg.content,
+                      ) &&
                       editProtocolMsg.messageType == MessageType.text) {
                     protocolMessagesToRemove.add(editProtocolMsg);
                   }
                 }
-                finalSorted.removeWhere((m) => protocolMessagesToRemove.contains(m));
+                finalSorted.removeWhere(
+                  (m) => protocolMessagesToRemove.contains(m),
+                );
 
                 // FIX ANTI-DUPLIKASI FINAL: Gabungkan pesan-pesan yang memiliki pengirim, teks, dan waktu yang sama
                 final List<Message> fullyDeduped = [];
                 for (final m in finalSorted) {
                   if (protocolMessagesToRemove.contains(m)) continue;
-                  if (m.id.isNotEmpty && _deletedMessageIds.contains(m.id)) continue;
+                  if (m.id.isNotEmpty && _deletedMessageIds.contains(m.id))
+                    continue;
 
                   final existingDupIdx = fullyDeduped.indexWhere((existing) {
-                    if (m.id.isNotEmpty && existing.id.isNotEmpty && m.id == existing.id) return true;
-                    if (m.idAlias != null && existing.idAlias != null && m.idAlias == existing.idAlias && m.idAlias!.isNotEmpty) return true;
-                    if (m.isMe == existing.isMe && m.messageType == existing.messageType) {
-                      final c1 = m.content.trim().toLowerCase().replaceAll(RegExp(r'\s+'), '');
-                      final c2 = existing.content.trim().toLowerCase().replaceAll(RegExp(r'\s+'), '');
+                    if (m.id.isNotEmpty &&
+                        existing.id.isNotEmpty &&
+                        m.id == existing.id)
+                      return true;
+                    if (m.idAlias != null &&
+                        existing.idAlias != null &&
+                        m.idAlias == existing.idAlias &&
+                        m.idAlias!.isNotEmpty)
+                      return true;
+                    if (m.isMe == existing.isMe &&
+                        m.messageType == existing.messageType) {
+                      final c1 = m.content.trim().toLowerCase().replaceAll(
+                        RegExp(r'\s+'),
+                        '',
+                      );
+                      final c2 = existing.content
+                          .trim()
+                          .toLowerCase()
+                          .replaceAll(RegExp(r'\s+'), '');
+                      final bool hasTemp =
+                          m.id.isEmpty ||
+                          m.id.startsWith('temp_') ||
+                          existing.id.isEmpty ||
+                          existing.id.startsWith('temp_');
+                      final bool hasEditedFlag =
+                          m.isEdited || existing.isEdited;
                       if (c1.isNotEmpty && c1 == c2) {
-                        final bool hasTemp = m.id.isEmpty || m.id.startsWith('temp_') || existing.id.isEmpty || existing.id.startsWith('temp_');
-                        final bool hasEditedFlag = m.isEdited || existing.isEdited;
                         if (hasTemp || hasEditedFlag) {
                           if (m.time == existing.time) return true;
-                          if (m.rawTime.isNotEmpty && existing.rawTime.isNotEmpty) {
+                          if (m.rawTime.isNotEmpty &&
+                              existing.rawTime.isNotEmpty) {
                             try {
-                              final t1 = DateTime.parse(m.rawTime.replaceFirst(' ', 'T').replaceAll('ZZ', 'Z'));
-                              final t2 = DateTime.parse(existing.rawTime.replaceFirst(' ', 'T').replaceAll('ZZ', 'Z'));
-                              if (t1.difference(t2).inSeconds.abs() <= (hasEditedFlag ? 120 : 5)) return true;
+                              final t1 = DateTime.parse(
+                                m.rawTime
+                                    .replaceFirst(' ', 'T')
+                                    .replaceAll('ZZ', 'Z'),
+                              ).toUtc();
+                              final t2 = DateTime.parse(
+                                existing.rawTime
+                                    .replaceFirst(' ', 'T')
+                                    .replaceAll('ZZ', 'Z'),
+                              ).toUtc();
+                              if (t1.difference(t2).inSeconds.abs() <=
+                                  (hasEditedFlag ? 120 : 90))
+                                return true;
                             } catch (_) {}
                           } else if (hasEditedFlag) {
                             return true;
                           }
                         }
+                      } else if (hasEditedFlag &&
+                          m.isEdited != existing.isEdited &&
+                          m.rawTime.isNotEmpty &&
+                          existing.rawTime.isNotEmpty) {
+                        try {
+                          final t1 = DateTime.parse(
+                            m.rawTime
+                                .replaceFirst(' ', 'T')
+                                .replaceAll('ZZ', 'Z'),
+                          );
+                          final t2 = DateTime.parse(
+                            existing.rawTime
+                                .replaceFirst(' ', 'T')
+                                .replaceAll('ZZ', 'Z'),
+                          );
+                          if (t1.difference(t2).inSeconds.abs() <= 2) {
+                            return true;
+                          }
+                        } catch (_) {}
                       }
                     }
                     return false;
@@ -1717,18 +2324,36 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
                   if (existingDupIdx != -1) {
                     // Update metadata pesan yang sudah ada (pertahankan ID server yang valid & status isEdited)
                     final ex = fullyDeduped[existingDupIdx];
-                    final bool isContentChanged = m.content.isNotEmpty &&
+                    final bool isContentChanged =
+                        m.content.isNotEmpty &&
                         m.content.trim() != ex.content.trim() &&
                         !isUnsupportedWhatsAppContent(m.content);
+                    final bool isServerMeaningfulEdit = _isMeaningfulServerEdit(
+                      existing: ex,
+                      incomingContent: m.content,
+                      sameServerIdentity: _sharesServerIdentity(ex, m),
+                    );
                     // Jangan timpa pesan yang sudah berstatus diedit dengan konten lama dari pesan yang belum diedit
-                    final bool takeEditedContent = m.isEdited ||
+                    final bool takeEditedContent =
+                        m.isEdited ||
+                        isServerMeaningfulEdit ||
                         (isContentChanged && !ex.isEdited);
-                    final bool finalIsEdited = ex.isEdited || m.isEdited;
+                    final bool finalIsEdited =
+                        ex.isEdited || m.isEdited || isServerMeaningfulEdit;
+                    final bool exIsTemp =
+                        ex.id.isEmpty || ex.id.startsWith('temp_');
                     fullyDeduped[existingDupIdx] = ex.copyWith(
-                      id: (ex.id.isEmpty || ex.id.startsWith('temp_')) && m.id.isNotEmpty ? m.id : ex.id,
-                      idAlias: (m.idAlias != null && m.idAlias!.isNotEmpty && (ex.idAlias == null || ex.idAlias!.isEmpty))
+                      id: exIsTemp && m.id.isNotEmpty ? m.id : ex.id,
+                      idAlias:
+                          (m.idAlias != null &&
+                              m.idAlias!.isNotEmpty &&
+                              (ex.idAlias == null || ex.idAlias!.isEmpty))
                           ? m.idAlias
                           : ex.idAlias,
+                      time: exIsTemp && m.time.isNotEmpty ? m.time : ex.time,
+                      rawTime: exIsTemp && m.rawTime.isNotEmpty
+                          ? m.rawTime
+                          : ex.rawTime,
                       content: takeEditedContent ? m.content : ex.content,
                       isEdited: finalIsEdited,
                       ack: m.ack > ex.ack ? m.ack : ex.ack,
@@ -1739,7 +2364,13 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
                   }
                 }
 
-                _messages = fullyDeduped;
+                _messages = fullyDeduped
+                    .map(
+                      (m) => _isPersistedEditedMessage(m) && !m.isEdited
+                          ? m.copyWith(isEdited: true)
+                          : m,
+                    )
+                    .toList();
 
                 // FIX: Populate missing reply content from local list jika server gagal mengembalikan isi ReplyMsg
                 for (int i = 0; i < _messages.length; i++) {
@@ -1764,7 +2395,7 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
               }
               // *** MERGE LOCAL SENT CACHE ***
               // Tambahkan pesan yang sudah dikirim tapi belum dikonfirmasi server
-              final cache = _localSentCache[chat.id] ?? [];
+              final cache = _localSentCache[_localSentKey] ?? [];
               debugPrint(
                 'LocalCache: Found ${cache.length} items in cache for ${chat.id} before filter.',
               );
@@ -1797,7 +2428,8 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
                       (m.messageType == cached.message.messageType ||
                           m.messageType == MessageType.video) &&
                       m.isMe == cached.message.isMe) {
-                    final mUrl = m.videoUrl ?? m.imageUrl ?? m.documentUrl ?? '';
+                    final mUrl =
+                        m.videoUrl ?? m.imageUrl ?? m.documentUrl ?? '';
                     for (final cRaw in [
                       cached.message.imageUrl,
                       cached.message.videoUrl,
@@ -1820,7 +2452,9 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
                         cached.message.rawTime.isNotEmpty) {
                       try {
                         final mt = DateTime.parse(
-                          m.rawTime.replaceFirst(' ', 'T').replaceAll('ZZ', 'Z'),
+                          m.rawTime
+                              .replaceFirst(' ', 'T')
+                              .replaceAll('ZZ', 'Z'),
                         );
                         final ct = DateTime.parse(
                           cached.message.rawTime
@@ -1833,14 +2467,15 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
                   }
 
                   // FIX: Cek ID pesan terlebih dahulu. Jika ID sama, ini adalah pesan yang sama (meski diedit)
-                  if (cached.message.id.isNotEmpty && m.id.isNotEmpty && m.id == cached.message.id) {
+                  if (cached.message.id.isNotEmpty &&
+                      m.id.isNotEmpty &&
+                      m.id == cached.message.id) {
                     return true;
                   }
 
                   if (!m.isMe || m.content.trim().toLowerCase() != cContent)
                     return false;
-                  if (m.time == cTime)
-                    return true;
+                  if (m.time == cTime) return true;
 
                   // Toleransi perbedaan waktu (delay server)
                   if (m.rawTime.isNotEmpty &&
@@ -1875,7 +2510,7 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
               }
 
               // Update cache hanya dengan pesan yang benar-benar belum masuk server
-              _localSentCache[chat.id] = remainingCache;
+              _localSentCache[_localSentKey] = remainingCache;
               debugPrint(
                 'LocalCache: Cache updated. ${remainingCache.length} items remaining.',
               );
@@ -1909,15 +2544,26 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
                   final messageData =
                       recent['message'] as Map<String, dynamic>? ?? {};
                   final senderData = recent['sender'] as Map<String, dynamic>?;
-                  final parsedMsg = Message.fromJson(
-                    messageData,
-                    currentUserEmail,
-                    tenantId: _chatService.currentTenantId,
-                    contactId: chat.contactId,
+                  final parsedMsg = _normalizeMessageDirection(
+                    Message.fromJson(
+                      messageData,
+                      currentUserEmail,
+                      tenantId: _chatService.currentTenantId,
+                      contactId: chat.contactId,
+                    ),
                   );
                   Message newMsg = parsedMsg.copyWith(
                     status: MessageStatus.read,
                   );
+                  // Echo reply yang arahnya salah dari server tetap dianggap pesan kita
+                  if (!newMsg.isMe &&
+                      _matchesRecentOwnReplyEcho(
+                        newMsg.content,
+                        rawTime: newMsg.rawTime,
+                        replyTargetId: newMsg.effectiveReplyId,
+                      )) {
+                    newMsg = newMsg.copyWith(isMe: true);
+                  }
 
                   // FILTER: Jangan injeksi pesan Telegram "Saved Messages"
                   final sdrName =
@@ -1955,14 +2601,28 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
                     continue;
                   }
 
-                  // Cek apakah sudah ada di _messages
-                  final exists = _messages.any(
-                    (m) =>
-                        (m.id.isNotEmpty &&
-                            newMsg.id.isNotEmpty &&
-                            m.id == newMsg.id) ||
-                        (m.content == newMsg.content && m.time == newMsg.time),
-                  );
+                  // Cek apakah sudah ada di _messages (termasuk idAlias & echo reply keluar)
+                  final exists =
+                      _matchesRecentOwnReplyEcho(
+                        newMsg.content,
+                        rawTime: newMsg.rawTime,
+                        replyTargetId: newMsg.effectiveReplyId,
+                      ) ||
+                      _messages.any(
+                        (m) =>
+                            (m.id.isNotEmpty &&
+                                newMsg.id.isNotEmpty &&
+                                m.id == newMsg.id) ||
+                            (m.idAlias != null &&
+                                m.idAlias!.isNotEmpty &&
+                                (m.idAlias == newMsg.idAlias ||
+                                    m.idAlias == newMsg.id)) ||
+                            (newMsg.idAlias != null &&
+                                newMsg.idAlias!.isNotEmpty &&
+                                m.id == newMsg.idAlias) ||
+                            (m.content == newMsg.content &&
+                                m.time == newMsg.time),
+                      );
                   if (!exists) {
                     debugPrint(
                       'ChatDetail: ⚡ INJECTING cached SignalR message ${newMsg.id} (${newMsg.content}) due to API delay',
@@ -2162,9 +2822,9 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
 
       if (!response.isError && response.data != null) {
         final List<Message> newMessages = List<Message>.from(
-          (response.data ?? []).where(
-            (m) => m.id.isEmpty || !_deletedMessageIds.contains(m.id),
-          ),
+          (response.data ?? [])
+              .where((m) => m.id.isEmpty || !_deletedMessageIds.contains(m.id))
+              .map(_normalizeMessageDirection),
         );
 
         debugPrint(
@@ -2276,7 +2936,11 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
                     oldMsg.imagePath,
                   ]) {
                     if (rawCheck == null || rawCheck.isEmpty) continue;
-                    final localFileName = rawCheck.split('?').first.split('/').last;
+                    final localFileName = rawCheck
+                        .split('?')
+                        .first
+                        .split('/')
+                        .last;
                     if (localFileName.isNotEmpty &&
                         (m.videoUrl?.contains(localFileName) == true ||
                             m.imageUrl?.contains(localFileName) == true ||
@@ -2289,7 +2953,9 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
                       m.rawTime.isNotEmpty) {
                     try {
                       final tOld = DateTime.parse(
-                        oldMsg.rawTime.replaceFirst(' ', 'T').replaceAll('ZZ', 'Z'),
+                        oldMsg.rawTime
+                            .replaceFirst(' ', 'T')
+                            .replaceAll('ZZ', 'Z'),
                       );
                       final tNew = DateTime.parse(
                         m.rawTime.replaceFirst(' ', 'T').replaceAll('ZZ', 'Z'),
@@ -2332,7 +2998,9 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
                   _messages[i] = _messages[i].copyWith(
                     id: updatedMsg.id,
                     idAlias: updatedMsg.idAlias ?? _messages[i].idAlias,
-                    editTargetId: updatedMsg.editTargetId ?? _messages[i].editTargetId,
+                    editTargetId:
+                        updatedMsg.editTargetId ?? _messages[i].editTargetId,
+                    isEdited: updatedMsg.isEdited || _messages[i].isEdited,
                     ack: updatedMsg.ack,
                     status: updatedMsg.ack >= 3
                         ? MessageStatus.delivered
@@ -2346,10 +3014,14 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
                                   File(_messages[i].imagePath!).existsSync())
                               ? _messages[i].imagePath
                               : ((_messages[i].videoUrl != null &&
-                                        File(_messages[i].videoUrl!).existsSync())
+                                        File(
+                                          _messages[i].videoUrl!,
+                                        ).existsSync())
                                     ? _messages[i].videoUrl
-                                    : (VideoPlayerScreen.findLocalVideo(updatedMsg.videoUrl) ??
-                                        updatedMsg.videoUrl)))
+                                    : (VideoPlayerScreen.findLocalVideo(
+                                            updatedMsg.videoUrl,
+                                          ) ??
+                                          updatedMsg.videoUrl)))
                         : updatedMsg.videoUrl,
                     imagePath: _messages[i].imagePath ?? updatedMsg.imagePath,
                     documentUrl: updatedMsg.documentUrl,
@@ -2364,10 +3036,15 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
                         : updatedMsg.audioDuration,
                   );
 
-                  if (resolvedType == MessageType.video && updatedMsg.videoUrl != null) {
-                    final local = _messages[i].imagePath ?? _messages[i].videoUrl;
+                  if (resolvedType == MessageType.video &&
+                      updatedMsg.videoUrl != null) {
+                    final local =
+                        _messages[i].imagePath ?? _messages[i].videoUrl;
                     if (local != null && File(local).existsSync()) {
-                      VideoPlayerScreen.registerLocalVideo(updatedMsg.videoUrl!, local);
+                      VideoPlayerScreen.registerLocalVideo(
+                        updatedMsg.videoUrl!,
+                        local,
+                      );
                     }
                   }
                   // UPDATE: Save local reply if this message had a repliedMessage
@@ -2379,7 +3056,7 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
                   }
 
                   // REMOVE DARI CACHE LOKAL KARENA SUDAH DIKONFIRMASI SERVER
-                  final cacheList = _localSentCache[chat.id];
+                  final cacheList = _localSentCache[_localSentKey];
                   if (cacheList != null) {
                     int removeIdx = cacheList.indexWhere(
                       (c) =>
@@ -2413,7 +3090,9 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
           // Juga kumpulkan konten dari pesan lokal yang BELUM punya ID (masih pending)
           // Ini mencegah duplikasi saat pesan lokal gagal dicocokkan di Step 1
           final pendingLocalContents = _messages
-              .where((m) => m.isMe && (m.id.isEmpty || m.id.startsWith('temp_')))
+              .where(
+                (m) => m.isMe && (m.id.isEmpty || m.id.startsWith('temp_')),
+              )
               .map((m) => m.content.trim().toLowerCase())
               .toSet();
 
@@ -2435,13 +3114,30 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
           });
 
           final List<Message> newCustomerIncomingMessages = [];
-          for (final msg in sortedList) {
+          final listForMerge = sortedList.map((rawMsg) {
+            if (!rawMsg.isMe &&
+                (_matchesPendingLocalSent(
+                      rawMsg.content,
+                      fromId: rawMsg.fromId,
+                      rawTime: rawMsg.rawTime,
+                    ) ||
+                    _matchesRecentOwnReplyEcho(
+                      rawMsg.content,
+                      rawTime: rawMsg.rawTime,
+                      replyTargetId: rawMsg.effectiveReplyId,
+                    ))) {
+              return rawMsg.copyWith(isMe: true);
+            }
+            return rawMsg;
+          });
+          for (final msg in listForMerge) {
             if (msg.id.isNotEmpty && _deletedMessageIds.contains(msg.id)) {
               continue; // Abaikan pesan yang sudah dihapus oleh pengguna
             }
 
             // EDIT PROTOCOL MESSAGE WITH TARGET ID (misal: WhatsApp protocolMessage atau event edit dengan targetId terpisah)
-            final bool isEditProtocolMsg = msg.editTargetId != null &&
+            final bool isEditProtocolMsg =
+                msg.editTargetId != null &&
                 msg.editTargetId!.isNotEmpty &&
                 msg.editTargetId != msg.id;
 
@@ -2452,7 +3148,8 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
               );
               if (targetIdx != -1) {
                 final oldMsg = _messages[targetIdx];
-                final bool isContentChanged = msg.content.isNotEmpty &&
+                final bool isContentChanged =
+                    msg.content.isNotEmpty &&
                     msg.content.trim() != oldMsg.content.trim() &&
                     !isUnsupportedWhatsAppContent(msg.content);
                 if (isContentChanged || !oldMsg.isEdited) {
@@ -2471,7 +3168,8 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
             }
 
             // Suppress unsupported dummy messages
-            if (isUnsupportedWhatsAppContent(msg.content) && msg.messageType == MessageType.text) {
+            if (isUnsupportedWhatsAppContent(msg.content) &&
+                msg.messageType == MessageType.text) {
               updatedCurrentIds.add(msg.id);
               continue;
             }
@@ -2479,20 +3177,34 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
             // IN-PLACE CONTENT UPDATE CHECK FOR EXISTING MESSAGES:
             // Jika pesan sudah ada di _messages (berdasarkan ID), tetapi konten teksnya di server telah diperbarui/diedit:
             if (msg.id.isNotEmpty && updatedCurrentIds.contains(msg.id)) {
-              final existingIdx = _messages.indexWhere((m) =>
-                  (m.id.isNotEmpty && m.id == msg.id) ||
-                  (m.idAlias != null && msg.idAlias != null && m.idAlias == msg.idAlias && m.idAlias!.isNotEmpty));
+              final existingIdx = _messages.indexWhere(
+                (m) =>
+                    (m.id.isNotEmpty && m.id == msg.id) ||
+                    (m.idAlias != null &&
+                        msg.idAlias != null &&
+                        m.idAlias == msg.idAlias &&
+                        m.idAlias!.isNotEmpty),
+              );
               if (existingIdx != -1) {
                 final oldMsg = _messages[existingIdx];
-                final bool isContentChanged = msg.content.isNotEmpty &&
+                final bool isContentChanged =
+                    msg.content.isNotEmpty &&
                     msg.content.trim() != oldMsg.content.trim() &&
                     !isUnsupportedWhatsAppContent(msg.content);
+                final bool isServerMeaningfulEdit = _isMeaningfulServerEdit(
+                  existing: oldMsg,
+                  incomingContent: msg.content,
+                  sameServerIdentity: _sharesServerIdentity(oldMsg, msg),
+                );
                 final updatedAck = msg.ack > oldMsg.ack ? msg.ack : oldMsg.ack;
-                final bool updatedEdited = msg.isEdited || oldMsg.isEdited;
+                final bool updatedEdited =
+                    msg.isEdited || oldMsg.isEdited || isServerMeaningfulEdit;
                 // Jika versi lokal sudah diedit tetapi server masih mengembalikan versi lama tanpa flag edit,
                 // pertahankan teks yang sudah diedit agar tidak ter-revert!
-                final bool shouldTakeServerContent = msg.isEdited ||
-                    (!oldMsg.isEdited && isContentChanged);
+                final bool shouldTakeServerContent =
+                    msg.isEdited ||
+                    (isContentChanged &&
+                        (isServerMeaningfulEdit || !oldMsg.isEdited));
                 final String finalContent = shouldTakeServerContent
                     ? msg.content
                     : oldMsg.content;
@@ -2500,13 +3212,18 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
                     updatedEdited != oldMsg.isEdited ||
                     updatedAck != oldMsg.ack) {
                   _messages[existingIdx] = oldMsg.copyWith(
-                    idAlias: (msg.idAlias != null && msg.idAlias!.isNotEmpty) ? msg.idAlias : oldMsg.idAlias,
+                    idAlias: (msg.idAlias != null && msg.idAlias!.isNotEmpty)
+                        ? msg.idAlias
+                        : oldMsg.idAlias,
                     content: finalContent,
                     isEdited: updatedEdited,
                     ack: updatedAck,
-                    status: updatedAck >= 3 ? MessageStatus.delivered : msg.status,
+                    status: updatedAck >= 3
+                        ? MessageStatus.delivered
+                        : msg.status,
                   );
-                  if ((shouldTakeServerContent && isContentChanged) || updatedEdited != oldMsg.isEdited) {
+                  if ((shouldTakeServerContent && isContentChanged) ||
+                      updatedEdited != oldMsg.isEdited) {
                     hasNewMessages = true;
                   }
                   debugPrint(
@@ -2536,10 +3253,10 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
                   );
 
                   if ((cleanM.isNotEmpty &&
-                      cleanNew.isNotEmpty &&
-                      (cleanM == cleanNew ||
-                          cleanNew.contains(cleanM) ||
-                          cleanM.contains(cleanNew))) ||
+                          cleanNew.isNotEmpty &&
+                          (cleanM == cleanNew ||
+                              cleanNew.contains(cleanM) ||
+                              cleanM.contains(cleanNew))) ||
                       Message.isLocationMatch(m.content, msg.content)) {
                     return true;
                   }
@@ -2567,10 +3284,14 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
                       if (m.rawTime.isNotEmpty && msg.rawTime.isNotEmpty) {
                         try {
                           final tm = DateTime.parse(
-                            m.rawTime.replaceFirst(' ', 'T').replaceAll('ZZ', 'Z'),
+                            m.rawTime
+                                .replaceFirst(' ', 'T')
+                                .replaceAll('ZZ', 'Z'),
                           );
                           final tn = DateTime.parse(
-                            msg.rawTime.replaceFirst(' ', 'T').replaceAll('ZZ', 'Z'),
+                            msg.rawTime
+                                .replaceFirst(' ', 'T')
+                                .replaceAll('ZZ', 'Z'),
                           );
                           if (tn.difference(tm).inSeconds.abs() <= 90) {
                             return true;
@@ -2617,15 +3338,34 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
 
                   _messages[matchIdx] = _messages[matchIdx].copyWith(
                     id: msg.id,
+                    time: msg.time.isNotEmpty ? msg.time : existingMsg.time,
+                    rawTime: msg.rawTime.isNotEmpty
+                        ? msg.rawTime
+                        : existingMsg.rawTime,
                     ack: msg.ack,
                     status: msg.ack >= 3
                         ? MessageStatus.delivered
                         : MessageStatus.sent,
+                    isEdited: existingMsg.isEdited || msg.isEdited,
                     audioPath: keepAudioPath,
                     audioDuration: existingMsg.audioDuration > 0
                         ? existingMsg.audioDuration
                         : msg.audioDuration,
                   );
+                  // Bersihkan dari _localSentCache agar tidak muncul lagi sebagai duplikat saat reload
+                  final cacheList = _localSentCache[_localSentKey];
+                  if (cacheList != null) {
+                    final cleanMatched = msg.content.trim().toLowerCase();
+                    cacheList.removeWhere(
+                      (c) =>
+                          (c.message.id.isNotEmpty &&
+                              c.message.id == existingMsg.id) ||
+                          (c.message.content.trim().toLowerCase() ==
+                                  cleanMatched &&
+                              (c.message.time == existingMsg.time ||
+                                  c.message.time == msg.time)),
+                    );
+                  }
                   matchedPending = true;
                   updatedCurrentIds.add(
                     msg.id,
@@ -2658,21 +3398,40 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
                 );
                 final matchIdx = _messages.indexWhere((m) {
                   if (m.isMe) return false;
-                  if (m.id.isNotEmpty && msg.id.isNotEmpty && m.id == msg.id) return true;
-                  if (m.idAlias != null && msg.idAlias != null && m.idAlias == msg.idAlias && m.idAlias!.isNotEmpty) return true;
-                  if (msg.editTargetId != null && (m.id == msg.editTargetId || m.idAlias == msg.editTargetId)) return true;
+                  if (m.id.isNotEmpty && msg.id.isNotEmpty && m.id == msg.id)
+                    return true;
+                  if (m.idAlias != null &&
+                      msg.idAlias != null &&
+                      m.idAlias == msg.idAlias &&
+                      m.idAlias!.isNotEmpty)
+                    return true;
+                  if (msg.editTargetId != null &&
+                      (m.id == msg.editTargetId ||
+                          m.idAlias == msg.editTargetId))
+                    return true;
 
                   final cleanM = m.content.trim().toLowerCase().replaceAll(
                     RegExp(r'\s+'),
                     '',
                   );
-                  if (cleanM.isNotEmpty && cleanNew.isNotEmpty && cleanM == cleanNew) {
+                  if (cleanM.isNotEmpty &&
+                      cleanNew.isNotEmpty &&
+                      cleanM == cleanNew) {
                     if (m.time == msg.time) return true;
                     if (m.rawTime.isNotEmpty && msg.rawTime.isNotEmpty) {
                       try {
-                        final tm = DateTime.parse(m.rawTime.replaceFirst(' ', 'T').replaceAll('ZZ', 'Z'));
-                        final tn = DateTime.parse(msg.rawTime.replaceFirst(' ', 'T').replaceAll('ZZ', 'Z'));
-                        if (tn.difference(tm).inSeconds.abs() <= 60) return true;
+                        final tm = DateTime.parse(
+                          m.rawTime
+                              .replaceFirst(' ', 'T')
+                              .replaceAll('ZZ', 'Z'),
+                        );
+                        final tn = DateTime.parse(
+                          msg.rawTime
+                              .replaceFirst(' ', 'T')
+                              .replaceAll('ZZ', 'Z'),
+                        );
+                        if (tn.difference(tm).inSeconds.abs() <= 60)
+                          return true;
                       } catch (_) {}
                     }
                     if (m.id.startsWith('temp_')) return true;
@@ -2682,18 +3441,31 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
 
                 if (matchIdx != -1) {
                   final oldMsg = _messages[matchIdx];
-                  final bool isContentChanged = msg.content.isNotEmpty &&
+                  final bool isContentChanged =
+                      msg.content.isNotEmpty &&
                       msg.content.trim() != oldMsg.content.trim() &&
                       !isUnsupportedWhatsAppContent(msg.content);
-                  final bool isEdited = oldMsg.isEdited || msg.isEdited;
+                  final bool isServerMeaningfulEdit = _isMeaningfulServerEdit(
+                    existing: oldMsg,
+                    incomingContent: msg.content,
+                    sameServerIdentity: _sharesServerIdentity(oldMsg, msg),
+                  );
+                  final bool isEdited =
+                      oldMsg.isEdited || msg.isEdited || isServerMeaningfulEdit;
                   final bool shouldTakeServerContent =
-                      msg.isEdited || (!oldMsg.isEdited && isContentChanged);
+                      msg.isEdited ||
+                      (isContentChanged &&
+                          (isServerMeaningfulEdit || !oldMsg.isEdited));
 
                   _messages[matchIdx] = oldMsg.copyWith(
                     id: msg.id,
-                    content: shouldTakeServerContent ? msg.content : oldMsg.content,
+                    content: shouldTakeServerContent
+                        ? msg.content
+                        : oldMsg.content,
                     ack: msg.ack,
-                    status: msg.ack >= 3 ? MessageStatus.delivered : MessageStatus.read,
+                    status: msg.ack >= 3
+                        ? MessageStatus.delivered
+                        : MessageStatus.read,
                     isEdited: isEdited,
                   );
                   if ((shouldTakeServerContent && isContentChanged) ||
@@ -2725,12 +3497,25 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
               );
               if (existingMatchIdx != -1) {
                 final oldMsg = _messages[existingMatchIdx];
-                final bool isContentChanged = msg.content.isNotEmpty &&
+                final bool isContentChanged =
+                    msg.content.isNotEmpty &&
                     msg.content.trim() != oldMsg.content.trim() &&
                     !isUnsupportedWhatsAppContent(msg.content);
-                final bool isEdited = oldMsg.isEdited || msg.isEdited;
+                final bool isServerMeaningfulEdit = _isMeaningfulServerEdit(
+                  existing: oldMsg,
+                  incomingContent: msg.content,
+                  sameServerIdentity: _sharesServerIdentity(oldMsg, msg),
+                );
+                final bool isRecentlyLocallyEdited =
+                    _isRecentlyLocallyEditedContent(oldMsg.content);
                 final bool shouldTakeServerContent =
-                    msg.isEdited || (!oldMsg.isEdited && isContentChanged);
+                    isContentChanged &&
+                    (msg.isEdited ||
+                        isServerMeaningfulEdit ||
+                        !oldMsg.isEdited ||
+                        !isRecentlyLocallyEdited);
+                final bool isEdited =
+                    oldMsg.isEdited || msg.isEdited || isServerMeaningfulEdit;
                 final updatedAck = msg.ack > oldMsg.ack ? msg.ack : oldMsg.ack;
 
                 _messages[existingMatchIdx] = oldMsg.copyWith(
@@ -2738,10 +3523,14 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
                   idAlias: (msg.idAlias != null && msg.idAlias!.isNotEmpty)
                       ? msg.idAlias
                       : oldMsg.idAlias,
-                  content: shouldTakeServerContent ? msg.content : oldMsg.content,
+                  content: shouldTakeServerContent
+                      ? msg.content
+                      : oldMsg.content,
                   isEdited: isEdited,
                   ack: updatedAck,
-                  status: updatedAck >= 3 ? MessageStatus.delivered : MessageStatus.sent,
+                  status: updatedAck >= 3
+                      ? MessageStatus.delivered
+                      : MessageStatus.sent,
                 );
                 if ((shouldTakeServerContent && isContentChanged) ||
                     isEdited != oldMsg.isEdited) {
@@ -2770,12 +3559,25 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
               );
               if (existingIdx != -1) {
                 final oldMsg = _messages[existingIdx];
-                final bool isContentChanged = msg.content.isNotEmpty &&
+                final bool isContentChanged =
+                    msg.content.isNotEmpty &&
                     msg.content.trim() != oldMsg.content.trim() &&
                     !isUnsupportedWhatsAppContent(msg.content);
-                final bool isEdited = oldMsg.isEdited || msg.isEdited;
+                final bool isServerMeaningfulEdit = _isMeaningfulServerEdit(
+                  existing: oldMsg,
+                  incomingContent: msg.content,
+                  sameServerIdentity: _sharesServerIdentity(oldMsg, msg),
+                );
+                final bool isRecentlyLocallyEdited =
+                    _isRecentlyLocallyEditedContent(oldMsg.content);
                 final bool shouldTakeServerContent =
-                    msg.isEdited || (!oldMsg.isEdited && isContentChanged);
+                    isContentChanged &&
+                    (msg.isEdited ||
+                        isServerMeaningfulEdit ||
+                        !oldMsg.isEdited ||
+                        !isRecentlyLocallyEdited);
+                final bool isEdited =
+                    oldMsg.isEdited || msg.isEdited || isServerMeaningfulEdit;
                 final updatedAck = msg.ack > oldMsg.ack ? msg.ack : oldMsg.ack;
 
                 if ((shouldTakeServerContent && isContentChanged) ||
@@ -2783,7 +3585,9 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
                     isEdited != oldMsg.isEdited) {
                   _messages[existingIdx] = oldMsg.copyWith(
                     id: msg.id,
-                    content: shouldTakeServerContent ? msg.content : oldMsg.content,
+                    content: shouldTakeServerContent
+                        ? msg.content
+                        : oldMsg.content,
                     isEdited: isEdited,
                     ack: updatedAck,
                     status: updatedAck >= 3
@@ -2803,6 +3607,7 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
           }
 
           if (hasNewMessages) {
+            _removeDuplicateTempSubBubbles();
             // Lakukan sorting lokal lagi untuk memastikan urutan total tidak berantakan
             _messages.sort((a, b) {
               if (a.rawTime.isEmpty || b.rawTime.isEmpty) return 0;
@@ -2848,8 +3653,13 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
                   if (s.messageType != m.messageType) return false;
                   final sUrl = s.videoUrl ?? s.imageUrl ?? '';
                   for (final localCandidate in [m.imageUrl, m.videoUrl]) {
-                    if (localCandidate == null || localCandidate.isEmpty) continue;
-                    final fName = localCandidate.split('?').first.split('/').last;
+                    if (localCandidate == null || localCandidate.isEmpty)
+                      continue;
+                    final fName = localCandidate
+                        .split('?')
+                        .first
+                        .split('/')
+                        .last;
                     if (fName.isNotEmpty && sUrl.contains(fName)) return true;
                   }
                   if (m.rawTime.isNotEmpty && s.rawTime.isNotEmpty) {
@@ -2966,12 +3776,19 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
     final signalR = SignalRService();
 
     // Auto re-join room & re-sync saat SignalR reconnect
-    _chatDetailReconnectSub = signalR.onConnectionStateChanged.listen((connected) {
+    _chatDetailReconnectSub = signalR.onConnectionStateChanged.listen((
+      connected,
+    ) {
       if (connected && mounted) {
-        debugPrint('ChatDetailPage: 🔄 SignalR reconnected! Re-joining room and syncing...');
-        final roomIdToJoin = chat.id.isNotEmpty && chat.id != '0' && chat.id != 'null'
+        debugPrint(
+          'ChatDetailPage: 🔄 SignalR reconnected! Re-joining room and syncing...',
+        );
+        final roomIdToJoin =
+            chat.id.isNotEmpty && chat.id != '0' && chat.id != 'null'
             ? chat.id
-            : (chat.groupId.isNotEmpty && chat.groupId != '0' ? chat.groupId : chat.contactId);
+            : (chat.groupId.isNotEmpty && chat.groupId != '0'
+                  ? chat.groupId
+                  : chat.contactId);
         if (roomIdToJoin.isNotEmpty && roomIdToJoin != '0') {
           signalR.joinConversation(roomIdToJoin);
         }
@@ -2985,16 +3802,49 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
       final incomingRoomId = roomData['Id']?.toString() ?? '';
       if (incomingRoomId.isEmpty) return;
 
-      final isMatch =
+      final incomingNumeric = incomingRoomId.replaceAll(RegExp(r'[^0-9]'), '');
+      final chatNumeric = chat.id.replaceAll(RegExp(r'[^0-9]'), '');
+      final isDirectRoomMatch =
           incomingRoomId == chat.id ||
-          (chat.contactId.isNotEmpty && incomingRoomId == chat.contactId) ||
-          (chat.ctRealId.isNotEmpty && incomingRoomId == chat.ctRealId) ||
-          (chat.link.isNotEmpty && incomingRoomId == chat.link) ||
-          (chat.groupId.isNotEmpty && incomingRoomId == chat.groupId) ||
-          (incomingRoomId.replaceAll(RegExp(r'[^0-9]'), '') ==
-              chat.id.replaceAll(RegExp(r'[^0-9]'), ''));
+          (incomingNumeric.isNotEmpty &&
+              chatNumeric.isNotEmpty &&
+              incomingNumeric == chatNumeric);
+      final isChatTempOrEmpty =
+          chat.id.isEmpty ||
+          chat.id == '0' ||
+          chat.id == 'null' ||
+          chat.id.startsWith('temp_') ||
+          RegExp(r'^1[6-9]\d{11}$').hasMatch(chat.id);
+      final isMatch =
+          isDirectRoomMatch ||
+          (isChatTempOrEmpty &&
+              ((chat.contactId.isNotEmpty &&
+                      incomingRoomId == chat.contactId) ||
+                  (chat.ctRealId.isNotEmpty &&
+                      incomingRoomId == chat.ctRealId) ||
+                  (chat.link.isNotEmpty && incomingRoomId == chat.link) ||
+                  (chat.groupId.isNotEmpty && incomingRoomId == chat.groupId)));
 
       if (isMatch) {
+        // Sinkronkan status Resolved secara realtime (mis. jika di-resolve dari Nobox AI)
+        final rawSt = roomData['St'] ?? roomData['Status'] ?? roomData['status'];
+        final stLower = rawSt?.toString().trim().toLowerCase() ?? '';
+        final incomingIsResolved = stLower == '3' || stLower == 'resolved';
+        final wasAlreadyResolved =
+            chat.status.toLowerCase().trim() == 'resolved' ||
+            chat.status == '3';
+        if (incomingIsResolved && !wasAlreadyResolved && mounted) {
+          setState(() {
+            chat = chat.copyWith(status: 'Resolved');
+          });
+        }
+        // Status Resolved adalah batas akhir percakapan: jangan masukkan pesan baru ke room ini.
+        if (wasAlreadyResolved) {
+          debugPrint(
+            'ChatDetailPage: 🛡️ Ignored TerimaSubSpv for already Resolved room ${chat.id}',
+          );
+          return;
+        }
         debugPrint(
           'ChatDetailPage: ⚡ Realtime TerimaSubSpv matched for room $incomingRoomId! Processing...',
         );
@@ -3007,42 +3857,57 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
         final sdrMsg = (roomData['SdrMsg'] ?? roomData['sdrMsg'] ?? '')
             .toString()
             .toLowerCase();
-        final lastIsMe =
-            roomData['LastIsMe'] == true ||
-            roomData['lastIsMe'] == true ||
-            sdrMsg == 'me' ||
-            roomData['LastSender'] == 'me';
-        final isFromCustomer = !lastIsMe;
+        var lastIsMe = Message.isOutboundPayload(
+          roomData,
+          contactId: chat.contactId,
+        );
 
         final editInfoRoom = Message.extractEditInfo(roomData);
         final editInfoLast = Message.extractEditInfo(lastMsg);
         final editInfo = editInfoRoom.isEdit ? editInfoRoom : editInfoLast;
-        final readableLastMsg = (editInfo.text != null && editInfo.text!.isNotEmpty)
+        final readableLastMsg =
+            (editInfo.text != null && editInfo.text!.isNotEmpty)
             ? editInfo.text!
             : Message.extractReadableText(lastMsg);
 
-        bool isValidEditDate(dynamic raw) {
-          if (raw == null) return false;
-          final s = raw.toString().trim();
-          return s.isNotEmpty &&
-              s != '0' &&
-              s != 'null' &&
-              !s.startsWith('0001-') &&
-              !s.startsWith('0000-');
+        if (!lastIsMe &&
+            readableLastMsg.isNotEmpty &&
+            ((_chatProvider?.isRecentMessageFromMe(chat.id, readableLastMsg) ??
+                    false) ||
+                _matchesPendingLocalSent(readableLastMsg, rawTime: timeMsg))) {
+          lastIsMe = true;
         }
 
-        final bool isSubSpvEdit = editInfo.isEdit ||
-            roomData['IsEdited'] == true ||
-            roomData['isEdited'] == true ||
-            roomData['Edited'] == true ||
-            roomData['IsEdit'] == true ||
-            roomData['isEdit'] == true ||
-            isValidEditDate(roomData['EditDate']) ||
-            isValidEditDate(roomData['edit_date']) ||
-            isValidEditDate(roomData['EditedAt']) ||
-            isValidEditDate(roomData['editedAt']) ||
-            roomData['Type'] == 14 ||
-            roomData['Type'] == '14' ||
+        // Echo reply kadang tidak membawa SdrMsg/LastIsMe = me, sehingga
+        // TerimaSubSpv membuat instant bubble "customer" padahal itu pesan kita.
+        // Kenali lewat identitas reply + bubble keluar yang baru dikirim.
+        final roomReplyId =
+            (roomData['ReplyId'] ??
+                    roomData['replyId'] ??
+                    roomData['ReplyMsgId'] ??
+                    roomData['replyMsgId'])
+                ?.toString();
+        final bool isOwnReplyEcho =
+            !lastIsMe &&
+            readableLastMsg.isNotEmpty &&
+            _matchesRecentOwnReplyEcho(
+              readableLastMsg,
+              rawTime: timeMsg,
+              replyTargetId: roomReplyId,
+            );
+        if (isOwnReplyEcho) {
+          lastIsMe = true;
+          debugPrint(
+            'ChatDetailPage: 🔁 TerimaSubSpv echo reply dikenali sebagai pesan kita (instant customer bubble dibatalkan).',
+          );
+        }
+
+        final isFromCustomer = !lastIsMe;
+
+        final bool isSubSpvEdit =
+            editInfo.isEdit ||
+            Message.hasOfficialEditFlag(roomData) ||
+            Message.hasOfficialEditFlag(lastMsg) ||
             (editInfo.targetId != null && editInfo.targetId!.isNotEmpty);
 
         bool editHandledInSubSpv = false;
@@ -3063,7 +3928,8 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
           if (targetIdx == -1 && !hasSpecificTarget) {
             for (int i = _messages.length - 1; i >= 0; i--) {
               final m = _messages[i];
-              if (m.isSystemMessage || m.messageType != MessageType.text) continue;
+              if (m.isSystemMessage || m.messageType != MessageType.text)
+                continue;
               if (m.isMe == lastIsMe) {
                 targetIdx = i;
                 break;
@@ -3083,8 +3949,10 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
                     content: newText,
                     isEdited: true,
                   );
+                  _removeDuplicateTempSubBubbles();
                 });
                 _invalidateDisplayMessagesCache();
+                _markMessageAsEditedPersisted(_messages[targetIdx]);
                 _savePersistentMessages();
                 _syncLastMessageToProvider();
                 editHandledInSubSpv = true;
@@ -3115,8 +3983,12 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
               if (m.isMe != lastIsMe) return false;
               if (m.rawTime.isNotEmpty) {
                 try {
-                  final t1 = DateTime.parse(m.rawTime.replaceAll('ZZ', 'Z')).toLocal();
-                  final t2 = DateTime.parse(timeMsg.replaceAll('ZZ', 'Z')).toLocal();
+                  final t1 = DateTime.parse(
+                    m.rawTime.replaceAll('ZZ', 'Z'),
+                  ).toLocal();
+                  final t2 = DateTime.parse(
+                    timeMsg.replaceAll('ZZ', 'Z'),
+                  ).toLocal();
                   if (t1.difference(t2).inSeconds.abs() <= 1) return true;
                 } catch (_) {}
               }
@@ -3128,7 +4000,8 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
           if (timeMatchIdx == -1 && isSubSpvEdit) {
             for (int i = _messages.length - 1; i >= 0; i--) {
               final m = _messages[i];
-              if (m.isSystemMessage || m.messageType != MessageType.text) continue;
+              if (m.isSystemMessage || m.messageType != MessageType.text)
+                continue;
               if (m.isMe == lastIsMe) {
                 if (m.content.trim() != readableLastMsg.trim() &&
                     !isUnsupportedWhatsAppContent(readableLastMsg)) {
@@ -3142,7 +4015,8 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
           if (isSubSpvEdit && timeMatchIdx != -1) {
             // Hanya update in-place sebagai edit jika event memang membawa sinyal edit eksplisit!
             final oldMsg = _messages[timeMatchIdx];
-            final bool isContentChanged = readableLastMsg.trim() != oldMsg.content.trim() &&
+            final bool isContentChanged =
+                readableLastMsg.trim() != oldMsg.content.trim() &&
                 !isUnsupportedWhatsAppContent(readableLastMsg);
             if (isContentChanged && mounted) {
               setState(() {
@@ -3152,6 +4026,7 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
                 );
               });
               _invalidateDisplayMessagesCache();
+              _markMessageAsEditedPersisted(_messages[timeMatchIdx]);
               _savePersistentMessages();
               _syncLastMessageToProvider();
               editHandledInSubSpv = true;
@@ -3160,7 +4035,16 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
               );
               _fetchLatestMessagesImmediately(take: 25);
             }
-          } else if (isFromCustomer && !isSubSpvEdit) {
+          } else if (!isSubSpvEdit &&
+              timeMatchIdx != -1 &&
+              readableLastMsg.trim() !=
+                  _messages[timeMatchIdx].content.trim() &&
+              !isUnsupportedWhatsAppContent(readableLastMsg)) {
+            // Kemungkinan edit dari aplikasi luar dengan TimeMsg sama namun tanpa flag IsEdited:
+            // langsung sinkronkan dari server tanpa membuat bubble temp_sub_ duplikat.
+            editHandledInSubSpv = true;
+            _fetchLatestMessagesImmediately(take: 25);
+          } else if (isFromCustomer && !isSubSpvEdit && !isOwnReplyEcho) {
             // Cek apakah pesan ini sudah pernah diterima/dibuat baru-baru ini agar tidak duplikat,
             // tanpa memblokir pesan baru yang memiliki kata yang sama dengan pesan lama di masa lalu.
             final alreadyPresent = _messages.any((m) {
@@ -3174,8 +4058,12 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
               // 1. Jika timestamp cocok (berdekatan <= 15 detik), ini pesan yang sama
               if (timeMsg.isNotEmpty && m.rawTime.isNotEmpty) {
                 try {
-                  final t1 = DateTime.parse(m.rawTime.replaceAll('ZZ', 'Z')).toLocal();
-                  final t2 = DateTime.parse(timeMsg.replaceAll('ZZ', 'Z')).toLocal();
+                  final t1 = DateTime.parse(
+                    m.rawTime.replaceAll('ZZ', 'Z'),
+                  ).toLocal();
+                  final t2 = DateTime.parse(
+                    timeMsg.replaceAll('ZZ', 'Z'),
+                  ).toLocal();
                   if (t1.difference(t2).inSeconds.abs() <= 15) return true;
                 } catch (_) {}
               }
@@ -3213,7 +4101,9 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
 
               final instantMsg = Message(
                 id: 'temp_sub_${DateTime.now().millisecondsSinceEpoch}',
-                content: readableLastMsg.contains('[-{=||=}-]') ? '📍 Location' : readableLastMsg,
+                content: readableLastMsg.contains('[-{=||=}-]')
+                    ? '📍 Location'
+                    : readableLastMsg,
                 time: _formatFullTime(parsedTime),
                 rawTime: timeMsg.isNotEmpty
                     ? timeMsg
@@ -3322,9 +4212,37 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
         isMatch = true;
       }
 
+      final isChatResolved =
+          chat.status.toLowerCase().trim() == 'resolved' ||
+          chat.status == '3';
+      if (isChatResolved) {
+        debugPrint(
+          'ChatDetailPage: 🛡️ Ignored TerimaPesan for already Resolved room ${chat.id}',
+        );
+        return;
+      }
+
       // 2. Pencocokan ID kontak/channel (ContactId, CtRealId, Link, Phone, GroupId, Sender)
-      // Selalu izinkan pencocokan identifier saat chat sedang dibuka di ChatDetailPage
-      if (!isMatch) {
+      // Hanya lakukan fallback identifier jika salah satu roomId belum merupakan ID room server yang valid
+      // (mencegah pesan dari room baru milik kontak yang sama masuk ke room lama).
+      final incomingEffectiveRoom =
+          (msgRoomId.isNotEmpty && msgRoomId != '0' && msgRoomId != 'null')
+          ? msgRoomId
+          : incomingRoomId;
+      bool isDistinctServerRoom(String id) {
+        final t = id.trim();
+        if (t.isEmpty || t == '0' || t.toLowerCase() == 'null') return false;
+        if (t.startsWith('temp_') || RegExp(r'^1[6-9]\d{11}$').hasMatch(t)) {
+          return false;
+        }
+        return RegExp(r'^[0-9\-_]+$').hasMatch(t);
+      }
+
+      final bool bothDistinctRooms =
+          isDistinctServerRoom(chat.id) &&
+          isDistinctServerRoom(incomingEffectiveRoom);
+
+      if (!isMatch && !bothDistinctRooms) {
         String cleanPhone(String s) => s
             .replaceAll('@s.whatsapp.net', '')
             .replaceAll('@c.us', '')
@@ -3466,25 +4384,98 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
           messageData['Outbound'] ??
           messageData['isOutbound'];
 
-      final bool isInboundDir = dirStr == '1' || dirStr == 'in' || dirStr == 'inbound';
-      final bool isOutboundDir = dirStr == '2' || dirStr == 'out' || dirStr == 'outbound';
+      final bool isInboundDir =
+          dirStr == '1' || dirStr == 'in' || dirStr == 'inbound';
+      final bool isOutboundDir =
+          dirStr == '2' || dirStr == 'out' || dirStr == 'outbound';
 
-      bool isEchoBack = !isInboundDir && (
-          (agentId != null && agentId != 0 && agentId.toString() != '0') ||
-          (isNobox == 1 || isNobox == '1' || isNobox == true) ||
-          isOutboundDir ||
-          (isOutbound == true || isOutbound == 'true' || isOutbound == 1));
+      final rawEchoText = Message.extractReadableText(
+        (messageData['Msg'] ??
+                messageData['Body'] ??
+                messageData['Message'] ??
+                messageData['Content'] ??
+                '')
+            .toString(),
+      );
+      final rawFromStr =
+          (messageData['From'] ?? messageData['FromId'])?.toString();
+      final rawIncomingTime =
+          (messageData['In'] ??
+                  messageData['TimeMsg'] ??
+                  messageData['MsgTime'] ??
+                  messageData['Timestamp'])
+              ?.toString();
+      final rawEchoReplyId =
+          (messageData['ReplyId'] ??
+                  messageData['replyId'] ??
+                  messageData['ReplyMsgId'] ??
+                  messageData['replyMsgId'])
+              ?.toString();
+
+      bool isTruthyEchoFlag(dynamic v) {
+        if (v == null) return false;
+        if (v == true || v == 1) return true;
+        final s = v.toString().trim().toLowerCase();
+        return s == 'true' || s == '1';
+      }
+
+      final bool hasExplicitFromMe =
+          isTruthyEchoFlag(
+            messageData['FromMe'] ??
+                messageData['fromMe'] ??
+                messageData['from_me'] ??
+                messageData['IsFromMe'] ??
+                messageData['isFromMe'] ??
+                messageData['IsMe'] ??
+                messageData['isMe'],
+          ) ||
+          (messageData['SdrMsg'] ?? messageData['sdrMsg'])
+                  ?.toString()
+                  .trim()
+                  .toLowerCase() ==
+              'me';
+
+      bool isEchoBack =
+          hasExplicitFromMe ||
+          Message.isOutboundPayload(
+            messageData,
+            contactId: chat.contactId,
+          ) ||
+          _matchesRecentOwnReplyEcho(
+            rawEchoText,
+            rawTime: rawIncomingTime,
+            replyTargetId: rawEchoReplyId,
+          ) ||
+          (!isInboundDir &&
+              ((agentId != null && agentId != 0 && agentId.toString() != '0') ||
+                  (isNobox == 1 || isNobox == '1' || isNobox == true) ||
+                  isOutboundDir ||
+                  (isOutbound == true ||
+                      isOutbound == 'true' ||
+                      isOutbound == 1) ||
+                  _matchesPendingLocalSent(
+                    rawEchoText,
+                    fromId: rawFromStr,
+                    rawTime: rawIncomingTime,
+                  )));
 
       // =====================================================================
       // ✏️ REAL-TIME IN-PLACE EDIT HANDLER (Universal untuk Outbound & Inbound)
       // =====================================================================
       final editInfoFromData = Message.extractEditInfo(messageData);
-      final rawMsgForEdit = messageData['Msg'] ?? messageData['msg'] ?? messageData['Content'] ?? messageData['content'];
+      final rawMsgForEdit =
+          messageData['Msg'] ??
+          messageData['msg'] ??
+          messageData['Content'] ??
+          messageData['content'];
       final editInfoFromMsg = Message.extractEditInfo(rawMsgForEdit);
-      final editInfo = editInfoFromData.isEdit ? editInfoFromData : editInfoFromMsg;
+      final editInfo = editInfoFromData.isEdit
+          ? editInfoFromData
+          : editInfoFromMsg;
 
       final incomingId = messageData['Id']?.toString() ?? '';
-      String? incomingIdAlias = messageData['IdAlias']?.toString() ??
+      String? incomingIdAlias =
+          messageData['IdAlias']?.toString() ??
           messageData['idAlias']?.toString() ??
           messageData['ExtId']?.toString() ??
           messageData['extId']?.toString();
@@ -3493,12 +4484,16 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
         try {
           final m = messageData['Msg'];
           dynamic decoded = m;
-          if (m is String && m.trim().startsWith('{')) decoded = jsonDecode(m.trim());
+          if (m is String && m.trim().startsWith('{'))
+            decoded = jsonDecode(m.trim());
           if (decoded is Map) {
-            if (decoded['message'] is Map && decoded['message']['message_id'] != null) {
+            if (decoded['message'] is Map &&
+                decoded['message']['message_id'] != null) {
               incomingIdAlias = decoded['message']['message_id'].toString();
-            } else if (decoded['edited_message'] is Map && decoded['edited_message']['message_id'] != null) {
-              incomingIdAlias = decoded['edited_message']['message_id'].toString();
+            } else if (decoded['edited_message'] is Map &&
+                decoded['edited_message']['message_id'] != null) {
+              incomingIdAlias = decoded['edited_message']['message_id']
+                  .toString();
             } else if (decoded['message_id'] != null) {
               incomingIdAlias = decoded['message_id'].toString();
             }
@@ -3513,40 +4508,29 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
         return s;
       }
 
-      final targetEditId = editInfo.targetId ??
+      final targetEditId =
+          editInfo.targetId ??
           cleanTargetId(messageData['EditTargetId']) ??
           cleanTargetId(messageData['editTargetId']) ??
           cleanTargetId(messageData['EditId']) ??
           cleanTargetId(messageData['editId']);
 
-      bool isValidEditDateVal(dynamic raw) {
-        if (raw == null) return false;
-        final s = raw.toString().trim();
-        return s.isNotEmpty &&
-            s != '0' &&
-            s != 'null' &&
-            !s.startsWith('0001-') &&
-            !s.startsWith('0000-');
-      }
-
-      final bool isEditEvent = editInfo.isEdit ||
-          messageData['IsEdited'] == true ||
-          messageData['isEdited'] == true ||
-          messageData['Edited'] == true ||
-          messageData['IsEdit'] == true ||
-          messageData['isEdit'] == true ||
-          isValidEditDateVal(messageData['EditDate']) ||
-          isValidEditDateVal(messageData['edit_date']) ||
-          isValidEditDateVal(messageData['EditedAt']) ||
-          isValidEditDateVal(messageData['editedAt']) ||
-          messageData['Type'] == 14 ||
-          messageData['Type'] == '14' ||
-          (targetEditId != null && targetEditId.isNotEmpty && targetEditId != incomingId);
+      final bool isEditEvent =
+          editInfo.isEdit ||
+          Message.hasOfficialEditFlag(messageData) ||
+          Message.hasOfficialEditFlag(rawMsgForEdit) ||
+          (targetEditId != null &&
+              targetEditId.isNotEmpty &&
+              targetEditId != incomingId);
 
       if (isEditEvent) {
         String newContent = editInfo.text ?? '';
         if (newContent.isEmpty) {
-          final rawText = messageData['Msg']?.toString() ?? messageData['Content']?.toString() ?? messageData['Body']?.toString() ?? '';
+          final rawText =
+              messageData['Msg']?.toString() ??
+              messageData['Content']?.toString() ??
+              messageData['Body']?.toString() ??
+              '';
           newContent = Message.extractReadableText(rawText);
         }
 
@@ -3574,15 +4558,25 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
         // 3. Pencocokan fallback: hanya jika ini benar-benar event edit eksplisit (isEditEvent)
         if (targetIdx == -1 && newContent.isNotEmpty) {
           final isSenderMe = isEchoBack;
-          final cleanNew = newContent.trim().toLowerCase().replaceAll(RegExp(r'\s+'), '');
+          final cleanNew = newContent.trim().toLowerCase().replaceAll(
+            RegExp(r'\s+'),
+            '',
+          );
           int? latestSenderTextIdx;
           for (int i = _messages.length - 1; i >= 0; i--) {
             final m = _messages[i];
-            if (m.isSystemMessage || m.messageType != MessageType.text) continue;
+            if (m.isSystemMessage || m.messageType != MessageType.text)
+              continue;
             if (m.isMe == isSenderMe) {
               latestSenderTextIdx ??= i;
-              final cleanM = m.content.trim().toLowerCase().replaceAll(RegExp(r'\s+'), '');
-              if (cleanM.isNotEmpty && (cleanM == cleanNew || cleanNew.contains(cleanM) || cleanM.contains(cleanNew))) {
+              final cleanM = m.content.trim().toLowerCase().replaceAll(
+                RegExp(r'\s+'),
+                '',
+              );
+              if (cleanM.isNotEmpty &&
+                  (cleanM == cleanNew ||
+                      cleanNew.contains(cleanM) ||
+                      cleanM.contains(cleanNew))) {
                 targetIdx = i;
                 break;
               }
@@ -3595,7 +4589,9 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
 
         if (targetIdx != -1) {
           final oldMsg = _messages[targetIdx];
-          final String finalUpdatedContent = (newContent.isNotEmpty && !isUnsupportedWhatsAppContent(newContent))
+          final String finalUpdatedContent =
+              (newContent.isNotEmpty &&
+                  !isUnsupportedWhatsAppContent(newContent))
               ? newContent
               : oldMsg.content;
 
@@ -3608,19 +4604,22 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
               _messages[targetIdx] = oldMsg.copyWith(
                 content: finalUpdatedContent,
                 isEdited: true,
-                editTargetId: hasSpecificTarget ? targetEditId : oldMsg.editTargetId,
+                editTargetId: hasSpecificTarget
+                    ? targetEditId
+                    : oldMsg.editTargetId,
                 idAlias: (oldMsg.idAlias != null && oldMsg.idAlias!.isNotEmpty)
                     ? oldMsg.idAlias
                     : incomingIdAlias,
               );
+              _removeDuplicateTempSubBubbles();
             });
             _invalidateDisplayMessagesCache();
             _savePersistentMessages();
             _syncLastMessageToProvider();
           }
 
-          if (chat.id.isNotEmpty && _localSentCache.containsKey(chat.id)) {
-            final cacheList = _localSentCache[chat.id]!;
+          if (chat.id.isNotEmpty && _localSentCache.containsKey(_localSentKey)) {
+            final cacheList = _localSentCache[_localSentKey]!;
             cacheList.removeWhere(
               (c) =>
                   (c.message.id.isNotEmpty && c.message.id == oldMsg.id) ||
@@ -3632,7 +4631,9 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
           return; // Hentikan di sini! Jangan tambahkan event edit sebagai bubble pesan baru!
         } else if (hasSpecificTarget || incomingId.isNotEmpty) {
           // targetEditId / incomingId belum ada di memori saat ini, sync dari server tanpa duplikasi
-          debugPrint('SignalR: ✏️ Edit targetEditId=$targetEditId incomingId=$incomingId not in memory yet, triggering sync');
+          debugPrint(
+            'SignalR: ✏️ Edit targetEditId=$targetEditId incomingId=$incomingId not in memory yet, triggering sync',
+          );
           _fetchLatestMessagesImmediately(take: 25);
           return;
         }
@@ -3685,7 +4686,9 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
           newAck = int.tryParse(echoAck) ?? 1;
         }
 
-        final echoIdAlias = messageData['IdAlias']?.toString() ?? messageData['idAlias']?.toString();
+        final echoIdAlias =
+            messageData['IdAlias']?.toString() ??
+            messageData['idAlias']?.toString();
 
         debugPrint(
           'SignalR: 💬 Own echo-back | id=$echoId | ack=$newAck | msg=$echoMsg',
@@ -3708,18 +4711,32 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
                 RegExp(r'\s+'),
                 '',
               );
+              final echoTimeStr =
+                  (messageData['In'] ??
+                          messageData['TimeMsg'] ??
+                          messageData['MsgTime'] ??
+                          messageData['Timestamp'])
+                      ?.toString() ??
+                  DateTime.now().toUtc().toIso8601String();
               for (int i = _messages.length - 1; i >= 0; i--) {
-                if (_messages[i].isMe &&
-                    (_messages[i].id.isEmpty ||
-                        _messages[i].id.startsWith('temp_'))) {
+                final m = _messages[i];
+                if (!m.isMe) continue;
+                final bool isPendingOrRecent =
+                    m.id.isEmpty ||
+                    m.id.startsWith('temp_') ||
+                    (_isWithinSeconds(m.rawTime, echoTimeStr, 120) &&
+                        (m.idAlias == null ||
+                            m.idAlias!.isEmpty ||
+                            echoIdAlias == m.idAlias));
+                if (isPendingOrRecent) {
                   // Cek apakah konten sama (abaikan spasi/trim)
-                  final cleanMsg = _messages[i].content
+                  final cleanMsg = m.content
                       .trim()
                       .toLowerCase()
                       .replaceAll(RegExp(r'\s+'), '');
                   if (cleanMsg == cleanEcho ||
-                      _messages[i].content.trim() == echoMsg.trim() ||
-                      Message.isLocationMatch(_messages[i].content, echoMsg)) {
+                      m.content.trim() == echoMsg.trim() ||
+                      Message.isLocationMatch(m.content, echoMsg)) {
                     matchIdx = i;
                     break;
                   }
@@ -3729,7 +4746,9 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
 
             // 3. Cadangan Edit Pesan Terkirim:
             // Cocokkan jika ada targetId spesifik
-            if (matchIdx == -1 && editInfo.targetId != null && editInfo.targetId!.isNotEmpty) {
+            if (matchIdx == -1 &&
+                editInfo.targetId != null &&
+                editInfo.targetId!.isNotEmpty) {
               matchIdx = _findExistingMessageIndex(
                 id: editInfo.targetId,
                 idAlias: editInfo.targetId,
@@ -3747,12 +4766,35 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
                   ? newAck
                   : existingMsg.ack;
 
-              final bool isContentChanged = echoMsg.isNotEmpty &&
+              final bool isContentChanged =
+                  echoMsg.isNotEmpty &&
                   echoMsg.trim() != existingMsg.content.trim() &&
                   !isUnsupportedWhatsAppContent(echoMsg);
-              final bool isEdited = existingMsg.isEdited || editInfo.isEdit;
+              final bool isServerMeaningfulEdit = _isMeaningfulServerEdit(
+                existing: existingMsg,
+                incomingContent: echoMsg,
+                sameServerIdentity: _sharesServerIdentityValues(
+                  existingMsg,
+                  id: echoId,
+                  idAlias: echoIdAlias,
+                  editTargetId: editInfo.targetId,
+                ),
+              );
+              final bool isRecentlyLocallyEdited =
+                  _isRecentlyLocallyEditedContent(existingMsg.content);
               final bool shouldTakeServerContent =
-                  editInfo.isEdit || (!existingMsg.isEdited && isContentChanged);
+                  editInfo.isEdit ||
+                  editInfoFromData.isEdit ||
+                  (isContentChanged &&
+                      (isServerMeaningfulEdit ||
+                          !existingMsg.isEdited ||
+                          !isRecentlyLocallyEdited));
+              final bool isEdited =
+                  existingMsg.isEdited ||
+                  editInfo.isEdit ||
+                  editInfoFromData.isEdit ||
+                  Message.hasOfficialEditFlag(messageData) ||
+                  isServerMeaningfulEdit;
 
               debugPrint(
                 'SignalR: 🔄 Updating echo message at index $matchIdx | ID: $updatedId | Ack: ${existingMsg.ack} -> $updatedAck | edited=$isEdited',
@@ -3762,7 +4804,9 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
                 idAlias: (echoIdAlias != null && echoIdAlias.isNotEmpty)
                     ? echoIdAlias
                     : existingMsg.idAlias,
-                content: shouldTakeServerContent ? echoMsg : existingMsg.content,
+                content: shouldTakeServerContent
+                    ? echoMsg
+                    : existingMsg.content,
                 isEdited: isEdited,
                 ack: updatedAck,
                 status: updatedAck >= 3
@@ -3784,24 +4828,48 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
           }
         }
 
-        // FIX: Jika pesan ditemukan secara lokal, hentikan agar tidak duplikat.
-        // TAPI jika TIDAK ditemukan (misal: dikirim dari Web Dashboard/Platform lain), jangan di-return!
-        // Biarkan proses lanjut ke bawah agar pesan ini ditambahkan ke antarmuka aplikasi.
         if (messageFoundLocally) {
           if (mounted &&
               chat.id.isNotEmpty &&
-              _localSentCache.containsKey(chat.id)) {
-            final cacheList = _localSentCache[chat.id]!;
+              _localSentCache.containsKey(_localSentKey)) {
+            final cacheList = _localSentCache[_localSentKey]!;
             final idxToRemove = cacheList.indexWhere(
               (c) =>
-                  (matchedOldId != null && matchedOldId!.isNotEmpty && c.message.id == matchedOldId) ||
+                  (matchedOldId != null &&
+                      matchedOldId!.isNotEmpty &&
+                      c.message.id == matchedOldId) ||
                   c.message.content.trim() == echoMsg.trim() ||
-                  (matchedOldContent != null && c.message.content.trim() == matchedOldContent!.trim()),
+                  (matchedOldContent != null &&
+                      c.message.content.trim() == matchedOldContent!.trim()),
             );
             if (idxToRemove != -1) cacheList.removeAt(idxToRemove);
           }
-          return; // Don't add as a new message
+          return;
         }
+
+        // Gunakan Message.fromJson + normalize + _addMessageInOrder agar
+        // pesan dari Web Nobox AI juga masuk dengan ID server dan deduplikasi yang sama.
+        final parsedOutboundMsg = _normalizeMessageDirection(
+          Message.fromJson(
+            messageData,
+            _currentUserEmail,
+            tenantId: _chatService.currentTenantId,
+            contactId: chat.contactId,
+          ),
+        );
+        final normalizedOutbound = parsedOutboundMsg.isMe
+            ? parsedOutboundMsg
+            : parsedOutboundMsg.copyWith(isMe: true);
+        if (mounted) {
+          setState(() {
+            _addMessageInOrder(normalizedOutbound);
+            _removeDuplicateTempSubBubbles();
+          });
+          _invalidateDisplayMessagesCache();
+          _savePersistentMessages();
+          _syncLastMessageToProvider();
+        }
+        return;
       }
 
       // Check deleted message and duplicate
@@ -3835,24 +4903,42 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
                       : '') ??
                   '');
 
-        final parsedMsg = Message.fromJson(
-          messageData,
-          currentUserEmail,
-          tenantId: _chatService.currentTenantId,
+        final parsedMsg = _normalizeMessageDirection(
+          Message.fromJson(
+            messageData,
+            currentUserEmail,
+            tenantId: _chatService.currentTenantId,
+            contactId: chat.contactId,
+          ),
         );
 
-        final String newContent = (editInfo.text != null && editInfo.text!.isNotEmpty)
+        final String newContent =
+            (editInfo.text != null && editInfo.text!.isNotEmpty)
             ? editInfo.text!
             : parsedMsg.content;
 
-        final bool isContentChanged = newContent.isNotEmpty &&
+        final bool isContentChanged =
+            newContent.isNotEmpty &&
             newContent.trim() != existingMsg.content.trim() &&
             !isUnsupportedWhatsAppContent(newContent);
-        final bool isEdited =
-            parsedMsg.isEdited || existingMsg.isEdited || editInfo.isEdit;
+        final bool isServerMeaningfulEdit = _isMeaningfulServerEdit(
+          existing: existingMsg,
+          incomingContent: newContent,
+          sameServerIdentity: _sharesServerIdentity(existingMsg, parsedMsg),
+        );
+        final bool isRecentlyLocallyEdited =
+            _isRecentlyLocallyEditedContent(existingMsg.content);
         final bool shouldTakeServerContent =
             (parsedMsg.isEdited || editInfo.isEdit) ||
-                (!existingMsg.isEdited && isContentChanged);
+            (isContentChanged &&
+                (isServerMeaningfulEdit ||
+                    !existingMsg.isEdited ||
+                    !isRecentlyLocallyEdited));
+        final bool isEdited =
+            parsedMsg.isEdited ||
+            existingMsg.isEdited ||
+            editInfo.isEdit ||
+            isServerMeaningfulEdit;
 
         debugPrint(
           'SignalR: ⚠️ Pesan ID=$incomingId sudah ada di list. Content changed: $isContentChanged. Updating status/content: "$newContent".',
@@ -3864,13 +4950,55 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
               idAlias: (incomingIdAlias != null && incomingIdAlias.isNotEmpty)
                   ? incomingIdAlias
                   : existingMsg.idAlias,
-              content: shouldTakeServerContent ? newContent : existingMsg.content,
+              content: shouldTakeServerContent
+                  ? newContent
+                  : existingMsg.content,
+              messageType:
+                  (existingMsg.messageType == MessageType.text &&
+                      parsedMsg.messageType != MessageType.text)
+                  ? parsedMsg.messageType
+                  : existingMsg.messageType,
+              imageUrl:
+                  (existingMsg.imageUrl == null ||
+                          existingMsg.imageUrl!.isEmpty) &&
+                      (parsedMsg.imageUrl?.isNotEmpty == true)
+                  ? parsedMsg.imageUrl
+                  : existingMsg.imageUrl,
+              videoUrl:
+                  (existingMsg.videoUrl == null ||
+                          existingMsg.videoUrl!.isEmpty) &&
+                      (parsedMsg.videoUrl?.isNotEmpty == true)
+                  ? parsedMsg.videoUrl
+                  : existingMsg.videoUrl,
+              audioPath:
+                  (existingMsg.audioPath == null ||
+                          existingMsg.audioPath!.isEmpty) &&
+                      (parsedMsg.audioPath?.isNotEmpty == true)
+                  ? parsedMsg.audioPath
+                  : existingMsg.audioPath,
+              documentUrl:
+                  (existingMsg.documentUrl == null ||
+                          existingMsg.documentUrl!.isEmpty) &&
+                      (parsedMsg.documentUrl?.isNotEmpty == true)
+                  ? parsedMsg.documentUrl
+                  : existingMsg.documentUrl,
+              documentName:
+                  (existingMsg.documentName == null ||
+                          existingMsg.documentName!.isEmpty) &&
+                      (parsedMsg.documentName?.isNotEmpty == true)
+                  ? parsedMsg.documentName
+                  : existingMsg.documentName,
               isEdited: isEdited,
               ack: updatedAck > existingMsg.ack ? updatedAck : existingMsg.ack,
-              status: (updatedAck > existingMsg.ack ? updatedAck : existingMsg.ack) >= 3
+              status:
+                  (updatedAck > existingMsg.ack
+                          ? updatedAck
+                          : existingMsg.ack) >=
+                      3
                   ? MessageStatus.delivered
                   : MessageStatus.sent,
             );
+            _removeDuplicateTempSubBubbles();
           });
           _invalidateDisplayMessagesCache();
           if ((shouldTakeServerContent && isContentChanged) ||
@@ -3909,11 +5037,28 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
           );
         }
 
-        var parsedMessage = Message.fromJson(
-          messageData,
-          currentUserEmail,
-          tenantId: _chatService.currentTenantId,
+        var parsedMessage = _normalizeMessageDirection(
+          Message.fromJson(
+            messageData,
+            currentUserEmail,
+            tenantId: _chatService.currentTenantId,
+            contactId: chat.contactId,
+          ),
         );
+        if (!parsedMessage.isMe &&
+            (_matchesRecentOwnReplyEcho(
+                  parsedMessage.content,
+                  rawTime: parsedMessage.rawTime,
+                  replyTargetId: parsedMessage.effectiveReplyId,
+                ) ||
+                (!isInboundDir &&
+                    _matchesPendingLocalSent(
+                      parsedMessage.content,
+                      fromId: parsedMessage.fromId,
+                      rawTime: parsedMessage.rawTime,
+                    )))) {
+          parsedMessage = parsedMessage.copyWith(isMe: true);
+        }
 
         // Evaluasi isMe diserahkan ke model Message.fromJson()
 
@@ -3940,13 +5085,15 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
 
         // EDIT MESSAGE REALTIME SYNC (via editTargetId from protocol / WhatsApp edit event)
         final rawEffTarget = newMessage.editTargetId ?? editInfo.targetId;
-        final effectiveEditTargetId = (rawEffTarget != null &&
+        final effectiveEditTargetId =
+            (rawEffTarget != null &&
                 rawEffTarget.trim().isNotEmpty &&
                 rawEffTarget.trim() != '0' &&
                 rawEffTarget.trim() != 'null')
             ? rawEffTarget.trim()
             : null;
-        final bool isRealEdit = editInfo.isEdit ||
+        final bool isRealEdit =
+            editInfo.isEdit ||
             newMessage.isEdited ||
             (effectiveEditTargetId != null &&
                 effectiveEditTargetId.isNotEmpty &&
@@ -3972,11 +5119,17 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
 
           // Fallback matching: hanya jika teks identik (untuk server echo yang tidak menyertakan target ID)
           if (targetIdx == -1) {
-            final cleanNew = newMessage.content.trim().toLowerCase().replaceAll(RegExp(r'\s+'), '');
+            final cleanNew = newMessage.content.trim().toLowerCase().replaceAll(
+              RegExp(r'\s+'),
+              '',
+            );
             for (int i = _messages.length - 1; i >= 0; i--) {
               final m = _messages[i];
               if (m.isMe == newMessage.isMe && !m.isSystemMessage) {
-                final cleanM = m.content.trim().toLowerCase().replaceAll(RegExp(r'\s+'), '');
+                final cleanM = m.content.trim().toLowerCase().replaceAll(
+                  RegExp(r'\s+'),
+                  '',
+                );
                 if (cleanNew.isNotEmpty && cleanM == cleanNew) {
                   targetIdx = i;
                   break;
@@ -3987,10 +5140,14 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
 
           if (targetIdx != -1) {
             final oldMsg = _messages[targetIdx];
-            final String editedContent = (editInfo.text != null && editInfo.text!.isNotEmpty)
+            final String editedContent =
+                (editInfo.text != null && editInfo.text!.isNotEmpty)
                 ? editInfo.text!
-                : (!isUnsupportedWhatsAppContent(newMessage.content) ? newMessage.content : oldMsg.content);
-            final bool isContentChanged = editedContent.isNotEmpty &&
+                : (!isUnsupportedWhatsAppContent(newMessage.content)
+                      ? newMessage.content
+                      : oldMsg.content);
+            final bool isContentChanged =
+                editedContent.isNotEmpty &&
                 editedContent.trim() != oldMsg.content.trim() &&
                 !isUnsupportedWhatsAppContent(editedContent);
             if (mounted) {
@@ -3999,11 +5156,13 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
                   content: isContentChanged ? editedContent : oldMsg.content,
                   isEdited: true,
                 );
+                _removeDuplicateTempSubBubbles();
               });
               debugPrint(
                 'SignalR: ✏️ Updated edited message via targetIdx=$targetIdx -> "$editedContent"',
               );
               _invalidateDisplayMessagesCache();
+              _markMessageAsEditedPersisted(_messages[targetIdx]);
               _savePersistentMessages();
               _syncLastMessageToProvider();
               _fetchLatestMessagesImmediately(take: 25);
@@ -4011,15 +5170,20 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
             return; // Jangan tambahkan protocol event sebagai bubble pesan baru!
           } else {
             // Target tidak ditemukan tapi ini adalah event edit, suppress agar tidak menjadi bubble ganda
-            debugPrint('SignalR: 🛡️ Suppressed edit message without target to prevent duplicate bubble');
+            debugPrint(
+              'SignalR: 🛡️ Suppressed edit message without target to prevent duplicate bubble',
+            );
             _fetchLatestMessagesImmediately(take: 25);
             return;
           }
         }
 
         // Jangan pernah tampilkan pesan kosong atau placeholder WhatsApp error sebagai bubble pesan baru
-        if (isUnsupportedWhatsAppContent(newMessage.content) && newMessage.messageType == MessageType.text) {
-          debugPrint('SignalR: 🛡️ Suppressed unsupported WhatsApp message bubble: "${newMessage.content}"');
+        if (isUnsupportedWhatsAppContent(newMessage.content) &&
+            newMessage.messageType == MessageType.text) {
+          debugPrint(
+            'SignalR: 🛡️ Suppressed unsupported WhatsApp message bubble: "${newMessage.content}"',
+          );
           _fetchLatestMessagesImmediately(take: 25);
           return;
         }
@@ -4036,14 +5200,22 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
             );
 
             if (matchIdx == -1) {
-              final cleanNewNorm = newMessage.content.trim().toLowerCase().replaceAll(RegExp(r'\s+'), '');
+              final cleanNewNorm = newMessage.content
+                  .trim()
+                  .toLowerCase()
+                  .replaceAll(RegExp(r'\s+'), '');
               final recentEditTime = _recentlyEditedTexts[cleanNewNorm];
-              final isRecentEditedEcho = recentEditTime != null &&
+              final isRecentEditedEcho =
+                  recentEditTime != null &&
                   DateTime.now().difference(recentEditTime).inSeconds <= 60;
               if (newMessage.isMe) {
                 // UPDATE: Coba cocokkan jika ID lokal kosong/temp_, ATAU jika merupakan echo dari pesan yang baru diedit
                 matchIdx = _messages.indexWhere((m) {
-                  if (m.isMe && (m.id.isEmpty || m.id.startsWith('temp_') || m.isEdited || isRecentEditedEcho)) {
+                  if (m.isMe &&
+                      (m.id.isEmpty ||
+                          m.id.startsWith('temp_') ||
+                          m.isEdited ||
+                          isRecentEditedEcho)) {
                     // 1. Cocokkan berdasarkan teks eksak (bersihkan whitespace)
                     final cleanM = m.content.trim().toLowerCase().replaceAll(
                       RegExp(r'\s+'),
@@ -4063,11 +5235,14 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
                         .toLowerCase()
                         .replaceAll(RegExp(r'\s+'), '');
                     if ((cleanM.isNotEmpty &&
-                        cleanNew.isNotEmpty &&
-                        (cleanM == cleanNew ||
-                            cleanNew.contains(cleanM) ||
-                            cleanM.contains(cleanNew))) ||
-                        Message.isLocationMatch(m.content, newMessage.content)) {
+                            cleanNew.isNotEmpty &&
+                            (cleanM == cleanNew ||
+                                cleanNew.contains(cleanM) ||
+                                cleanM.contains(cleanNew))) ||
+                        Message.isLocationMatch(
+                          m.content,
+                          newMessage.content,
+                        )) {
                       return true;
                     }
 
@@ -4083,8 +5258,11 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
                         if (localCandidate == null || localCandidate.isEmpty) {
                           continue;
                         }
-                        final fileName =
-                            localCandidate.split('?').first.split('/').last;
+                        final fileName = localCandidate
+                            .split('?')
+                            .first
+                            .split('/')
+                            .last;
                         if (fileName.isNotEmpty &&
                             (newMessage.videoUrl?.contains(fileName) == true ||
                                 newMessage.imageUrl?.contains(fileName) ==
@@ -4096,10 +5274,11 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
                       }
                       final int maxToleranceSec =
                           (m.messageType == MessageType.video ||
-                                  m.messageType == MessageType.sticker)
-                              ? 60
-                              : 2;
-                      if (m.rawTime.isNotEmpty && newMessage.rawTime.isNotEmpty) {
+                              m.messageType == MessageType.sticker)
+                          ? 60
+                          : 2;
+                      if (m.rawTime.isNotEmpty &&
+                          newMessage.rawTime.isNotEmpty) {
                         try {
                           final timeM = DateTime.parse(
                             m.rawTime.replaceAll('ZZ', 'Z'),
@@ -4149,7 +5328,9 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
                     // 4. Fallback tambahan: jika konten mirip (substring) dan tipe sama
                     if (m.messageType == newMessage.messageType) {
                       final contentM = m.content.trim().toLowerCase();
-                      final contentNew = newMessage.content.trim().toLowerCase();
+                      final contentNew = newMessage.content
+                          .trim()
+                          .toLowerCase();
                       if (contentM.isNotEmpty &&
                           contentNew.isNotEmpty &&
                           (contentM.contains(contentNew) ||
@@ -4171,23 +5352,35 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
                   if (m.isMe || m.isSystemMessage) return false;
                   if (m.messageType != newMessage.messageType) return false;
 
-                  final bool isLocalTemp = m.id.isEmpty || m.id.startsWith('temp_');
-                  final bool isNewTemp = newMessage.id.isEmpty || newMessage.id.startsWith('temp_');
+                  final bool isLocalTemp =
+                      m.id.isEmpty || m.id.startsWith('temp_');
+                  final bool isNewTemp =
+                      newMessage.id.isEmpty ||
+                      newMessage.id.startsWith('temp_');
 
-                  final cleanM = m.content
-                      .trim()
-                      .toLowerCase()
-                      .replaceAll(RegExp(r'\s+'), '');
+                  final cleanM = m.content.trim().toLowerCase().replaceAll(
+                    RegExp(r'\s+'),
+                    '',
+                  );
 
-                  if (cleanM.isNotEmpty && cleanNew.isNotEmpty && cleanM == cleanNew) {
+                  if (cleanM.isNotEmpty &&
+                      cleanNew.isNotEmpty &&
+                      cleanM == cleanNew) {
                     if (m.rawTime.isNotEmpty && newMessage.rawTime.isNotEmpty) {
                       try {
-                        final tm = DateTime.parse(m.rawTime.replaceAll('ZZ', 'Z'));
-                        final tn = DateTime.parse(newMessage.rawTime.replaceAll('ZZ', 'Z'));
-                        if (tn.difference(tm).inSeconds.abs() <= 60) return true;
+                        final tm = DateTime.parse(
+                          m.rawTime.replaceAll('ZZ', 'Z'),
+                        );
+                        final tn = DateTime.parse(
+                          newMessage.rawTime.replaceAll('ZZ', 'Z'),
+                        );
+                        if (tn.difference(tm).inSeconds.abs() <= 60)
+                          return true;
                       } catch (_) {}
                     }
-                    if (m.time.isNotEmpty && newMessage.time.isNotEmpty && m.time == newMessage.time) {
+                    if (m.time.isNotEmpty &&
+                        newMessage.time.isNotEmpty &&
+                        m.time == newMessage.time) {
                       return true;
                     }
                     if (isLocalTemp || isNewTemp) return true;
@@ -4210,16 +5403,32 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
                   ? newMessage.id
                   : existingMsg.id;
 
-              final bool isContentChanged = newMessage.content.isNotEmpty &&
+              final bool isContentChanged =
+                  newMessage.content.isNotEmpty &&
                   newMessage.content.trim() != existingMsg.content.trim() &&
                   !isUnsupportedWhatsAppContent(newMessage.content);
-              final bool isEdited = existingMsg.isEdited || newMessage.isEdited;
+              final bool isServerMeaningfulEdit = _isMeaningfulServerEdit(
+                existing: existingMsg,
+                incomingContent: newMessage.content,
+                sameServerIdentity: _sharesServerIdentity(
+                  existingMsg,
+                  newMessage,
+                ),
+              );
               final bool shouldTakeServerContent =
-                  newMessage.isEdited || (!existingMsg.isEdited && isContentChanged);
+                  newMessage.isEdited ||
+                  (isContentChanged &&
+                      (isServerMeaningfulEdit || !existingMsg.isEdited));
+              final bool isEdited =
+                  existingMsg.isEdited ||
+                  newMessage.isEdited ||
+                  isServerMeaningfulEdit;
 
               _messages[matchIdx] = existingMsg.copyWith(
                 id: updatedId.isNotEmpty ? updatedId : null,
-                content: shouldTakeServerContent ? newMessage.content : existingMsg.content,
+                content: shouldTakeServerContent
+                    ? newMessage.content
+                    : existingMsg.content,
                 isEdited: isEdited,
                 ack: updatedAck,
                 status: updatedAck >= 3
@@ -4234,11 +5443,10 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
 
               if (newMessage.isMe &&
                   chat.id.isNotEmpty &&
-                  _localSentCache.containsKey(chat.id)) {
-                final cacheList = _localSentCache[chat.id]!;
+                  _localSentCache.containsKey(_localSentKey)) {
+                final cacheList = _localSentCache[_localSentKey]!;
                 final idxToRemove = cacheList.indexWhere(
-                  (c) =>
-                      c.message.content.trim() == newMessage.content.trim(),
+                  (c) => c.message.content.trim() == newMessage.content.trim(),
                 );
                 if (idxToRemove != -1) cacheList.removeAt(idxToRemove);
               }
@@ -4482,7 +5690,8 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
   // FITUR: Memuat Pesan Terdahulu (Pagination)
   // FUNGSI: Meminta data histori pesan yang lebih lama saat pengguna menggulir obrolan ke paling atas.
   Future<bool> _loadOlderMessages() async {
-    if (_isLoadingOlderMessages || !_hasMoreMessages || chat.isArchived) return false;
+    if (_isLoadingOlderMessages || !_hasMoreMessages || chat.isArchived)
+      return false;
 
     setState(() => _isLoadingOlderMessages = true);
 
@@ -4584,7 +5793,8 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
       if (numericId.isNotEmpty && numericId == numericReply) return true;
       if (m.idAlias != null) {
         final numericAlias = m.idAlias!.replaceAll(RegExp(r'[^0-9]'), '');
-        if (numericAlias.isNotEmpty && numericAlias == numericReply) return true;
+        if (numericAlias.isNotEmpty && numericAlias == numericReply)
+          return true;
       }
     }
 
@@ -4663,8 +5873,10 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
   Future<void> _scrollToAndHighlightMessage(Message targetMessage) async {
     final displayMessages = _displayMessages;
     final targetDisplayIndex = displayMessages.indexWhere(
-      (m) => _matchesReplyId(m, targetMessage.id) ||
-             (targetMessage.idAlias != null && _matchesReplyId(m, targetMessage.idAlias!)),
+      (m) =>
+          _matchesReplyId(m, targetMessage.id) ||
+          (targetMessage.idAlias != null &&
+              _matchesReplyId(m, targetMessage.idAlias!)),
     );
     if (targetDisplayIndex == -1) return;
 
@@ -4683,7 +5895,8 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
       if (itemKey?.currentContext == null) {
         final maxScroll = _scrollController.position.maxScrollExtent;
         final totalItems = displayMessages.length + (hasStatusFooter ? 1 : 0);
-        final ratio = (listViewIndex / (totalItems > 1 ? (totalItems - 1) : 1)).clamp(0.0, 1.0);
+        final ratio = (listViewIndex / (totalItems > 1 ? (totalItems - 1) : 1))
+            .clamp(0.0, 1.0);
         final estimatedOffset = (ratio * maxScroll).clamp(0.0, maxScroll);
 
         _scrollController.jumpTo(estimatedOffset);
@@ -4691,7 +5904,9 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
       }
 
       // Pastikan widget tepat berada di tengah layar agar terlihat jelas
-      final ctx = itemKey?.currentContext ?? _messageItemKeys[effectiveId]?.currentContext;
+      final ctx =
+          itemKey?.currentContext ??
+          _messageItemKeys[effectiveId]?.currentContext;
       if (ctx != null) {
         await Scrollable.ensureVisible(
           ctx,
@@ -4758,9 +5973,12 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
       _statusProvider = Provider.of<ChatStatusProvider>(context, listen: false);
       _loadInitialMessages();
       _subscribeToSignalR();
-      final roomIdToJoin = chat.id.isNotEmpty && chat.id != '0' && chat.id != 'null'
+      final roomIdToJoin =
+          chat.id.isNotEmpty && chat.id != '0' && chat.id != 'null'
           ? chat.id
-          : (chat.groupId.isNotEmpty && chat.groupId != '0' ? chat.groupId : chat.contactId);
+          : (chat.groupId.isNotEmpty && chat.groupId != '0'
+                ? chat.groupId
+                : chat.contactId);
       if (roomIdToJoin.isNotEmpty && roomIdToJoin != '0') {
         SignalRService().joinConversation(roomIdToJoin);
       }
@@ -4785,19 +6003,21 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
             final rMap = d['Room'] is Map
                 ? Map<String, dynamic>.from(d['Room'] as Map)
                 : d;
-            final rawGrpId =
-                (rMap['GrpId'] ??
-                        rMap['grp_id'])
-                    ?.toString()
-                    .trim();
+            final rawGrpId = (rMap['GrpId'] ?? rMap['grp_id'])
+                ?.toString()
+                .trim();
             final rawGrpNm =
-                (rMap['GroupNm'] ??
-                        rMap['GroupName'] ??
-                        rMap['group_name'])
+                (rMap['GroupNm'] ?? rMap['GroupName'] ?? rMap['group_name'])
                     ?.toString()
                     .trim();
             final rawCtReal = rMap['CtRealId']?.toString().trim();
-            final rawCtId = (rMap['CtId'] ?? rMap['ContactId'] ?? d['CtId'] ?? d['ContactId'])?.toString().trim();
+            final rawCtId =
+                (rMap['CtId'] ??
+                        rMap['ContactId'] ??
+                        d['CtId'] ??
+                        d['ContactId'])
+                    ?.toString()
+                    .trim();
 
             final isGrpFlag =
                 rMap['IsGrp'] == 1 ||
@@ -4815,22 +6035,26 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
                 rMap['IsGroup'] == false ||
                 rMap['IsGroup'] == '0';
 
-            final bool hasExplicitPrivateIdentifier = rawCtReal != null &&
+            final bool hasExplicitPrivateIdentifier =
+                rawCtReal != null &&
                 (rawCtReal.contains('@s.whatsapp.net') ||
                     rawCtReal.contains('@c.us'));
 
-            final bool hasExplicitGroupIdentifier = (rawCtReal != null &&
-                (rawCtReal.contains('@g.us') ||
-                    rawCtReal.contains('@group') ||
-                    rawCtReal.startsWith('-'))) ||
+            final bool hasExplicitGroupIdentifier =
+                (rawCtReal != null &&
+                    (rawCtReal.contains('@g.us') ||
+                        rawCtReal.contains('@group') ||
+                        rawCtReal.startsWith('-'))) ||
                 (rawGrpId != null && rawGrpId.startsWith('-'));
 
-            final bool isValidGrpId = rawGrpId != null &&
+            final bool isValidGrpId =
+                rawGrpId != null &&
                 rawGrpId.isNotEmpty &&
                 rawGrpId != '0' &&
                 rawGrpId.toLowerCase() != 'null';
 
-            final bool hasValidContact = rawCtId != null &&
+            final bool hasValidContact =
+                rawCtId != null &&
                 rawCtId.isNotEmpty &&
                 rawCtId != '0' &&
                 rawCtId.toLowerCase() != 'null';
@@ -4843,7 +6067,8 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
             } else if (hasValidContact) {
               // Jika ada Contact ID valid dan bukan explicit group -> Chat Pribadi!
               isGrp = false;
-            } else if (isValidGrpId && (rawGrpNm != null && rawGrpNm.isNotEmpty)) {
+            } else if (isValidGrpId &&
+                (rawGrpNm != null && rawGrpNm.isNotEmpty)) {
               isGrp = true;
             } else {
               isGrp = chat.isGroup;
@@ -4851,13 +6076,15 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
 
             final resolvedGrpId = isGrp
                 ? (isValidGrpId
-                    ? rawGrpId!
-                    : ((rawCtReal != null && rawCtReal.startsWith('-'))
-                        ? rawCtReal
-                        : chat.groupId))
+                      ? rawGrpId!
+                      : ((rawCtReal != null && rawCtReal.startsWith('-'))
+                            ? rawCtReal
+                            : chat.groupId))
                 : '';
             final resolvedGrpNm = isGrp
-                ? ((rawGrpNm != null && rawGrpNm.isNotEmpty) ? rawGrpNm : chat.groupName)
+                ? ((rawGrpNm != null && rawGrpNm.isNotEmpty)
+                      ? rawGrpNm
+                      : chat.groupName)
                 : '';
 
             // FIX: Update data kontak (nama & foto profil) dari respons DetailRoom
@@ -4900,42 +6127,43 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
                 newSender = resolvedEff;
               }
             }
-            final rawAvatar = <String?>[
-              contactMap['Photo']?.toString(),
-              contactMap['photo']?.toString(),
-              contactMap['CtImg']?.toString(),
-              contactMap['Img']?.toString(),
-              contactMap['AvatarUrl']?.toString(),
-              contactMap['avatar_url']?.toString(),
-              contactMap['Picture']?.toString(),
-              contactMap['picture']?.toString(),
-              contactMap['UserImage']?.toString(),
-              rMap['CtImg']?.toString(),
-              rMap['Photo']?.toString(),
-              rMap['photo']?.toString(),
-              rMap['LinkImg']?.toString(),
-              rMap['GrpImg']?.toString(),
-              rMap['GroupImg']?.toString(),
-              rMap['GroupPhoto']?.toString(),
-              d['Photo']?.toString(),
-              d['photo']?.toString(),
-              d['CtImg']?.toString(),
-              d['GrpImg']?.toString(),
-              d['GroupImg']?.toString(),
-              d['AvatarUrl']?.toString(),
-              linkContactMap['Photo']?.toString(),
-              linkContactMap['photo']?.toString(),
-              linkContactMap['CtImg']?.toString(),
-              linkContactMap['LinkImg']?.toString(),
-              linkContactMap['AvatarUrl']?.toString(),
-              linkContactMap['Img']?.toString(),
-            ].firstWhere(
-              (v) =>
-                  v != null &&
-                  v.trim().isNotEmpty &&
-                  v.trim().toLowerCase() != 'null',
-              orElse: () => null,
-            );
+            // Prioritaskan avatar dari Link / Room (spesifik channel) sebelum ContactReal (yang bisa dipakai lintas channel)
+            final rawAvatar =
+                <String?>[
+                  linkContactMap['Photo']?.toString(),
+                  linkContactMap['photo']?.toString(),
+                  linkContactMap['CtImg']?.toString(),
+                  linkContactMap['LinkImg']?.toString(),
+                  linkContactMap['AvatarUrl']?.toString(),
+                  linkContactMap['Img']?.toString(),
+                  rMap['CtImg']?.toString(),
+                  rMap['Photo']?.toString(),
+                  rMap['photo']?.toString(),
+                  rMap['LinkImg']?.toString(),
+                  rMap['GrpImg']?.toString(),
+                  rMap['GroupImg']?.toString(),
+                  rMap['GroupPhoto']?.toString(),
+                  d['Photo']?.toString(),
+                  d['photo']?.toString(),
+                  d['CtImg']?.toString(),
+                  d['GrpImg']?.toString(),
+                  d['GroupImg']?.toString(),
+                  d['AvatarUrl']?.toString(),
+                  contactMap['Photo']?.toString(),
+                  contactMap['photo']?.toString(),
+                  contactMap['CtImg']?.toString(),
+                  contactMap['Img']?.toString(),
+                  contactMap['AvatarUrl']?.toString(),
+                  contactMap['avatar_url']?.toString(),
+                  contactMap['Picture']?.toString(),
+                  contactMap['picture']?.toString(),
+                ].firstWhere(
+                  (v) =>
+                      v != null &&
+                      v.trim().isNotEmpty &&
+                      v.trim().toLowerCase() != 'null',
+                  orElse: () => null,
+                );
             String? newAvatar;
             if (rawAvatar != null) {
               newAvatar = AuthenticatedAvatar.formatAvatarUrl(rawAvatar);
@@ -4975,11 +6203,14 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
                         newSender != 'null')
                     ? newSender
                     : chat.sender,
+                clearAvatarUrl:
+                    (_chatProvider?.isAvatarRecentlyEdited(chat) != true) &&
+                    (newAvatar == null || newAvatar.isEmpty),
                 avatarUrl: (_chatProvider?.isAvatarRecentlyEdited(chat) == true)
                     ? (_chatProvider?.getSavedAvatarUrl(chat) ?? chat.avatarUrl)
                     : ((newAvatar != null && newAvatar.isNotEmpty)
-                        ? newAvatar
-                        : (_chatProvider?.getSavedAvatarUrl(chat) ?? chat.avatarUrl)),
+                          ? newAvatar
+                          : null),
               );
             });
 
@@ -4987,7 +6218,9 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
             final chatProvForDetail = _chatProvider;
             if (chatProvForDetail != null) {
               final existingSaved = chatProvForDetail.getSavedContactName(chat);
-              if (!isGrp && (existingSaved == null || existingSaved.isEmpty) && chat.sender.isNotEmpty) {
+              if (!isGrp &&
+                  (existingSaved == null || existingSaved.isEmpty) &&
+                  chat.sender.isNotEmpty) {
                 chatProvForDetail.syncContactNameFromServer(chat, chat.sender);
               }
               final provIdx = chatProvForDetail.allChats.indexWhere(
@@ -4995,13 +6228,20 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
               );
               if (provIdx != -1) {
                 final providerChat = chatProvForDetail.allChats[provIdx];
-                final effectiveSender = (existingSaved != null && existingSaved.isNotEmpty)
+                final effectiveSender =
+                    (existingSaved != null && existingSaved.isNotEmpty)
                     ? existingSaved
                     : (chat.sender.isEmpty ? providerChat.sender : chat.sender);
                 chatProvForDetail.updateLocalChat(
                   providerChat.copyWith(
                     sender: effectiveSender,
-                    avatarUrl: chat.avatarUrl ?? providerChat.avatarUrl,
+                    avatarUrl:
+                        (chatProvForDetail.isAvatarRecentlyEdited(chat) == true)
+                        ? (chatProvForDetail.getSavedAvatarUrl(chat) ??
+                              providerChat.avatarUrl)
+                        : ((newAvatar != null && newAvatar.isNotEmpty)
+                              ? newAvatar
+                              : null),
                     isGroup: isGrp,
                     groupId: resolvedGrpId,
                     groupName: resolvedGrpNm,
@@ -5010,6 +6250,8 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
               }
               if (newAvatar != null && newAvatar.isNotEmpty) {
                 chatProvForDetail.saveCachedAvatarUrl(chat, newAvatar);
+              } else if (!chatProvForDetail.isAvatarRecentlyEdited(chat)) {
+                chatProvForDetail.clearCachedAvatarUrl(chat);
               }
             }
 
@@ -5191,6 +6433,8 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
   }
 
   bool _isSending = false;
+  final List<({Message message, Message? replyTarget})> _textSendQueue = [];
+  bool _isProcessingSendQueue = false;
 
   // =====================================================================
   // [KATA KUNCI: Kirim Pesan Teks | Send Message | REST API | SignalR]
@@ -5263,14 +6507,129 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
   }
 
   // =====================================================================
+  /// Resolves reply metadata from [targetReplyMsg] so SignalR KirimPesan
+  /// sends the NoBox server message ID (`Id`) and full reply context to the
+  /// backend (matching Nobox AI so external apps show the quoted message).
+  ({
+    String? replyId,
+    String? replyMsg,
+    String? replyFrom,
+    String? replyType,
+    String? replyFiles,
+  })?
+  _buildReplyPayload(Message? targetReplyMsg) {
+    if (targetReplyMsg == null) return null;
+
+    Message resolvedTarget = targetReplyMsg;
+    if (targetReplyMsg.id.isEmpty ||
+        targetReplyMsg.id.startsWith('temp_') ||
+        targetReplyMsg.idAlias == null ||
+        targetReplyMsg.idAlias!.isEmpty) {
+      final foundIdx = _messages.lastIndexWhere(
+        (m) =>
+            !m.id.startsWith('temp_') &&
+            m.id.isNotEmpty &&
+            ((targetReplyMsg.id.isNotEmpty && m.id == targetReplyMsg.id) ||
+                (targetReplyMsg.idAlias != null &&
+                    targetReplyMsg.idAlias!.isNotEmpty &&
+                    m.idAlias == targetReplyMsg.idAlias) ||
+                (m.isMe == targetReplyMsg.isMe &&
+                    m.content.trim() == targetReplyMsg.content.trim() &&
+                    (m.rawTime == targetReplyMsg.rawTime ||
+                        targetReplyMsg.id.isEmpty ||
+                        targetReplyMsg.id.startsWith('temp_')))),
+      );
+      if (foundIdx != -1) {
+        resolvedTarget = _messages[foundIdx];
+      }
+    }
+
+    // Backend NoBox (ChatHub.KirimPesan) menggunakan ID internal database (ChatMessages.Id)
+    // untuk mencari pesan asli beserta IdAlias-nya saat meneruskan reply ke WhatsApp/Telegram.
+    final finalReplyId =
+        (!resolvedTarget.id.startsWith('temp_') && resolvedTarget.id.isNotEmpty)
+        ? resolvedTarget.id
+        : (resolvedTarget.idAlias != null && resolvedTarget.idAlias!.isNotEmpty
+              ? resolvedTarget.idAlias
+              : null);
+
+    if (finalReplyId == null || finalReplyId.isEmpty) return null;
+
+    final finalReplyMsg = resolvedTarget.content;
+
+    String finalReplyFrom;
+    final rawFrom = resolvedTarget.fromId?.trim();
+    if (rawFrom != null && rawFrom.isNotEmpty && rawFrom != '0') {
+      finalReplyFrom = rawFrom;
+    } else if (resolvedTarget.isMe) {
+      finalReplyFrom = chat.accountId.isNotEmpty && chat.accountId != '0'
+          ? chat.accountId
+          : '0';
+    } else {
+      finalReplyFrom = chat.effectiveIdExt.isNotEmpty
+          ? chat.effectiveIdExt
+          : (chat.extId.isNotEmpty
+                ? chat.extId
+                : (chat.ctRealId.isNotEmpty ? chat.ctRealId : '0'));
+    }
+
+    String finalReplyType;
+    switch (resolvedTarget.messageType) {
+      case MessageType.text:
+        finalReplyType = '1';
+        break;
+      case MessageType.voice:
+        finalReplyType = '2';
+        break;
+      case MessageType.image:
+        finalReplyType = '3';
+        break;
+      case MessageType.video:
+        finalReplyType = '4';
+        break;
+      case MessageType.document:
+        finalReplyType = '5';
+        break;
+      case MessageType.sticker:
+        finalReplyType = '16';
+        break;
+    }
+
+    String? finalReplyFiles;
+    final mediaUrl =
+        resolvedTarget.imageUrl ??
+        resolvedTarget.videoUrl ??
+        resolvedTarget.audioPath ??
+        resolvedTarget.documentUrl;
+    if (mediaUrl != null && mediaUrl.isNotEmpty) {
+      finalReplyFiles = jsonEncode([
+        {
+          'Filename': mediaUrl,
+          if (resolvedTarget.documentName != null &&
+              resolvedTarget.documentName!.isNotEmpty)
+            'OriginalName': resolvedTarget.documentName,
+        },
+      ]);
+    }
+
+    return (
+      replyId: finalReplyId,
+      replyMsg: finalReplyMsg,
+      replyFrom: finalReplyFrom,
+      replyType: finalReplyType,
+      replyFiles: finalReplyFiles,
+    );
+  }
+
+  // =====================================================================
   void _sendMessage() async {
     final chatProvider = Provider.of<ChatProvider>(context, listen: false);
     final isArchived = chat.isArchived || chatProvider.isRoomArchived(chat.id);
-    if (_isSending || isArchived)
-      return; // Mencegah pengiriman ganda atau pada chat terarsip
+    if (isArchived) return;
 
     // JIKA DALAM MODE EDIT: JALANKAN PROSES UPDATE PESAN (BUKAN INSERT BARU)
     if (_editingMessage != null) {
+      if (_isSending) return;
       await _submitEditMessage();
       return;
     }
@@ -5278,17 +6637,11 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
     final content = _messageController.text.trim();
     if (content.isEmpty) return;
 
-    // Auto assign human agent bila percakapan masih Unassigned.
-    await _autoAssignAgentIfUnassigned();
-
-    setState(() {
-      _isSending = true;
-    });
-
     final now = DateTime.now();
     final timeString = _formatFullTime(now);
 
     final targetReplyMsg = _repliedMessage;
+    final replyPayload = _buildReplyPayload(targetReplyMsg);
     final newMessage = Message(
       content: content,
       isMe: true,
@@ -5296,7 +6649,7 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
       rawTime: now.toUtc().toIso8601String(),
       status: MessageStatus.sent,
       repliedMessage: targetReplyMsg,
-      replyId: targetReplyMsg?.id,
+      replyId: replyPayload?.replyId ?? targetReplyMsg?.id,
       ack: 1,
     );
 
@@ -5311,7 +6664,79 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
     // FIX: Optimistic update for Chat List preview so it appears instantly when returning to list
     chatProvider.updateLocalLastMessage(chat.id, content, isFromMe: true);
 
-    final messageIndex = _messages.indexOf(newMessage);
+    _textSendQueue.add((message: newMessage, replyTarget: targetReplyMsg));
+    unawaited(_processTextSendQueue());
+  }
+
+  Future<void> _processTextSendQueue() async {
+    if (_isProcessingSendQueue) return;
+    _isProcessingSendQueue = true;
+    try {
+      while (_textSendQueue.isNotEmpty) {
+        final item = _textSendQueue.removeAt(0);
+        await _executeSendTextMessage(
+          item.message,
+          targetReplyMsg: item.replyTarget,
+        );
+      }
+    } finally {
+      _isProcessingSendQueue = false;
+    }
+  }
+
+  Future<void> _retryFailedMessage(Message failedMessage) async {
+    if (failedMessage.ack != 4) return;
+    final idx = _messages.indexWhere(
+      (m) =>
+          identical(m, failedMessage) ||
+          (m.isMe &&
+              m.ack == 4 &&
+              m.content == failedMessage.content &&
+              m.rawTime == failedMessage.rawTime),
+    );
+    if (idx == -1) return;
+
+    final retryingMsg = _messages[idx].copyWith(
+      status: MessageStatus.sent,
+      ack: 1,
+    );
+    setState(() {
+      _messages[idx] = retryingMsg;
+    });
+    _textSendQueue.add((
+      message: retryingMsg,
+      replyTarget: retryingMsg.repliedMessage,
+    ));
+    unawaited(_processTextSendQueue());
+  }
+
+  Future<
+    ({
+      String? replyId,
+      String? replyMsg,
+      String? replyFrom,
+      String? replyType,
+      String? replyFiles,
+    })?
+  >
+  _resolveReplyPayloadAsync(Message? targetReplyMsg) async {
+    if (targetReplyMsg == null) return null;
+    var payload = _buildReplyPayload(targetReplyMsg);
+    if (payload != null) return payload;
+
+    // Jika pesan target baru dikirim sehingga belum punya server ID di memori,
+    // coba sinkronkan pesan terbaru terlebih dahulu agar ID database server didapat.
+    await _fetchLatestMessagesImmediately(take: 15);
+    return _buildReplyPayload(targetReplyMsg);
+  }
+
+  Future<void> _executeSendTextMessage(
+    Message newMessage, {
+    Message? targetReplyMsg,
+  }) async {
+    final chatProvider = Provider.of<ChatProvider>(context, listen: false);
+    final content = newMessage.content;
+    final replyPayload = await _resolveReplyPayloadAsync(targetReplyMsg);
 
     final isTelegram =
         chat.chId == '2' ||
@@ -5321,44 +6746,12 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
     bool isSuccess = false;
     String? errorMsg;
 
-    // WHATSAPP & TELEGRAM: Menggunakan SignalR (KirimPesan)
-    // Berdasarkan sejarah, SignalR adalah satu-satunya jalur yang 100% masuk ke NoBox AI.
-
     String finalContent = content;
-    String? finalReplyId;
-    String? finalReplyMsg;
-    String? finalReplyFrom;
-    String? finalReplyType;
-
-    if (targetReplyMsg != null) {
-      if (chat.chId == '2' ||
-          chat.channelType.toLowerCase().contains('telegram') ||
-          chat.channelName.toLowerCase().contains('telegram')) {
-        // TELEGRAM: Backend NoBox kemungkinan besar membutuhkan ID internal (Primary Key) untuk meresolve balasan Telegram
-        finalReplyId = targetReplyMsg.id;
-      } else {
-        // WHATSAPP & LAINNYA: Prioritaskan idAlias (ID asli dari channel eksternal)
-        finalReplyId =
-            (targetReplyMsg.idAlias != null &&
-                targetReplyMsg.idAlias!.isNotEmpty)
-            ? targetReplyMsg.idAlias
-            : targetReplyMsg.id;
-      }
-
-      finalReplyMsg = targetReplyMsg.content;
-      finalReplyFrom = targetReplyMsg.fromId;
-      if (finalReplyFrom == null || finalReplyFrom.isEmpty) {
-        finalReplyFrom = chat.accountId.isNotEmpty && chat.accountId != '0'
-            ? chat.accountId
-            : "0";
-      }
-      finalReplyType = "0";
-    }
-
-    // ── PENGIRIMAN PESAN: REST API Inbox/Send (Jalur Resmi NoBox AI) ──
-    // Endpoint /Inbox/Send adalah endpoint utama yang bertugas meneruskan pesan ke
-    // gateway saluran tujuan (WhatsApp Gateway / Telegram Bot API) dan database server.
-    // SignalR KirimPesan kemudian dipanggil untuk broadcast real-time ke sesama agent.
+    final String? finalReplyId = replyPayload?.replyId;
+    final String? finalReplyMsg = replyPayload?.replyMsg;
+    final String? finalReplyFrom = replyPayload?.replyFrom;
+    final String? finalReplyType = replyPayload?.replyType;
+    final String? finalReplyFiles = replyPayload?.replyFiles;
 
     final isGroupChat = chat.isGroupChat;
 
@@ -5378,39 +6771,95 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
               ? chat.effectiveIdExt
               : (chat.extId.isNotEmpty
                     ? chat.extId
-                    : (chat.ctRealId.isNotEmpty && !chat.ctRealId.startsWith('-')
+                    : (chat.ctRealId.isNotEmpty &&
+                              !chat.ctRealId.startsWith('-') &&
+                              (chat.ctRealId.contains('@') ||
+                                  chat.ctRealId.startsWith('62') ||
+                                  chat.ctRealId.startsWith('08') ||
+                                  chat.ctRealId.startsWith('+'))
                           ? chat.ctRealId
-                          : (chat.sender.replaceAll(RegExp(r'[^0-9]'), '').length >= 9
+                          : (chat.sender
+                                        .replaceAll(RegExp(r'[^0-9]'), '')
+                                        .length >=
+                                    9 &&
+                                (chat.sender.startsWith('+') ||
+                                    chat.sender.startsWith('08') ||
+                                    chat.sender.startsWith('62'))
                                 ? chat.sender
                                 : null))));
 
     try {
-      // Samakan dengan Nobox AI:
-      // 1. Jalur Utama: REST API /Inbox/Send (paling andal ke server & WhatsApp/Telegram gateway)
-      //    (Kecuali saat mode Reply dengan ReplyId aktif dan SignalR terhubung, karena Inbox/Send tidak membawa ReplyId).
-      if (finalReplyId != null && SignalRService().isConnected) {
-        debugPrint('ChatDetail: 🚀 Mengirim reply via SignalR (KirimPesan)...');
-        final signalRError = await chatProvider.sendMessageViaSignalR(
-          chat: chat,
-          type: "1",
-          msg: finalContent,
-          replyId: finalReplyId,
-          replyMsg: finalReplyMsg,
-          replyFrom: finalReplyFrom,
-          replyType: finalReplyType,
-        );
-        if (signalRError == null) {
-          isSuccess = true;
-          errorMsg = null;
-          chatProvider.recordRecentSentMessage(chat.id, finalContent);
+      if (targetReplyMsg != null &&
+          (finalReplyId == null || finalReplyId.isEmpty)) {
+        errorMsg = 'Original message ID is not available yet for reply';
+      } else if (finalReplyId != null) {
+        if (!SignalRService().isConnected) {
+          try {
+            await SignalRService().connect();
+          } catch (_) {}
         }
-      }
-
-      if (!isSuccess) {
-        debugPrint('ChatDetail: 🚀 Mengirim pesan via REST API /Inbox/Send (seperti Nobox AI)...');
+        if (SignalRService().isConnected) {
+          debugPrint('ChatDetail: 🚀 Mengirim reply via SignalR (KirimPesan)...');
+          final signalRError = await chatProvider.sendMessageViaSignalR(
+            chat: chat,
+            type: "1",
+            msg: finalContent,
+            replyId: finalReplyId,
+            replyMsg: finalReplyMsg,
+            replyFrom: finalReplyFrom,
+            replyType: finalReplyType,
+            replyFiles: finalReplyFiles,
+          );
+          if (signalRError == null) {
+            isSuccess = true;
+            errorMsg = null;
+            chatProvider.recordRecentSentMessage(chat.id, finalContent);
+          } else {
+            errorMsg = signalRError;
+          }
+        }
+        // Fallback ke REST API /Inbox/Send jika SignalR belum terhubung atau gagal
+        if (!isSuccess) {
+          final restResp = await _chatService.sendMessage(
+            MessageRequest(
+              receiver:
+                  chat.id.isNotEmpty &&
+                      chat.id != '0' &&
+                      !chat.id.startsWith('temp_')
+                  ? chat.id
+                  : (chat.ctRealId.isNotEmpty
+                        ? chat.ctRealId
+                        : chat.contactId),
+              content: finalContent,
+              accountId: _getResolvedAccountId(chatProvider),
+              contactId: isGroupChat
+                  ? null
+                  : (chat.contactId.isNotEmpty ? chat.contactId : chat.link),
+              extId: resolvedExtId,
+              channelId: chat.chId,
+              groupId: resolvedGroupId,
+              replyId: finalReplyId,
+              isTelegram: isTelegram,
+            ),
+          );
+          if (!restResp.isError) {
+            isSuccess = true;
+            errorMsg = null;
+            chatProvider.recordRecentSentMessage(chat.id, finalContent);
+          } else {
+            errorMsg = restResp.error ?? errorMsg;
+          }
+        }
+      } else {
+        debugPrint(
+          'ChatDetail: 🚀 Mengirim pesan via REST API /Inbox/Send (seperti Nobox AI)...',
+        );
         final restResp = await _chatService.sendMessage(
           MessageRequest(
-            receiver: chat.id.isNotEmpty && chat.id != '0' && !chat.id.startsWith('temp_')
+            receiver:
+                chat.id.isNotEmpty &&
+                    chat.id != '0' &&
+                    !chat.id.startsWith('temp_')
                 ? chat.id
                 : (chat.ctRealId.isNotEmpty ? chat.ctRealId : chat.contactId),
             content: finalContent,
@@ -5422,17 +6871,27 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
             channelId: chat.chId,
             groupId: resolvedGroupId,
             replyId: finalReplyId,
+            isTelegram: isTelegram,
           ),
         );
 
         if (!restResp.isError) {
           isSuccess = true;
           errorMsg = null;
-          debugPrint('ChatDetail: ✅ Pesan berhasil terkirim via REST API /Inbox/Send!');
+          debugPrint(
+            'ChatDetail: ✅ Pesan berhasil terkirim via REST API /Inbox/Send!',
+          );
           chatProvider.recordRecentSentMessage(chat.id, finalContent);
         } else {
           errorMsg = restResp.error;
-          debugPrint('ChatDetail: ⚠️ REST API /Inbox/Send gagal ($errorMsg). Mencoba fallback SignalR...');
+          debugPrint(
+            'ChatDetail: ⚠️ REST API /Inbox/Send gagal ($errorMsg). Mencoba fallback SignalR...',
+          );
+          if (!SignalRService().isConnected) {
+            try {
+              await SignalRService().connect();
+            } catch (_) {}
+          }
           if (SignalRService().isConnected) {
             final signalRError = await chatProvider.sendMessageViaSignalR(
               chat: chat,
@@ -5442,6 +6901,7 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
               replyMsg: finalReplyMsg,
               replyFrom: finalReplyFrom,
               replyType: finalReplyType,
+              replyFiles: finalReplyFiles,
             );
             if (signalRError == null) {
               isSuccess = true;
@@ -5454,29 +6914,37 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
         }
       }
     } catch (e) {
-      debugPrint('ChatDetail: ⚠️ Exception pada pengiriman: $e. Mencoba fallback SignalR...');
+      debugPrint(
+        'ChatDetail: ⚠️ Exception pada pengiriman: $e.',
+      );
       errorMsg = e.toString();
-      try {
-        if (SignalRService().isConnected) {
-          final signalRError = await chatProvider.sendMessageViaSignalR(
-            chat: chat,
-            type: "1",
-            msg: finalContent,
-            replyId: finalReplyId,
-            replyMsg: finalReplyMsg,
-            replyFrom: finalReplyFrom,
-            replyType: finalReplyType,
-          );
-          if (signalRError == null) {
-            isSuccess = true;
-            errorMsg = null;
-            chatProvider.recordRecentSentMessage(chat.id, finalContent);
-          } else {
-            errorMsg = signalRError;
+      if (finalReplyId == null) {
+        try {
+          if (!SignalRService().isConnected) {
+            await SignalRService().connect();
           }
+          if (SignalRService().isConnected) {
+            final signalRError = await chatProvider.sendMessageViaSignalR(
+              chat: chat,
+              type: "1",
+              msg: finalContent,
+              replyId: finalReplyId,
+              replyMsg: finalReplyMsg,
+              replyFrom: finalReplyFrom,
+              replyType: finalReplyType,
+              replyFiles: finalReplyFiles,
+            );
+            if (signalRError == null) {
+              isSuccess = true;
+              errorMsg = null;
+              chatProvider.recordRecentSentMessage(chat.id, finalContent);
+            } else {
+              errorMsg = signalRError;
+            }
+          }
+        } catch (e2) {
+          errorMsg = e2.toString();
         }
-      } catch (e2) {
-        errorMsg = e2.toString();
       }
     }
 
@@ -5495,22 +6963,34 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
     // CACHE DULU WALAU USER SUDAH KELUAR HALAMAN (mounted = false)
     if (isSuccess) {
       // Auto assign human agent HANYA setelah pesan dipastikan berhasil terkirim!
-      _autoAssignAgentIfUnassigned();
+      unawaited(_autoAssignAgentIfUnassigned());
+
+      final resolvedId = finalReplyId ?? newMessage.replyId;
+      final existingAck =
+          currentIndex != -1 ? _messages[currentIndex].ack : newMessage.ack;
+      final nextAck = existingAck >= 3 ? existingAck : 2;
+      final nextStatus =
+          nextAck >= 3 ? MessageStatus.delivered : MessageStatus.sent;
 
       final updatedMessage = currentIndex != -1
           ? _messages[currentIndex].copyWith(
-              status: MessageStatus.delivered,
-              ack: 2,
+              status: nextStatus,
+              ack: nextAck,
+              replyId: resolvedId,
             )
-          : newMessage.copyWith(status: MessageStatus.delivered, ack: 2);
+          : newMessage.copyWith(
+              status: nextStatus,
+              ack: nextAck,
+              replyId: resolvedId,
+            );
 
-      _localSentCache.putIfAbsent(chat.id, () => []);
-      _localSentCache[chat.id]!.add(
+      _localSentCache.putIfAbsent(_localSentKey, () => []);
+      _localSentCache[_localSentKey]!.add(
         _CachedSentMessage(updatedMessage, DateTime.now()),
       );
       _savePersistentMessages();
       debugPrint(
-        'LocalCache: Pesan (Sukses) disimpan ke cache walau user pindah halaman. Total cache[${chat.id}]: ${_localSentCache[chat.id]!.length}',
+        'LocalCache: Pesan (Sukses) disimpan ke cache walau user pindah halaman. Total cache[${chat.id}]: ${_localSentCache[_localSentKey]!.length}',
       );
       chatProvider.recordRecentSentMessage(chat.id, content);
       chatProvider.updateLocalLastMessage(chat.id, content, isFromMe: true);
@@ -5518,12 +6998,16 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
 
     if (mounted && currentIndex != -1) {
       if (isSuccess) {
+        final existingAck = _messages[currentIndex].ack;
+        final nextAck = existingAck >= 3 ? existingAck : 2;
+        final nextStatus =
+            nextAck >= 3 ? MessageStatus.delivered : MessageStatus.sent;
         setState(() {
           _messages[currentIndex] = _messages[currentIndex].copyWith(
-            status: MessageStatus.delivered,
-            ack: 2,
+            status: nextStatus,
+            ack: nextAck,
+            replyId: finalReplyId ?? _messages[currentIndex].replyId,
           );
-          _isSending = false;
         });
 
         Provider.of<ChatProvider>(
@@ -5534,21 +7018,22 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
           if (mounted) _startChatSyncPolling();
         });
       } else {
+        final failedMsg = _messages[currentIndex].copyWith(ack: 4);
         setState(() {
-          _messages[currentIndex] = _messages[currentIndex].copyWith(ack: 4);
-          _isSending = false;
+          _messages[currentIndex] = failedMsg;
         });
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             content: Text('Failed to send: $errorMsg'),
             backgroundColor: Colors.redAccent,
+            action: SnackBarAction(
+              label: 'Retry',
+              textColor: Colors.white,
+              onPressed: () => _retryFailedMessage(failedMsg),
+            ),
           ),
         );
       }
-    } else if (mounted) {
-      setState(() {
-        _isSending = false;
-      });
     }
   }
 
@@ -5614,8 +7099,12 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
 
     final now = DateTime.now();
     final timeString = _formatFullTime(now);
+    final targetReplyMsg = _repliedMessage;
+    final replyPayload = _buildReplyPayload(targetReplyMsg);
 
+    final tempImgId = 'temp_img_${now.millisecondsSinceEpoch}';
     final newMessage = Message(
+      id: tempImgId,
       content: displayContent,
       isMe: true,
       time: timeString,
@@ -5624,18 +7113,24 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
       ack: 1,
       messageType: MessageType.image,
       imagePath: compressedPath,
+      repliedMessage: targetReplyMsg,
+      replyId: replyPayload?.replyId ?? targetReplyMsg?.id,
     );
 
     final chatProvider = Provider.of<ChatProvider>(context, listen: false);
 
     setState(() {
       _messages.add(newMessage);
+      _repliedMessage = null;
     });
 
     _scrollToBottom();
-    chatProvider.updateLocalLastMessage(chat.id, displayContent, isFromMe: true);
-
-    final messageIndex = _messages.indexOf(newMessage);
+    chatProvider.updateLocalLastMessage(
+      chat.id,
+      displayContent,
+      lastMessageType: '3',
+      isFromMe: true,
+    );
 
     final response = await _chatService.sendImageMessage(
       chat.id,
@@ -5656,47 +7151,55 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
                 ? chat.ctRealId
                 : null),
       caption: caption.isNotEmpty ? caption : null,
+      replyId: replyPayload?.replyId,
+      replyMsg: replyPayload?.replyMsg,
+      replyFrom: replyPayload?.replyFrom,
+      replyType: replyPayload?.replyType,
+      replyFiles: replyPayload?.replyFiles,
     );
 
-    if (mounted && messageIndex < _messages.length) {
-      if (!response.isError) {
-        _autoAssignAgentIfUnassigned();
-        final updatedMsg = newMessage.copyWith(
-          status: MessageStatus.delivered,
-          ack: 3,
-          imageUrl: response.data,
-        );
-        _localSentCache.putIfAbsent(chat.id, () => []);
-        _localSentCache[chat.id]!.add(
-          _CachedSentMessage(updatedMsg, DateTime.now()),
-        );
-        _savePersistentMessages();
-
-        setState(() {
-          _messages[messageIndex] = updatedMsg;
-        });
-        Timer(const Duration(seconds: 2), () {
-          if (mounted && messageIndex < _messages.length) {
-            setState(() {
-              _messages[messageIndex] = _messages[messageIndex].copyWith(
-                status: MessageStatus.read,
-                ack: 5,
-              );
-            });
-          }
-        });
-      } else {
-        setState(() {
-          _messages[messageIndex] = newMessage.copyWith(
-            ack: 4,
+    if (mounted) {
+      final messageIndex = _messages.indexWhere((m) => m.id == tempImgId);
+      if (messageIndex != -1) {
+        if (!response.isError) {
+          _autoAssignAgentIfUnassigned();
+          final updatedMsg = _messages[messageIndex].copyWith(
+            status: MessageStatus.delivered,
+            ack: 3,
+            imageUrl: response.data,
           );
-        });
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text('Failed to send image: ${response.error}'),
-            backgroundColor: Colors.redAccent,
-          ),
-        );
+          _localSentCache.putIfAbsent(_localSentKey, () => []);
+          _localSentCache[_localSentKey]!.add(
+            _CachedSentMessage(updatedMsg, DateTime.now()),
+          );
+          _savePersistentMessages();
+
+          setState(() {
+            _messages[messageIndex] = updatedMsg;
+          });
+          Timer(const Duration(seconds: 2), () {
+            if (!mounted) return;
+            final readIdx = _messages.indexWhere((m) => m.id == tempImgId);
+            if (readIdx != -1) {
+              setState(() {
+                _messages[readIdx] = _messages[readIdx].copyWith(
+                  status: MessageStatus.read,
+                  ack: 5,
+                );
+              });
+            }
+          });
+        } else {
+          setState(() {
+            _messages[messageIndex] = _messages[messageIndex].copyWith(ack: 4);
+          });
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text('Failed to send image: ${response.error}'),
+              backgroundColor: Colors.redAccent,
+            ),
+          );
+        }
       }
     }
   }
@@ -5766,8 +7269,9 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
     final baseLabel = isStickerFile
         ? (isAnimatedVideoSticker || isTgsSticker ? '🎬 Sticker' : '🌟 Sticker')
         : '🎬 Video';
-    final displayContent =
-        (!isStickerFile && caption.isNotEmpty) ? caption : baseLabel;
+    final displayContent = (!isStickerFile && caption.isNotEmpty)
+        ? caption
+        : baseLabel;
 
     final tempId = 'temp_video_${DateTime.now().millisecondsSinceEpoch}';
 
@@ -5779,16 +7283,27 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
     // Asynchronously copy video ke temporary cache agar selalu tersedia
     getTemporaryDirectory().then((tempDir) {
       try {
-        final cachedFile = File('${tempDir.path}/video_cache_${pickedFile.name}');
+        final cachedFile = File(
+          '${tempDir.path}/video_cache_${pickedFile.name}',
+        );
         if (!cachedFile.existsSync()) {
           File(pickedFile.path).copySync(cachedFile.path);
-          VideoPlayerScreen.registerLocalVideo(cachedFile.path, cachedFile.path);
-          VideoPlayerScreen.registerLocalVideo(pickedFile.name, cachedFile.path);
+          VideoPlayerScreen.registerLocalVideo(
+            cachedFile.path,
+            cachedFile.path,
+          );
+          VideoPlayerScreen.registerLocalVideo(
+            pickedFile.name,
+            cachedFile.path,
+          );
         }
       } catch (e) {
         debugPrint('Video cache copy error: $e');
       }
     });
+
+    final targetReplyMsg = _repliedMessage;
+    final replyPayload = _buildReplyPayload(targetReplyMsg);
 
     final newMessage = Message(
       id: tempId,
@@ -5802,6 +7317,8 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
       imagePath: pickedFile.path,
       imageUrl: (isStaticSticker || isTgsSticker) ? pickedFile.path : null,
       ack: 1,
+      repliedMessage: targetReplyMsg,
+      replyId: replyPayload?.replyId ?? targetReplyMsg?.id,
     );
 
     // Simpan pesan & waktu sebelumnya untuk rollback jika kirim video gagal
@@ -5813,6 +7330,7 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
 
     setState(() {
       _messages.add(newMessage);
+      _repliedMessage = null;
     });
 
     _scrollToBottom();
@@ -5842,6 +7360,11 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
                 ? chat.ctRealId
                 : null),
       caption: (!isStickerFile && caption.isNotEmpty) ? caption : null,
+      replyId: replyPayload?.replyId,
+      replyMsg: replyPayload?.replyMsg,
+      replyFrom: replyPayload?.replyFrom,
+      replyType: replyPayload?.replyType,
+      replyFiles: replyPayload?.replyFiles,
     );
 
     if (mounted) {
@@ -5875,7 +7398,10 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
           VideoPlayerScreen.registerLocalVideo(serverUrl, pickedFile.path);
           final serverFileName = serverUrl.split('?').first.split('/').last;
           if (serverFileName.isNotEmpty) {
-            VideoPlayerScreen.registerLocalVideo(serverFileName, pickedFile.path);
+            VideoPlayerScreen.registerLocalVideo(
+              serverFileName,
+              pickedFile.path,
+            );
           }
         }
         final resolvedVideoUrl = (File(pickedFile.path).existsSync())
@@ -5895,8 +7421,8 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
 
         // Hanya simpan ke _localSentCache jika pesan belum dikonfirmasi dengan ID server asli
         if (updatedMsg.id.isEmpty || updatedMsg.id.startsWith('temp_')) {
-          _localSentCache.putIfAbsent(chat.id, () => []);
-          _localSentCache[chat.id]!.add(
+          _localSentCache.putIfAbsent(_localSentKey, () => []);
+          _localSentCache[_localSentKey]!.add(
             _CachedSentMessage(updatedMsg, DateTime.now()),
           );
           _savePersistentMessages();
@@ -5972,8 +7498,8 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
         mediaUrl = (m.videoUrl != null && m.videoUrl!.isNotEmpty)
             ? m.videoUrl!
             : ((m.imageUrl != null && m.imageUrl!.isNotEmpty)
-                ? m.imageUrl!
-                : (m.imagePath ?? ''));
+                  ? m.imageUrl!
+                  : (m.imagePath ?? ''));
       } else {
         if (m.imagePath != null &&
             m.imagePath!.isNotEmpty &&
@@ -6035,63 +7561,87 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
 
     final now = DateTime.now();
     final timeString = _formatFullTime(now);
+    final targetReplyMsg = _repliedMessage;
+    final replyPayload = _buildReplyPayload(targetReplyMsg);
 
+    final tempPickedImgId = 'temp_img_${now.millisecondsSinceEpoch}';
     final newMessage = Message(
+      id: tempPickedImgId,
       content: '📷 Photo',
       isMe: true,
       time: timeString,
+      rawTime: now.toUtc().toIso8601String(),
       status: MessageStatus.sent,
       messageType: MessageType.image,
       imagePath: compressedPath,
       ack: 1,
+      repliedMessage: targetReplyMsg,
+      replyId: replyPayload?.replyId ?? targetReplyMsg?.id,
     );
 
     final chatProvider = Provider.of<ChatProvider>(context, listen: false);
 
     setState(() {
       _messages.add(newMessage);
+      _repliedMessage = null;
     });
 
     _scrollToBottom();
-    chatProvider.updateLocalLastMessage(chat.id, '📷 Photo', isFromMe: true);
-
-    final messageIndex = _messages.indexOf(newMessage);
+    chatProvider.updateLocalLastMessage(
+      chat.id,
+      '📷 Photo',
+      lastMessageType: '3',
+      isFromMe: true,
+    );
 
     final response = await _chatService.sendImageMessage(
       chat.id,
       compressedPath,
-      accountId: chat.accountId,
-      channelId:
-          (chat.chId == '2' ||
-              chat.channelType.toLowerCase().contains('telegram') ||
-              chat.channelName.toLowerCase().contains('telegram'))
-          ? '2'
-          : chat.chId,
-      contactId: chat.contactId,
+      accountId: _getResolvedAccountId(chatProvider),
+      channelId: _isTelegramChat ? '2' : chat.chId,
+      contactId:
+          (chat.isGroup ||
+              (_isTelegramChat &&
+                  (chat.groupId.startsWith('-') ||
+                      chat.ctRealId.startsWith('-'))))
+          ? null
+          : chat.contactId,
       link: chat.link,
-      groupId: chat.groupId,
+      groupId: chat.groupId.isNotEmpty && chat.groupId != '0'
+          ? chat.groupId
+          : (_isTelegramChat && chat.ctRealId.startsWith('-')
+                ? chat.ctRealId
+                : null),
+      replyId: replyPayload?.replyId,
+      replyMsg: replyPayload?.replyMsg,
+      replyFrom: replyPayload?.replyFrom,
+      replyType: replyPayload?.replyType,
+      replyFiles: replyPayload?.replyFiles,
     );
 
-    if (mounted && messageIndex < _messages.length) {
-      if (!response.isError) {
-        _autoAssignAgentIfUnassigned();
-        setState(() {
-          _messages[messageIndex] = _messages[messageIndex].copyWith(
-            status: MessageStatus.delivered,
-            imageUrl: response.data,
-            ack: 2,
+    if (mounted) {
+      final messageIndex = _messages.indexWhere((m) => m.id == tempPickedImgId);
+      if (messageIndex != -1) {
+        if (!response.isError) {
+          _autoAssignAgentIfUnassigned();
+          setState(() {
+            _messages[messageIndex] = _messages[messageIndex].copyWith(
+              status: MessageStatus.delivered,
+              imageUrl: response.data,
+              ack: 2,
+            );
+          });
+        } else {
+          setState(() {
+            _messages[messageIndex] = _messages[messageIndex].copyWith(ack: 4);
+          });
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text('Failed to send image: ${response.error}'),
+              backgroundColor: Colors.redAccent,
+            ),
           );
-        });
-      } else {
-        setState(() {
-          _messages[messageIndex] = _messages[messageIndex].copyWith(ack: 4);
-        });
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text('Failed to send image: ${response.error}'),
-            backgroundColor: Colors.redAccent,
-          ),
-        );
+        }
       }
     }
   }
@@ -6126,10 +7676,12 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
     bool isAccountActive(String id) {
       if (accounts == null || accounts.isEmpty) return true;
       final acc = accounts.where((a) => a['Id']?.toString() == id).firstOrNull;
-      if (acc == null) return true;
+      if (acc == null) return false;
       final status = acc['Status']?.toString();
       final condition = acc['Condition']?.toString();
-      final note = (acc['NoteCondition']?.toString() ?? '').toLowerCase();
+      final note = (acc['NoteCondition'] ?? acc['note_condition'] ?? '')
+          .toString()
+          .toLowerCase();
       return (status == '1' || status == 'true') &&
           (condition == '1' || condition == 'true' || note.contains('connect'));
     }
@@ -6241,6 +7793,8 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
 
       final now = DateTime.now();
       final timeString = _formatFullTime(now);
+      final targetReplyMsg = _repliedMessage;
+      final replyPayload = _buildReplyPayload(targetReplyMsg);
 
       final newMessage = Message(
         content: '📄 ${file.name}',
@@ -6252,12 +7806,15 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
         documentName: file.name,
         documentUrl: file.path,
         ack: 1,
+        repliedMessage: targetReplyMsg,
+        replyId: replyPayload?.replyId ?? targetReplyMsg?.id,
       );
 
       final chatProvider = Provider.of<ChatProvider>(context, listen: false);
 
       setState(() {
         _messages.add(newMessage);
+        _repliedMessage = null;
       });
 
       _scrollToBottom();
@@ -6288,6 +7845,11 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
                   ? chat.ctRealId
                   : null),
         forceDocument: true,
+        replyId: replyPayload?.replyId,
+        replyMsg: replyPayload?.replyMsg,
+        replyFrom: replyPayload?.replyFrom,
+        replyType: replyPayload?.replyType,
+        replyFiles: replyPayload?.replyFiles,
       );
 
       if (!response.isError) {
@@ -6297,8 +7859,8 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
           documentUrl: response.data,
           ack: 2,
         );
-        _localSentCache.putIfAbsent(chat.id, () => []);
-        _localSentCache[chat.id]!.add(
+        _localSentCache.putIfAbsent(_localSentKey, () => []);
+        _localSentCache[_localSentKey]!.add(
           _CachedSentMessage(updatedMsg, DateTime.now()),
         );
         _savePersistentMessages();
@@ -6358,7 +7920,8 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
 
       final lat = pickedLocation.latitude;
       final lng = pickedLocation.longitude;
-      final mapsUrl = 'https://www.google.com/maps/search/?api=1&query=$lat,$lng';
+      final mapsUrl =
+          'https://www.google.com/maps/search/?api=1&query=$lat,$lng';
       final locationText = '📍 Lokasi saya\n$mapsUrl';
 
       final now = DateTime.now();
@@ -6402,7 +7965,10 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
                   ? chat.extId
                   : (chat.ctRealId.isNotEmpty && !chat.ctRealId.startsWith('-')
                         ? chat.ctRealId
-                        : (chat.sender.replaceAll(RegExp(r'[^0-9]'), '').length >= 9
+                        : (chat.sender
+                                      .replaceAll(RegExp(r'[^0-9]'), '')
+                                      .length >=
+                                  9
                               ? chat.sender
                               : null)));
 
@@ -6428,7 +7994,9 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
           debugPrint('ChatDetail: ✅ Lokasi berhasil terkirim via REST API!');
           chatProvider.recordRecentSentMessage(chat.id, locationText);
         } else {
-          debugPrint('ChatDetail: ⚠️ REST kirim lokasi gagal (${restResp.error}), mencoba fallback SignalR...');
+          debugPrint(
+            'ChatDetail: ⚠️ REST kirim lokasi gagal (${restResp.error}), mencoba fallback SignalR...',
+          );
           final signalRError = await chatProvider.sendMessageViaSignalR(
             chat: chat,
             type: "1",
@@ -6468,8 +8036,8 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
           status: MessageStatus.delivered,
           ack: 2,
         );
-        _localSentCache.putIfAbsent(chat.id, () => []);
-        _localSentCache[chat.id]!.add(
+        _localSentCache.putIfAbsent(_localSentKey, () => []);
+        _localSentCache[_localSentKey]!.add(
           _CachedSentMessage(updatedMsg, DateTime.now()),
         );
         _savePersistentMessages();
@@ -6569,6 +8137,8 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
 
     final now = DateTime.now();
     final timeString = _formatFullTime(now);
+    final targetReplyMsg = _repliedMessage;
+    final replyPayload = _buildReplyPayload(targetReplyMsg);
 
     final newMessage = Message(
       content: displayContent,
@@ -6579,10 +8149,13 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
       ack: 1,
       messageType: MessageType.image,
       imagePath: compressedPath,
+      repliedMessage: targetReplyMsg,
+      replyId: replyPayload?.replyId ?? targetReplyMsg?.id,
     );
 
     setState(() {
       _messages.add(newMessage);
+      _repliedMessage = null;
     });
 
     _scrollToBottom();
@@ -6610,6 +8183,11 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
                 ? chat.ctRealId
                 : null),
       caption: caption.isNotEmpty ? caption : null,
+      replyId: replyPayload?.replyId,
+      replyMsg: replyPayload?.replyMsg,
+      replyFrom: replyPayload?.replyFrom,
+      replyType: replyPayload?.replyType,
+      replyFiles: replyPayload?.replyFiles,
     );
 
     if (!response.isError) {
@@ -6619,8 +8197,8 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
         ack: 3,
         imageUrl: response.data,
       );
-      _localSentCache.putIfAbsent(chat.id, () => []);
-      _localSentCache[chat.id]!.add(
+      _localSentCache.putIfAbsent(_localSentKey, () => []);
+      _localSentCache[_localSentKey]!.add(
         _CachedSentMessage(updatedMsg, DateTime.now()),
       );
       _savePersistentMessages();
@@ -6647,9 +8225,7 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
       }
     } else if (mounted && messageIndex < _messages.length) {
       setState(() {
-        _messages[messageIndex] = newMessage.copyWith(
-          ack: 4,
-        );
+        _messages[messageIndex] = newMessage.copyWith(ack: 4);
       });
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
@@ -6767,6 +8343,8 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
     try {
       final now = DateTime.now();
       final timeString = _formatFullTime(now);
+      final targetReplyMsg = _repliedMessage;
+      final replyPayload = _buildReplyPayload(targetReplyMsg);
 
       // Add voice message to chat immediately (with 'sent' status = uploading)
       final voiceMessage = Message(
@@ -6780,11 +8358,14 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
         audioPath: path,
         audioDuration: duration,
         documentName: 'voice note.mp3',
+        repliedMessage: targetReplyMsg,
+        replyId: replyPayload?.replyId ?? targetReplyMsg?.id,
       );
       final chatProvider = Provider.of<ChatProvider>(context, listen: false);
 
       setState(() {
         _messages.add(voiceMessage);
+        _repliedMessage = null;
       });
       _scrollToBottom();
 
@@ -6796,8 +8377,6 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
         lastMessageType: '2',
         isFromMe: true,
       );
-
-      final messageIndex = _messages.indexOf(voiceMessage);
 
       final response = await _chatService.sendImageMessage(
         chat.id,
@@ -6818,6 +8397,11 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
             : (_isTelegramChat && chat.ctRealId.startsWith('-')
                   ? chat.ctRealId
                   : null),
+        replyId: replyPayload?.replyId,
+        replyMsg: replyPayload?.replyMsg,
+        replyFrom: replyPayload?.replyFrom,
+        replyType: replyPayload?.replyType,
+        replyFiles: replyPayload?.replyFiles,
       );
 
       if (!response.isError) {
@@ -6829,28 +8413,37 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
           status: MessageStatus.delivered,
           audioPath: localFileExists ? path : response.data,
         );
-        _localSentCache.putIfAbsent(chat.id, () => []);
-        _localSentCache[chat.id]!.add(
+        _localSentCache.putIfAbsent(_localSentKey, () => []);
+        _localSentCache[_localSentKey]!.add(
           _CachedSentMessage(updatedMsg, DateTime.now()),
         );
         _savePersistentMessages();
 
-        if (mounted && messageIndex < _messages.length) {
-          setState(() {
-            _messages[messageIndex] = updatedMsg;
-          });
+        if (mounted) {
+          final messageIndex = _messages.indexWhere(
+            (m) => m.id == voiceMessage.id,
+          );
+          if (messageIndex != -1) {
+            setState(() {
+              _messages[messageIndex] = updatedMsg;
+            });
 
-          Timer(const Duration(seconds: 2), () {
-            if (mounted && messageIndex < _messages.length) {
-              setState(() {
-                _messages[messageIndex] = _messages[messageIndex].copyWith(
-                  status: MessageStatus.read,
-                );
-              });
-            }
-          });
+            Timer(const Duration(seconds: 2), () {
+              if (!mounted) return;
+              final readIdx = _messages.indexWhere(
+                (m) => m.id == voiceMessage.id,
+              );
+              if (readIdx != -1) {
+                setState(() {
+                  _messages[readIdx] = _messages[readIdx].copyWith(
+                    status: MessageStatus.read,
+                  );
+                });
+              }
+            });
+          }
         }
-      } else if (mounted && messageIndex < _messages.length) {
+      } else if (mounted) {
         debugPrint(
           '❌ Voice Note GAGAL: isError=${response.isError}, error=${response.error}, statusCode=${response.statusCode}',
         );
@@ -7588,13 +9181,18 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
       MaterialPageRoute(builder: (context) => ContactInfoPage(chat: chat)),
     );
     if (mounted) {
-      final cp = _chatProvider ?? Provider.of<ChatProvider>(context, listen: false);
+      final cp =
+          _chatProvider ?? Provider.of<ChatProvider>(context, listen: false);
       final cachedAvatar = cp.getSavedAvatarUrl(chat);
       final savedName = cp.getSavedContactName(chat);
 
       chat = chat.copyWith(
-        avatarUrl: (cachedAvatar != null && cachedAvatar.isNotEmpty) ? cachedAvatar : chat.avatarUrl,
-        sender: (savedName != null && savedName.isNotEmpty) ? savedName : chat.sender,
+        avatarUrl: (cachedAvatar != null && cachedAvatar.isNotEmpty)
+            ? cachedAvatar
+            : chat.avatarUrl,
+        sender: (savedName != null && savedName.isNotEmpty)
+            ? savedName
+            : chat.sender,
       );
       setState(() {});
     }
@@ -7831,12 +9429,25 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
             // Avatar
             Consumer<ChatProvider>(
               builder: (context, chatProvider, _) {
+                final liveChat =
+                    chatProvider.chats.cast<ChatModel?>().firstWhere(
+                      (c) => c?.id == chat.id,
+                      orElse: () => chatProvider.allMasterChats
+                          .cast<ChatModel?>()
+                          .firstWhere(
+                            (c) => c?.id == chat.id,
+                            orElse: () => null,
+                          ),
+                    ) ??
+                    chat;
                 final displayAvatar =
-                    chatProvider.getSavedAvatarUrl(chat) ?? chat.avatarUrl;
+                    chatProvider.getSavedAvatarUrl(liveChat) ??
+                    liveChat.avatarUrl;
                 return GestureDetector(
                   onTap: () {
-                    final formatted =
-                        AuthenticatedAvatar.formatAvatarUrl(displayAvatar);
+                    final formatted = AuthenticatedAvatar.formatAvatarUrl(
+                      displayAvatar,
+                    );
                     final displayName =
                         chatProvider.getSavedContactName(chat) ?? chat.sender;
                     if (formatted.isNotEmpty) {
@@ -8214,8 +9825,8 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
                               selectedMsgs.contains(m) ||
                               attemptingIds.contains(m.id),
                         );
-                        if (_localSentCache[chat.id] != null) {
-                          _localSentCache[chat.id]!.removeWhere(
+                        if (_localSentCache[_localSentKey] != null) {
+                          _localSentCache[_localSentKey]!.removeWhere(
                             (c) =>
                                 selectedMsgs.contains(c.message) ||
                                 attemptingIds.contains(c.message.id),
@@ -8339,7 +9950,7 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
             borderRadius: BorderRadius.circular(16),
           ),
           title: Text(
-            'Mark as Resolved',
+            context.tr('mark_as_resolved'),
             style: TextStyle(
               fontWeight: FontWeight.bold,
               fontSize: 20,
@@ -8347,7 +9958,7 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
             ),
           ),
           content: Text(
-            'Are you sure you want to mark this conversation as resolved? You won\'t be able to send messages after this.',
+            context.tr('mark_resolved_confirm'),
             style: TextStyle(
               fontSize: 15,
               color: isDark ? Colors.white70 : Colors.black87,
@@ -8359,7 +9970,7 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
             TextButton(
               onPressed: () => Navigator.pop(dialogContext),
               child: Text(
-                'Cancel',
+                context.tr('cancel'),
                 style: TextStyle(
                   color: isDark
                       ? const Color(0xFF60A5FA)
@@ -8387,9 +9998,12 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
                   vertical: 10,
                 ),
               ),
-              child: const Text(
-                'Mark as Resolved',
-                style: TextStyle(fontWeight: FontWeight.w600, fontSize: 15),
+              child: Text(
+                context.tr('mark_as_resolved'),
+                style: const TextStyle(
+                  fontWeight: FontWeight.w600,
+                  fontSize: 15,
+                ),
               ),
             ),
           ],
@@ -8653,7 +10267,8 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
               ? _firstUnreadKey
               : (_messageItemKeys[effectiveId] ??= GlobalKey());
 
-          final isHighlighted = _highlightedMessageId != null &&
+          final isHighlighted =
+              _highlightedMessageId != null &&
               _matchesReplyId(message, _highlightedMessageId!);
 
           return RepaintBoundary(
@@ -9062,7 +10677,7 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
               ),
               ListTile(
                 leading: const Icon(Icons.reply, color: Colors.blue),
-                title: const Text('Balas'),
+                title: Text(context.tr('reply')),
                 onTap: () {
                   Navigator.pop(ctx);
                   setState(() => _repliedMessage = message);
@@ -9073,7 +10688,11 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
                   starred ? Icons.star : Icons.star_border,
                   color: Colors.amber,
                 ),
-                title: Text(starred ? 'Unstar' : 'Star'),
+                title: Text(
+                  starred
+                      ? context.tr('unstar_message')
+                      : context.tr('star_message'),
+                ),
                 onTap: () {
                   Navigator.pop(ctx);
                   chatProvider.toggleStar(
@@ -9094,14 +10713,14 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
               ),
               ListTile(
                 leading: const Icon(Icons.copy, color: Colors.teal),
-                title: const Text('Salin'),
+                title: Text(context.tr('copy')),
                 onTap: () {
                   Navigator.pop(ctx);
                   Clipboard.setData(ClipboardData(text: message.content));
                   ScaffoldMessenger.of(context).showSnackBar(
-                    const SnackBar(
-                      content: Text('Pesan disalin'),
-                      duration: Duration(seconds: 1),
+                    SnackBar(
+                      content: Text(context.tr('copied')),
+                      duration: const Duration(seconds: 1),
                     ),
                   );
                 },
@@ -9111,7 +10730,7 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
                   flipX: true,
                   child: const Icon(Icons.reply, color: Colors.deepPurple),
                 ),
-                title: const Text('Teruskan'),
+                title: Text(context.tr('forward')),
                 onTap: () {
                   Navigator.pop(ctx);
                   _showForwardDialog(message);
@@ -9120,7 +10739,7 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
               if (message.isMe && message.messageType == MessageType.text)
                 ListTile(
                   leading: const Icon(Icons.edit, color: Colors.orange),
-                  title: const Text('Edit Pesan'),
+                  title: Text(context.tr('edit_message')),
                   onTap: () {
                     Navigator.pop(ctx);
                     _startEditingMessage(message);
@@ -9160,9 +10779,9 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
 
     final newText = _messageController.text.trim();
     if (newText.isEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Pesan tidak boleh kosong')),
-      );
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text('Pesan tidak boleh kosong')));
       return;
     }
 
@@ -9172,12 +10791,17 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
     }
 
     // 1. Validasi: Pesan hanya bisa diedit jika memiliki ID pesan asli yang valid
-    final bool hasValidId = (message.id.isNotEmpty && !message.id.startsWith('temp_')) ||
-        (message.idAlias != null && message.idAlias!.isNotEmpty && !message.idAlias!.startsWith('temp_'));
+    final bool hasValidId =
+        (message.id.isNotEmpty && !message.id.startsWith('temp_')) ||
+        (message.idAlias != null &&
+            message.idAlias!.isNotEmpty &&
+            !message.idAlias!.startsWith('temp_'));
     if (!hasValidId) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
-          content: Text('Pesan belum tersinkronisasi dengan server, tidak dapat diedit saat ini.'),
+          content: Text(
+            'Pesan belum tersinkronisasi dengan server, tidak dapat diedit saat ini.',
+          ),
         ),
       );
       return;
@@ -9189,63 +10813,24 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
     });
 
     final oldContent = message.content;
-    final oldEdited = message.isEdited;
-
-    int idx = _messages.indexOf(message);
-    if (idx == -1) {
-      idx = _findExistingMessageIndex(
-        id: message.id,
-        idAlias: message.idAlias,
-        editTargetId: message.editTargetId,
-      );
-    }
-
-    // Catat teks edit terbaru untuk mencegah echo SignalR menjadi bubble baru
-    final normEditKey = newText.toLowerCase().replaceAll(RegExp(r'\s+'), '');
-    if (normEditKey.isNotEmpty) {
-      _recentlyEditedTexts[normEditKey] = DateTime.now();
-    }
-
-    // 1. Optimistic Update Realtime: Ganti isi pesan di layar seketika dengan status isEdited
-    if (idx != -1 && mounted) {
-      setState(() {
-        _messages[idx] = _messages[idx].copyWith(
-          content: newText,
-          isEdited: true,
-        );
-      });
-      _invalidateDisplayMessagesCache();
-      _savePersistentMessages();
-      _syncLastMessageToProvider();
-    }
 
     // Resolve ID pesan valid (prioritaskan ID database numerik, jika tidak ada gunakan idAlias)
-    final effectiveId = (message.id.isNotEmpty && !message.id.startsWith('temp_'))
+    final effectiveId =
+        (message.id.isNotEmpty && !message.id.startsWith('temp_'))
         ? message.id
         : (message.idAlias != null && message.idAlias!.isNotEmpty
-            ? message.idAlias!
-            : message.id);
+              ? message.idAlias!
+              : message.id);
 
-    // 2. Broadcast via SignalR real-time event (cukup 1x dengan effectiveId + idAlias)
-    String? signalREditErr = 'SignalR not connected';
-    if (SignalRService().isConnected) {
-      signalREditErr = await SignalRService().invokeEditMsg(
-        idRoom: chat.id,
-        idMsg: effectiveId,
-        newContent: newText,
-        idAlias: message.idAlias,
-      );
-    }
-
-    // 3. Update via Backend API (mekanisme UPDATE terhadap record pesan yang sudah ada, BUKAN insert/send)
+    // 1. Update via Backend API (InteractiveType: 99, UPDATE terhadap record pesan asli)
+    bool editSucceeded = false;
     try {
-      final res = await _chatService.updateMessage(
+      var finalRes = await _chatService.updateMessage(
         effectiveId,
         newText,
         roomId: chat.id,
         idAlias: message.idAlias,
       );
-      var finalRes = res;
       if (finalRes.isError &&
           message.idAlias != null &&
           message.idAlias!.isNotEmpty &&
@@ -9258,20 +10843,10 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
         );
       }
 
-      if (finalRes.isError && signalREditErr != null) {
-        debugPrint('ChatDetail: ⚠️ updateMessage API & SignalR edit failed: ${finalRes.error} | $signalREditErr');
-        // Rollback optimistic update hanya jika server API dan SignalR sama-sama gagal
-        if (idx != -1 && mounted) {
-          setState(() {
-            _messages[idx] = _messages[idx].copyWith(
-              content: oldContent,
-              isEdited: oldEdited,
-            );
-          });
-          _invalidateDisplayMessagesCache();
-          _savePersistentMessages();
-          _syncLastMessageToProvider();
-        }
+      if (finalRes.isError) {
+        debugPrint(
+          'ChatDetail: ⚠️ updateMessage API failed: ${finalRes.error}',
+        );
         if (mounted) {
           ScaffoldMessenger.of(context).showSnackBar(
             SnackBar(
@@ -9284,21 +10859,65 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
           );
         }
       } else {
-        // SUKSES: Konfirmasi pembaharuan cache lokal
-        if (_localSentCache.containsKey(chat.id)) {
-          final cacheList = _localSentCache[chat.id]!;
+        editSucceeded = true;
+
+        // Catat teks edit terbaru untuk mencegah echo SignalR menjadi bubble baru
+        final normEditKey = newText.toLowerCase().replaceAll(RegExp(r'\s+'), '');
+        if (normEditKey.isNotEmpty) {
+          _recentlyEditedTexts[normEditKey] = DateTime.now();
+        }
+
+        // Re-resolve index setelah await agar aman dari perubahan list selama request
+        int idx = _messages.indexOf(message);
+        if (idx == -1) {
+          idx = _findExistingMessageIndex(
+            id: effectiveId,
+            idAlias: message.idAlias,
+            editTargetId: message.editTargetId,
+          );
+        }
+
+        if (idx != -1 && mounted) {
+          setState(() {
+            _messages[idx] = _messages[idx].copyWith(
+              content: newText,
+              isEdited: true,
+            );
+          });
+          _invalidateDisplayMessagesCache();
+          _markMessageAsEditedPersisted(_messages[idx]);
+          _syncLastMessageToProvider();
+        }
+
+        if (_localSentCache.containsKey(_localSentKey)) {
+          final cacheList = _localSentCache[_localSentKey]!;
           for (int i = 0; i < cacheList.length; i++) {
-            if (cacheList[i].message.id == message.id ||
-                cacheList[i].message.content.trim() == message.content.trim() ||
-                cacheList[i].message.content.trim() == oldContent.trim()) {
+            final cached = cacheList[i].message;
+            if ((message.id.isNotEmpty && cached.id == message.id) ||
+                (message.idAlias != null &&
+                    message.idAlias!.isNotEmpty &&
+                    cached.idAlias == message.idAlias) ||
+                cached.content.trim() == oldContent.trim()) {
               cacheList[i] = _CachedSentMessage(
-                cacheList[i].message.copyWith(content: newText, isEdited: true),
+                cached.copyWith(content: newText, isEdited: true),
                 cacheList[i].addedAt,
               );
             }
           }
         }
         _savePersistentMessages();
+
+        // Broadcast via SignalR real-time event setelah backend mengonfirmasi sukses
+        if (SignalRService().isConnected) {
+          unawaited(
+            SignalRService().invokeEditMsg(
+              idRoom: chat.id,
+              idMsg: effectiveId,
+              newContent: newText,
+              idAlias: message.idAlias,
+            ),
+          );
+        }
       }
     } catch (e) {
       debugPrint('ChatDetail: ❌ Error calling updateMessage API: $e');
@@ -9314,13 +10933,15 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
       if (mounted) {
         setState(() {
           _isSending = false;
-          _editingMessage = null;
-          _messageController.clear();
+          if (editSucceeded) {
+            _editingMessage = null;
+            _messageController.clear();
+          }
         });
       }
     }
   }
-  
+
   Widget _buildEditPreview(bool isDark) {
     if (_editingMessage == null) return const SizedBox.shrink();
 
@@ -9345,13 +10966,28 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  const Text(
-                    'Edit Pesan',
-                    style: TextStyle(
-                      fontWeight: FontWeight.bold,
-                      color: Colors.orange,
-                      fontSize: 12,
-                    ),
+                  Row(
+                    children: [
+                      Text(
+                        _isSending ? 'Menyimpan perubahan...' : 'Edit Pesan',
+                        style: const TextStyle(
+                          fontWeight: FontWeight.bold,
+                          color: Colors.orange,
+                          fontSize: 12,
+                        ),
+                      ),
+                      if (_isSending) ...[
+                        const SizedBox(width: 8),
+                        const SizedBox(
+                          width: 12,
+                          height: 12,
+                          child: CircularProgressIndicator(
+                            strokeWidth: 2,
+                            color: Colors.orange,
+                          ),
+                        ),
+                      ],
+                    ],
                   ),
                   const SizedBox(height: 2),
                   Text(
@@ -9369,7 +11005,7 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
             IconButton(
               icon: const Icon(Icons.close, size: 20),
               color: isDark ? Colors.white70 : Colors.black54,
-              onPressed: _cancelEditingMessage,
+              onPressed: _isSending ? null : _cancelEditingMessage,
             ),
           ],
         ),
@@ -9390,330 +11026,62 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
 
     showDialog(
       context: context,
-      builder: (ctx) => AlertDialog(
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-        title: const Text('Teruskan ke...'),
-        contentPadding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
-        actionsPadding: const EdgeInsets.only(right: 16, bottom: 8, top: 4),
-        content: ConstrainedBox(
-          constraints: BoxConstraints(
-            maxHeight: MediaQuery.of(context).size.height * 0.55,
-          ),
-          child: SizedBox(
-            width: double.maxFinite,
-            child: allChats.isEmpty
-                ? const Padding(
-                    padding: EdgeInsets.symmetric(vertical: 24),
-                    child: Center(child: Text('Tidak ada chat')),
-                  )
-                : ListView.builder(
-                    shrinkWrap: true,
-                    itemCount: allChats.length,
-                    itemBuilder: (builderCtx, index) {
-                      final target = allChats[index];
-                      if (target.id == chat.id) return const SizedBox.shrink();
-                      final displayName =
-                          chatProvider.getSavedContactName(target) ??
-                          target.sender;
-                      return Material(
-                        color: Colors.transparent,
-                        child: ListTile(
-                          contentPadding: const EdgeInsets.symmetric(
-                            horizontal: 8,
-                            vertical: 2,
-                          ),
-                          leading: AuthenticatedAvatar(
-                            imageUrl:
-                                chatProvider.getSavedAvatarUrl(target) ??
-                                target.avatarUrl,
-                            size: 40,
-                            isGroup: target.isGroupChat,
-                          ),
-                          title: Text(
-                            displayName,
-                            style: const TextStyle(
-                              fontWeight: FontWeight.w500,
-                              fontSize: 15,
-                            ),
-                          ),
-                          onTap: () async {
-                          Navigator.pop(ctx);
-                          if (mounted) {
-                            ScaffoldMessenger.of(context).showSnackBar(
-                              SnackBar(
-                                content: Text(
-                                  'Meneruskan pesan ke ${target.sender}...',
+      builder: (ctx) => ForwardTargetDialog(
+        chats: allChats,
+        currentChatId: chat.id,
+        chatProvider: chatProvider,
+        onTargetSelected: (target) async {
+                            Navigator.pop(ctx);
+                            if (mounted) {
+                              ScaffoldMessenger.of(context).showSnackBar(
+                                SnackBar(
+                                  content: Text(
+                                    'Meneruskan pesan ke ${target.sender}...',
+                                  ),
                                 ),
-                              ),
-                            );
-                          }
-
-                          bool forwardSuccess = false;
-                          String? errorMessage;
-                          final isGrp = target.isGroup ||
-                              (target.groupId.isNotEmpty &&
-                                  target.groupId != '0');
-
-                          if (message.messageType == MessageType.image) {
-                            String? url =
-                                message.imageUrl ?? message.imagePath;
-                            String filename = (url != null && url.isNotEmpty)
-                                ? url.split('?').first.split('/').last
-                                : 'photo_${DateTime.now().millisecondsSinceEpoch}.jpg';
-                            if (filename.isEmpty) {
-                              filename =
-                                  'photo_${DateTime.now().millisecondsSinceEpoch}.jpg';
-                            }
-
-                            String? localPath;
-                            if (url != null && url.isNotEmpty) {
-                              localPath =
-                                  await ShareService.getLocalFilePath(url);
-                            }
-
-                            if (localPath != null &&
-                                await File(localPath).exists()) {
-                              final imgResp =
-                                  await _chatService.sendImageMessage(
-                                target.id.isNotEmpty && target.id != '0'
-                                    ? target.id
-                                    : target.contactId,
-                                localPath,
-                                accountId: target.accountId.isNotEmpty
-                                    ? target.accountId
-                                    : _getResolvedAccountId(chatProvider),
-                                channelId:
-                                    target.chId.isNotEmpty ? target.chId : '1',
-                                contactId: isGrp
-                                    ? null
-                                    : (target.contactId.isNotEmpty
-                                        ? target.contactId
-                                        : target.link),
-                                link: target.link,
-                                groupId: isGrp ? target.groupId : null,
-                                customFileName: filename,
                               );
-                              if (!imgResp.isError) {
-                                forwardSuccess = true;
-                              } else {
-                                errorMessage = imgResp.error;
-                              }
                             }
 
-                            if (!forwardSuccess) {
-                              String serverFilename =
-                                  (url != null && url.isNotEmpty)
-                                      ? url
-                                      : filename;
-                              if (!serverFilename.startsWith('temporary/') &&
-                                  !serverFilename.startsWith('http') &&
-                                  !serverFilename.startsWith('upload/')) {
-                                serverFilename = 'temporary/$serverFilename';
-                              }
-                              final fileJsonObj = <String, dynamic>{
-                                "OriginalName": filename,
-                                "Filename": serverFilename,
-                                "MimeType": "image/jpeg",
-                                "mimetype": "image/jpeg",
-                                "IsImage": true,
-                              };
-                              final attachmentStr = jsonEncode([fileJsonObj]);
-
-                              final signalRError = await chatProvider
-                                  .sendMessageViaSignalR(
-                                chat: target,
-                                type: "3",
-                                msg: (message.content.isNotEmpty &&
-                                        message.content != '📷 Photo')
-                                    ? message.content
-                                    : '',
-                                fileJson: attachmentStr,
-                              );
-
-                              if (signalRError == null) {
-                                forwardSuccess = true;
-                              } else {
-                                try {
-                                  final sendResp =
-                                      await _chatService.sendMessage(
-                                    MessageRequest(
-                                      receiver: target.id.isNotEmpty &&
-                                              target.id != '0'
-                                          ? target.id
-                                          : target.contactId,
-                                      content: (message.content.isNotEmpty &&
-                                              message.content != '📷 Photo')
-                                          ? message.content
-                                          : '',
-                                      accountId:
-                                          _getResolvedAccountId(chatProvider),
-                                      contactId: isGrp
-                                          ? null
-                                          : (target.contactId.isNotEmpty
-                                              ? target.contactId
-                                              : target.link),
-                                      extId: isGrp
-                                          ? null
-                                          : (target.extId.isNotEmpty
-                                              ? target.extId
-                                              : target.ctRealId),
-                                      channelId: target.chId,
-                                      groupId: isGrp ? target.groupId : null,
-                                      bodyType: 3,
-                                      attachment: attachmentStr,
-                                    ),
-                                  );
-                                  if (!sendResp.isError) {
-                                    forwardSuccess = true;
-                                  } else {
-                                    errorMessage = sendResp.error ?? signalRError;
-                                  }
-                                } catch (_) {
-                                  errorMessage = signalRError;
-                                }
-                              }
-                            }
-                          } else {
-                            int requestBodyType = 1;
-                            String? attachmentStr;
-                            if (message.messageType != MessageType.text) {
-                              if (message.messageType == MessageType.voice)
-                                requestBodyType = 2;
-                              else if (message.messageType == MessageType.video)
-                                requestBodyType = 4;
-                              else if (message.messageType ==
-                                  MessageType.document)
-                                requestBodyType = 5;
-
-                              String? url =
-                                  message.documentUrl ??
-                                  message.videoUrl ??
-                                  message.audioPath;
-                              if (url != null) {
-                                String filename = url.split('/').last;
-                                String originalName =
-                                    message.documentName ?? filename;
-                                final fileJsonObj = <String, dynamic>{
-                                  "Filename": filename,
-                                  "OriginalName": originalName,
-                                };
-                                if (message.messageType == MessageType.voice) {
-                                  fileJsonObj["Ptt"] = true;
-                                }
-                                attachmentStr = jsonEncode([fileJsonObj]);
-                              }
-                            }
-
-                            final String finalContent = message.content;
-
-                            final signalRError = await chatProvider
-                                .sendMessageViaSignalR(
-                              chat: target,
-                              type: requestBodyType.toString(),
-                              msg: finalContent,
-                              fileJson: attachmentStr,
-                            );
-
-                            if (signalRError == null) {
-                              forwardSuccess = true;
-                            } else {
-                              try {
-                                final sendResp = await _chatService.sendMessage(
-                                  MessageRequest(
-                                    receiver: target.id.isNotEmpty &&
-                                            target.id != '0'
-                                        ? target.id
-                                        : target.contactId,
-                                    content: finalContent,
-                                    accountId:
-                                        _getResolvedAccountId(chatProvider),
-                                    contactId: isGrp
-                                        ? null
-                                        : (target.contactId.isNotEmpty
-                                            ? target.contactId
-                                            : target.link),
-                                    extId: isGrp
-                                        ? null
-                                        : (target.extId.isNotEmpty
-                                            ? target.extId
-                                            : target.ctRealId),
-                                    channelId: target.chId,
-                                    groupId: isGrp ? target.groupId : null,
-                                    bodyType: requestBodyType,
-                                    attachment: attachmentStr,
+                            final result =
+                                await ForwardMessageHelper.forwardSingleMessage(
+                                  message: message,
+                                  target: target,
+                                  chatProvider: chatProvider,
+                                  chatService: _chatService,
+                                  fallbackAccountId: _getResolvedAccountId(
+                                    chatProvider,
                                   ),
                                 );
-                                if (!sendResp.isError) {
-                                  forwardSuccess = true;
-                                } else {
-                                  errorMessage = sendResp.error ?? signalRError;
-                                }
-                              } catch (_) {
-                                errorMessage = signalRError;
-                              }
-                            }
-                          }
+                            final forwardSuccess = result.success;
+                            final errorMessage = result.errorMessage;
 
-                          if (forwardSuccess) {
-                            String displayContent = message.content;
-                            int displayType = 1;
-                            if (message.messageType == MessageType.image) {
-                              displayContent = '📷 Photo';
-                              displayType = 3;
-                            } else if (message.messageType ==
-                                MessageType.video) {
-                              displayContent = '🎥 Video';
-                              displayType = 4;
-                            } else if (message.messageType ==
-                                MessageType.voice) {
-                              displayContent = '🎤 Pesan Suara';
-                              displayType = 2;
-                            } else if (message.messageType ==
-                                MessageType.document) {
-                              displayContent =
-                                  '📄 ${message.documentName ?? 'Dokumen'}';
-                              displayType = 5;
+                            if (forwardSuccess) {
+                              ForwardMessageHelper.syncForwardedLastMessage(
+                                chatProvider,
+                                target,
+                                message,
+                              );
+                              chatProvider.recordRecentSentMessage(
+                                target.id,
+                                message.content,
+                              );
                             }
 
-                            chatProvider.updateLocalLastMessage(
-                              target.id,
-                              displayContent,
-                              lastMessageType: displayType.toString(),
-                              isFromMe: true,
-                              updateTimeAndPosition: true,
-                            );
-                            chatProvider.recordRecentSentMessage(
-                              target.id,
-                              displayContent,
-                            );
-                          }
-
-                          if (mounted) {
-                            ScaffoldMessenger.of(context).showSnackBar(
-                              SnackBar(
-                                content: Text(
-                                  forwardSuccess
-                                      ? 'Pesan berhasil diteruskan ke ${target.sender}'
-                                      : 'Gagal meneruskan pesan: ${errorMessage ?? "Terjadi kesalahan"}',
+                            if (mounted) {
+                              ScaffoldMessenger.of(context).showSnackBar(
+                                SnackBar(
+                                  content: Text(
+                                    forwardSuccess
+                                        ? 'Pesan berhasil diteruskan ke ${target.sender}'
+                                        : 'Gagal meneruskan pesan: ${errorMessage ?? "Terjadi kesalahan"}',
+                                  ),
+                                  backgroundColor: forwardSuccess
+                                      ? null
+                                      : Colors.redAccent,
                                 ),
-                                backgroundColor:
-                                    forwardSuccess ? null : Colors.redAccent,
-                              ),
-                            );
-                          }
-                        },
-                      ),
-                    );
-                  },
-                ),
-            ),
-          ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('Batal'),
-          ),
-        ],
+                              );
+                            }
+        },
       ),
     );
   }
@@ -9746,8 +11114,8 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
     if (imageMsg != null) {
       final String imageSource =
           (imageMsg.imageUrl != null && imageMsg.imageUrl!.isNotEmpty)
-              ? imageMsg.imageUrl!
-              : (imageMsg.imagePath ?? '');
+          ? imageMsg.imageUrl!
+          : (imageMsg.imagePath ?? '');
 
       if (imageSource.isNotEmpty) {
         await ShareService.shareImage(
@@ -9755,8 +11123,8 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
           imageSource: imageSource,
           caption:
               (imageMsg.content.isNotEmpty && imageMsg.content != '📷 Photo')
-                  ? imageMsg.content
-                  : null,
+              ? imageMsg.content
+              : null,
         );
         return;
       }
@@ -9787,333 +11155,67 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
 
     showDialog(
       context: context,
-      builder: (ctx) => AlertDialog(
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-        title: const Text('Teruskan ke...'),
-        contentPadding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
-        actionsPadding: const EdgeInsets.only(right: 16, bottom: 8, top: 4),
-        content: ConstrainedBox(
-          constraints: BoxConstraints(
-            maxHeight: MediaQuery.of(context).size.height * 0.55,
-          ),
-          child: SizedBox(
-            width: double.maxFinite,
-            child: allChats.isEmpty
-                ? const Padding(
-                    padding: EdgeInsets.symmetric(vertical: 24),
-                    child: Center(child: Text('Tidak ada chat')),
-                  )
-                : ListView.builder(
-                    shrinkWrap: true,
-                    itemCount: allChats.length,
-                    itemBuilder: (builderCtx, index) {
-                      final target = allChats[index];
-                      if (target.id == chat.id) return const SizedBox.shrink();
-                      final displayName =
-                          chatProvider.getSavedContactName(target) ??
-                          target.sender;
-                      return Material(
-                        color: Colors.transparent,
-                        child: ListTile(
-                          contentPadding: const EdgeInsets.symmetric(
-                            horizontal: 8,
-                            vertical: 2,
-                          ),
-                          leading: AuthenticatedAvatar(
-                            imageUrl:
-                                chatProvider.getSavedAvatarUrl(target) ??
-                                target.avatarUrl,
-                            size: 40,
-                            isGroup: target.isGroupChat,
-                          ),
-                          title: Text(
-                            displayName,
-                            style: const TextStyle(
-                              fontWeight: FontWeight.w500,
-                              fontSize: 15,
-                            ),
-                          ),
-                          onTap: () async {
-                          Navigator.pop(ctx);
-                          if (mounted) {
-                            ScaffoldMessenger.of(context).showSnackBar(
-                              SnackBar(
-                                content: Text(
-                                  'Meneruskan ${selectedMessages.length} pesan ke ${target.sender}...',
+      builder: (ctx) => ForwardTargetDialog(
+        chats: allChats,
+        currentChatId: chat.id,
+        chatProvider: chatProvider,
+        onTargetSelected: (target) async {
+                            Navigator.pop(ctx);
+                            if (mounted) {
+                              ScaffoldMessenger.of(context).showSnackBar(
+                                SnackBar(
+                                  content: Text(
+                                    'Meneruskan ${selectedMessages.length} pesan ke ${target.sender}...',
+                                  ),
                                 ),
-                              ),
-                            );
-                          }
-
-                          bool hasError = false;
-                          for (final msg in selectedMessages) {
-                            bool msgSuccess = false;
-                            final isGrp = target.isGroup ||
-                                (target.groupId.isNotEmpty &&
-                                    target.groupId != '0');
-
-                            if (msg.messageType == MessageType.image) {
-                              String? url = msg.imageUrl ?? msg.imagePath;
-                              String filename = (url != null && url.isNotEmpty)
-                                  ? url.split('?').first.split('/').last
-                                  : 'photo_${DateTime.now().millisecondsSinceEpoch}.jpg';
-                              if (filename.isEmpty) {
-                                filename =
-                                    'photo_${DateTime.now().millisecondsSinceEpoch}.jpg';
-                              }
-
-                              String? localPath;
-                              if (url != null && url.isNotEmpty) {
-                                localPath =
-                                    await ShareService.getLocalFilePath(url);
-                              }
-
-                              if (localPath != null &&
-                                  await File(localPath).exists()) {
-                                final imgResp =
-                                    await _chatService.sendImageMessage(
-                                  target.id.isNotEmpty && target.id != '0'
-                                      ? target.id
-                                      : target.contactId,
-                                  localPath,
-                                  accountId: target.accountId.isNotEmpty
-                                      ? target.accountId
-                                      : _getResolvedAccountId(chatProvider),
-                                  channelId: target.chId.isNotEmpty
-                                      ? target.chId
-                                      : '1',
-                                  contactId: isGrp
-                                      ? null
-                                      : (target.contactId.isNotEmpty
-                                          ? target.contactId
-                                          : target.link),
-                                  link: target.link,
-                                  groupId: isGrp ? target.groupId : null,
-                                  customFileName: filename,
-                                );
-                                if (!imgResp.isError) {
-                                  msgSuccess = true;
-                                }
-                              }
-
-                              if (!msgSuccess) {
-                                String serverFilename =
-                                    (url != null && url.isNotEmpty)
-                                        ? url
-                                        : filename;
-                                if (!serverFilename.startsWith('temporary/') &&
-                                    !serverFilename.startsWith('http') &&
-                                    !serverFilename.startsWith('upload/')) {
-                                  serverFilename = 'temporary/$serverFilename';
-                                }
-                                final fileJsonObj = <String, dynamic>{
-                                  "OriginalName": filename,
-                                  "Filename": serverFilename,
-                                  "MimeType": "image/jpeg",
-                                  "mimetype": "image/jpeg",
-                                  "IsImage": true,
-                                };
-                                final attachmentStr = jsonEncode([fileJsonObj]);
-
-                                final signalRError = await chatProvider
-                                    .sendMessageViaSignalR(
-                                  chat: target,
-                                  type: "3",
-                                  msg: (msg.content.isNotEmpty &&
-                                          msg.content != '📷 Photo')
-                                      ? msg.content
-                                      : '',
-                                  fileJson: attachmentStr,
-                                );
-
-                                if (signalRError == null) {
-                                  msgSuccess = true;
-                                } else {
-                                  try {
-                                    final sendResp =
-                                        await _chatService.sendMessage(
-                                      MessageRequest(
-                                        receiver: target.id.isNotEmpty &&
-                                                target.id != '0'
-                                            ? target.id
-                                            : target.contactId,
-                                        content: (msg.content.isNotEmpty &&
-                                                msg.content != '📷 Photo')
-                                            ? msg.content
-                                            : '',
-                                        accountId:
-                                            _getResolvedAccountId(chatProvider),
-                                        contactId: isGrp
-                                            ? null
-                                            : (target.contactId.isNotEmpty
-                                                ? target.contactId
-                                                : target.link),
-                                        extId: isGrp
-                                            ? null
-                                            : (target.extId.isNotEmpty
-                                                ? target.extId
-                                                : target.ctRealId),
-                                        channelId: target.chId,
-                                        groupId: isGrp ? target.groupId : null,
-                                        bodyType: 3,
-                                        attachment: attachmentStr,
-                                      ),
-                                    );
-                                    if (!sendResp.isError) msgSuccess = true;
-                                  } catch (_) {}
-                                }
-                              }
-                            } else {
-                              int requestBodyType = 1;
-                              String? attachmentStr;
-                              if (msg.messageType != MessageType.text) {
-                                if (msg.messageType == MessageType.voice)
-                                  requestBodyType = 2;
-                                else if (msg.messageType == MessageType.video)
-                                  requestBodyType = 4;
-                                else if (msg.messageType ==
-                                    MessageType.document)
-                                  requestBodyType = 5;
-
-                                String? url =
-                                    msg.documentUrl ??
-                                    msg.videoUrl ??
-                                    msg.audioPath;
-                                if (url != null) {
-                                  String filename = url.split('/').last;
-                                  String originalName =
-                                      msg.documentName ?? filename;
-                                  final fileJsonObj = <String, dynamic>{
-                                    "Filename": filename,
-                                    "OriginalName": originalName,
-                                  };
-                                  if (msg.messageType == MessageType.voice) {
-                                    fileJsonObj["Ptt"] = true;
-                                  }
-                                  attachmentStr = jsonEncode([fileJsonObj]);
-                                }
-                              }
-
-                              final String finalContent = msg.content;
-
-                              final signalRError = await chatProvider
-                                  .sendMessageViaSignalR(
-                                chat: target,
-                                type: requestBodyType.toString(),
-                                msg: finalContent,
-                                fileJson: attachmentStr,
                               );
+                            }
 
-                              if (signalRError == null) {
-                                msgSuccess = true;
-                              } else {
-                                try {
-                                  final sendResp =
-                                      await _chatService.sendMessage(
-                                    MessageRequest(
-                                      receiver: target.id.isNotEmpty &&
-                                              target.id != '0'
-                                          ? target.id
-                                          : target.contactId,
-                                      content: finalContent,
-                                      accountId:
-                                          _getResolvedAccountId(chatProvider),
-                                      contactId: isGrp
-                                          ? null
-                                          : (target.contactId.isNotEmpty
-                                              ? target.contactId
-                                              : target.link),
-                                      extId: isGrp
-                                          ? null
-                                          : (target.extId.isNotEmpty
-                                              ? target.extId
-                                              : target.ctRealId),
-                                      channelId: target.chId,
-                                      groupId: isGrp ? target.groupId : null,
-                                      bodyType: requestBodyType,
-                                      attachment: attachmentStr,
-                                    ),
+                            bool hasError = false;
+                            final fallbackAccId = _getResolvedAccountId(
+                              chatProvider,
+                            );
+                            Message? lastForwardedMsg;
+                            for (final msg in selectedMessages) {
+                              final res =
+                                  await ForwardMessageHelper.forwardSingleMessage(
+                                    message: msg,
+                                    target: target,
+                                    chatProvider: chatProvider,
+                                    chatService: _chatService,
+                                    fallbackAccountId: fallbackAccId,
                                   );
-                                  if (!sendResp.isError) msgSuccess = true;
-                                } catch (_) {}
+                              if (res.success) {
+                                lastForwardedMsg = msg;
+                              } else {
+                                hasError = true;
                               }
                             }
 
-                            if (!msgSuccess) hasError = true;
-                          }
-
-                          if (!hasError && selectedMessages.isNotEmpty) {
-                            final lastMsg = selectedMessages.last;
-                            int lastType = 1;
-                            if (lastMsg.messageType == MessageType.voice) {
-                              lastType = 2;
-                            } else if (lastMsg.messageType ==
-                                MessageType.image) {
-                              lastType = 3;
-                            } else if (lastMsg.messageType ==
-                                MessageType.video) {
-                              lastType = 4;
-                            } else if (lastMsg.messageType ==
-                                MessageType.document) {
-                              lastType = 5;
+                            if (lastForwardedMsg != null) {
+                              ForwardMessageHelper.syncForwardedLastMessage(
+                                chatProvider,
+                                target,
+                                lastForwardedMsg,
+                              );
                             }
 
-                            String displayContent =
-                                (lastMsg.messageType != MessageType.text &&
-                                    lastMsg.content == '📷 Photo')
-                                ? ''
-                                : lastMsg.content;
-                            if (lastMsg.messageType == MessageType.image) {
-                              displayContent = '📷 Photo';
-                            } else if (lastMsg.messageType ==
-                                MessageType.video) {
-                              displayContent = '🎥 Video';
-                            } else if (lastMsg.messageType ==
-                                MessageType.voice) {
-                              displayContent = '🎤 Pesan Suara';
-                            } else if (lastMsg.messageType ==
-                                MessageType.document) {
-                              displayContent =
-                                  '📄 ${lastMsg.documentName ?? 'Dokumen'}';
-                            }
-
-                            chatProvider.updateLocalLastMessage(
-                              target.id,
-                              displayContent,
-                              lastMessageType: lastType.toString(),
-                              isFromMe: true,
-                              updateTimeAndPosition: true,
-                            );
-                          }
-
-                          if (mounted) {
-                            setState(() {
-                              _isSelectionMode = false;
-                              _selectedMessageKeys.clear();
-                            });
-                            ScaffoldMessenger.of(context).showSnackBar(
-                              SnackBar(
-                                content: Text(
-                                  hasError
-                                      ? 'Beberapa pesan gagal diteruskan'
-                                      : 'Pesan berhasil diteruskan ke ${target.sender}',
+                            if (mounted) {
+                              setState(() {
+                                _isSelectionMode = false;
+                                _selectedMessageKeys.clear();
+                              });
+                              ScaffoldMessenger.of(context).showSnackBar(
+                                SnackBar(
+                                  content: Text(
+                                    hasError
+                                        ? 'Beberapa pesan gagal diteruskan'
+                                        : 'Pesan berhasil diteruskan ke ${target.sender}',
+                                  ),
                                 ),
-                              ),
-                            );
-                          }
-                        },
-                      ),
-                    );
-                  },
-                ),
-            ),
-          ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('Batal'),
-          ),
-        ],
+                              );
+                            }
+        },
       ),
     );
   }
@@ -10297,7 +11399,7 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
                 ),
                 if (isMe) ...[
                   const SizedBox(width: 4),
-                  _getStatusIcon(message.status),
+                  _getStatusIcon(message.status, message.ack),
                 ],
               ],
             ),
@@ -10493,7 +11595,7 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
                 ),
                 if (isMe) ...[
                   const SizedBox(width: 4),
-                  _getStatusIcon(message.status),
+                  _getStatusIcon(message.status, message.ack),
                 ],
               ],
             ),
@@ -10590,15 +11692,16 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
                 onTap: () async {
                   final String? viewable =
                       (message.imageUrl != null && message.imageUrl!.isNotEmpty)
-                          ? message.imageUrl
-                          : message.imagePath;
+                      ? message.imageUrl
+                      : message.imagePath;
                   if (viewable != null && viewable.isNotEmpty) {
                     FocusManager.instance.primaryFocus?.unfocus();
                     await Navigator.of(context).push(
                       MaterialPageRoute(
                         builder: (_) => ImageViewerScreen(
                           imageUrl: viewable,
-                          caption: (message.content.isNotEmpty &&
+                          caption:
+                              (message.content.isNotEmpty &&
                                   message.content != '📷 Photo')
                               ? message.content
                               : null,
@@ -10669,7 +11772,13 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
                   ),
                   if (isMe) ...[
                     const SizedBox(width: 4),
-                    _getStatusIcon(message.status, message.ack),
+                    _getStatusIcon(
+                      message.status,
+                      message.ack,
+                      message.ack == 4
+                          ? () => _retryFailedMessage(message)
+                          : null,
+                    ),
                   ],
                 ],
               ),
@@ -10798,13 +11907,24 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
                     shape: BoxShape.circle,
                   ),
                   child: IconButton(
-                    icon: Icon(
-                      _editingMessage != null ? Icons.check : Icons.send,
-                      color: Colors.white,
-                      size: 22,
-                    ),
+                    icon: (_editingMessage != null && _isSending)
+                        ? const SizedBox(
+                            width: 18,
+                            height: 18,
+                            child: CircularProgressIndicator(
+                              strokeWidth: 2,
+                              color: Colors.white,
+                            ),
+                          )
+                        : Icon(
+                            _editingMessage != null ? Icons.check : Icons.send,
+                            color: Colors.white,
+                            size: 22,
+                          ),
                     tooltip: _editingMessage != null ? 'Simpan Edit' : 'Kirim',
-                    onPressed: _sendMessage,
+                    onPressed: (_editingMessage != null && _isSending)
+                        ? null
+                        : _sendMessage,
                   ),
                 )
               : GestureDetector(
@@ -11016,11 +12136,26 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
   //  HELPERS
   // ─────────────────────────────────────────────
 
-  Widget _getStatusIcon(MessageStatus status, [int? ack]) {
+  Widget _getStatusIcon(
+    MessageStatus status, [
+    int? ack,
+    VoidCallback? onRetry,
+  ]) {
     if (ack == 1) {
       return const Icon(Icons.access_time, size: 14, color: Colors.white70);
     } else if (ack == 4) {
-      return const Icon(Icons.error_outline, size: 14, color: Colors.redAccent);
+      final icon = const Icon(
+        Icons.error_outline,
+        size: 16,
+        color: Colors.redAccent,
+      );
+      if (onRetry != null) {
+        return GestureDetector(
+          onTap: onRetry,
+          child: Tooltip(message: 'Tap to retry', child: icon),
+        );
+      }
+      return icon;
     }
     switch (status) {
       case MessageStatus.sent:
@@ -11133,7 +12268,7 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
   ) async {
     try {
       final prefs = await SharedPreferences.getInstance();
-      final key = 'local_reply_$messageId';
+      final key = _scopedPrefsKey('local_reply_$messageId');
       final replyData = {
         'id': repliedMessage.id,
         'content': repliedMessage.content,
@@ -11151,7 +12286,7 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
       for (int i = 0; i < messages.length; i++) {
         final msg = messages[i];
         if (msg.id.isNotEmpty && msg.repliedMessage == null) {
-          final key = 'local_reply_${msg.id}';
+          final key = _scopedPrefsKey('local_reply_${msg.id}');
           final savedReply = prefs.getString(key);
           if (savedReply != null) {
             final data = jsonDecode(savedReply);

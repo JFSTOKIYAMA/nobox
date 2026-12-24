@@ -71,18 +71,22 @@ class _AddContactDialogState extends State<AddContactDialog> {
       final accountResp = results[1];
 
       List<Map<String, dynamic>> loadedChannels = [];
-      if (!channelResp.isError && channelResp.data != null && channelResp.data!.isNotEmpty) {
+      if (!channelResp.isError &&
+          channelResp.data != null &&
+          channelResp.data!.isNotEmpty) {
         loadedChannels = List<Map<String, dynamic>>.from(channelResp.data!);
       }
 
       // Pastikan WhatsApp dan Telegram selalu tersedia sebagai opsi standar
       final hasWa = loadedChannels.any((c) {
-        final nm = (c['Nm'] ?? c['Name'] ?? c['ChannelName'] ?? '').toString().toLowerCase();
+        final nm = (c['Nm'] ?? c['Name'] ?? c['ChannelName'] ?? '').toString();
         final id = c['Id']?.toString() ?? c['ChId']?.toString() ?? '';
-        return id == '1' || id == '1557' || id == '1561' || nm.contains('whatsapp') || nm == 'wa';
+        return _isWhatsAppChannel(id, nm);
       });
       final hasTg = loadedChannels.any((c) {
-        final nm = (c['Nm'] ?? c['Name'] ?? c['ChannelName'] ?? '').toString().toLowerCase();
+        final nm = (c['Nm'] ?? c['Name'] ?? c['ChannelName'] ?? '')
+            .toString()
+            .toLowerCase();
         final id = c['Id']?.toString() ?? c['ChId']?.toString() ?? '';
         return id == '2' || nm.contains('telegram') || nm.contains('tg');
       });
@@ -106,14 +110,11 @@ class _AddContactDialogState extends State<AddContactDialog> {
           _isLoadingChannels = false;
 
           // Auto-select WhatsApp secara default (atau channel pertama)
-          _selectedChannel = loadedChannels.firstWhere(
-            (c) {
-              final id = c['Id']?.toString() ?? c['ChId']?.toString() ?? '';
-              final nm = (c['Nm'] ?? c['Name'] ?? '').toString().toLowerCase();
-              return id == '1' || id == '1557' || id == '1561' || nm.contains('whatsapp') || nm == 'wa';
-            },
-            orElse: () => loadedChannels.first,
-          );
+          _selectedChannel = loadedChannels.firstWhere((c) {
+            final id = c['Id']?.toString() ?? c['ChId']?.toString() ?? '';
+            final nm = (c['Nm'] ?? c['Name'] ?? '').toString();
+            return _isWhatsAppChannel(id, nm);
+          }, orElse: () => loadedChannels.first);
 
           _autoSelectAccountForChannel(_selectedChannel);
         });
@@ -138,20 +139,36 @@ class _AddContactDialogState extends State<AddContactDialog> {
       return;
     }
     final chId = channel['Id']?.toString() ?? channel['ChId']?.toString() ?? '';
-    final chNm = (channel['Nm'] ?? channel['Name'] ?? '').toString().toLowerCase();
-    final isWa = chId == '1' || chId == '1557' || chId == '1561' || chNm.contains('whatsapp') || chNm == 'wa';
-    final isTg = chId == '2' || chNm.contains('telegram') || chNm == 'tg';
+    final chNm = (channel['Nm'] ?? channel['Name'] ?? '').toString();
+    final isWa = _isWhatsAppChannel(chId, chNm);
+    final isTg =
+        chId == '2' ||
+        chNm.toLowerCase().contains('telegram') ||
+        chNm.toLowerCase() == 'tg';
 
     final matchingAccounts = _accounts.where((acc) {
-      final accCh = acc['Channel']?.toString() ?? acc['ChId']?.toString() ?? acc['ChannelId']?.toString();
+      final accCh =
+          acc['Channel']?.toString() ??
+          acc['ChId']?.toString() ??
+          acc['ChannelId']?.toString();
       final accCode = (acc['Code'] ?? '').toString().toLowerCase();
-      final accNm = (acc['Name'] ?? acc['AccountName'] ?? acc['Nm'] ?? '').toString().toLowerCase();
+      final accNm = (acc['Name'] ?? acc['AccountName'] ?? acc['Nm'] ?? '')
+          .toString()
+          .toLowerCase();
 
       if (accCh == chId) return true;
-      if (isWa && (accCh == '1' || accCh == '1557' || accCh == '1561' || accCode.contains('whatsapp') || accNm.contains('whatsapp'))) {
+      if (isWa &&
+          (accCh == '1' ||
+              accCh == '1557' ||
+              accCh == '1561' ||
+              accCode.contains('whatsapp') ||
+              accNm.contains('whatsapp'))) {
         return true;
       }
-      if (isTg && (accCh == '2' || accCode.contains('telegram') || accNm.contains('telegram'))) {
+      if (isTg &&
+          (accCh == '2' ||
+              accCode.contains('telegram') ||
+              accNm.contains('telegram'))) {
         return true;
       }
       return false;
@@ -159,14 +176,12 @@ class _AddContactDialogState extends State<AddContactDialog> {
 
     if (matchingAccounts.isNotEmpty) {
       // Prioritaskan akun yang statusnya aktif/terkoneksi
-      _selectedAccount = matchingAccounts.firstWhere(
-        (a) {
-          final status = a['Status']?.toString();
-          final condition = a['Condition']?.toString();
-          return (status == '1' || status == 'true') && (condition == '1' || condition == 'true');
-        },
-        orElse: () => matchingAccounts.first,
-      );
+      _selectedAccount = matchingAccounts.firstWhere((a) {
+        final status = a['Status']?.toString();
+        final condition = a['Condition']?.toString();
+        return (status == '1' || status == 'true') &&
+            (condition == '1' || condition == 'true');
+      }, orElse: () => matchingAccounts.first);
     } else {
       _selectedAccount = null;
     }
@@ -174,30 +189,76 @@ class _AddContactDialogState extends State<AddContactDialog> {
 
   List<Map<String, dynamic>> _getFilteredAccountsForChannel() {
     if (_selectedChannel == null) return [];
-    final chId = _selectedChannel!['Id']?.toString() ?? _selectedChannel!['ChId']?.toString() ?? '';
-    final chNm = (_selectedChannel!['Nm'] ?? _selectedChannel!['Name'] ?? '').toString().toLowerCase();
-    final isWa = chId == '1' || chId == '1557' || chId == '1561' || chNm.contains('whatsapp') || chNm == 'wa';
-    final isTg = chId == '2' || chNm.contains('telegram') || chNm == 'tg';
+    final chId =
+        _selectedChannel!['Id']?.toString() ??
+        _selectedChannel!['ChId']?.toString() ??
+        '';
+    final chNm = (_selectedChannel!['Nm'] ?? _selectedChannel!['Name'] ?? '')
+        .toString();
+    final isWa = _isWhatsAppChannel(chId, chNm);
+    final isTg =
+        chId == '2' ||
+        chNm.toLowerCase().contains('telegram') ||
+        chNm.toLowerCase() == 'tg';
 
     return _accounts.where((acc) {
-      final accCh = acc['Channel']?.toString() ?? acc['ChId']?.toString() ?? acc['ChannelId']?.toString();
+      final accCh =
+          acc['Channel']?.toString() ??
+          acc['ChId']?.toString() ??
+          acc['ChannelId']?.toString();
       final accCode = (acc['Code'] ?? '').toString().toLowerCase();
-      final accNm = (acc['Name'] ?? acc['AccountName'] ?? acc['Nm'] ?? '').toString().toLowerCase();
+      final accNm = (acc['Name'] ?? acc['AccountName'] ?? acc['Nm'] ?? '')
+          .toString()
+          .toLowerCase();
 
       if (accCh == chId) return true;
-      if (isWa && (accCh == '1' || accCh == '1557' || accCh == '1561' || accCode.contains('whatsapp') || accNm.contains('whatsapp'))) {
+      if (isWa &&
+          (accCh == '1' ||
+              accCh == '1557' ||
+              accCh == '1561' ||
+              accCode.contains('whatsapp') ||
+              accNm.contains('whatsapp'))) {
         return true;
       }
-      if (isTg && (accCh == '2' || accCode.contains('telegram') || accNm.contains('telegram'))) {
+      if (isTg &&
+          (accCh == '2' ||
+              accCode.contains('telegram') ||
+              accNm.contains('telegram'))) {
         return true;
       }
       return false;
     }).toList();
   }
 
+  bool _isWhatsAppChannel(String id, String name) {
+    final nm = name.toLowerCase();
+    if (nm.contains('mobile') || nm.contains('nobox')) return false;
+    return id == '1557' ||
+        id == '1561' ||
+        nm.contains('whatsapp') ||
+        nm == 'wa' ||
+        id == '1';
+  }
+
+  bool get _isWhatsAppSelected {
+    if (_selectedChannel == null) return false;
+    final id =
+        _selectedChannel!['Id']?.toString() ??
+        _selectedChannel!['ChId']?.toString() ??
+        '';
+    final nm = (_selectedChannel!['Nm'] ?? _selectedChannel!['Name'] ?? '')
+        .toString();
+    return _isWhatsAppChannel(id, nm);
+  }
+
   bool get _isTelegramSelected {
-    final chId = _selectedChannel?['Id']?.toString() ?? _selectedChannel?['ChId']?.toString() ?? '';
-    final chNm = (_selectedChannel?['Nm'] ?? _selectedChannel?['Name'] ?? '').toString().toLowerCase();
+    final chId =
+        _selectedChannel?['Id']?.toString() ??
+        _selectedChannel?['ChId']?.toString() ??
+        '';
+    final chNm = (_selectedChannel?['Nm'] ?? _selectedChannel?['Name'] ?? '')
+        .toString()
+        .toLowerCase();
     return chId == '2' || chNm.contains('telegram') || chNm.contains('tg');
   }
 
@@ -218,37 +279,67 @@ class _AddContactDialogState extends State<AddContactDialog> {
     final city = _cityController.text.trim();
 
     // Sanitasi nomor telepon: jika WhatsApp normalisasi ke format internasional 628...
+    // Untuk Telegram atau tenant lain (Instagram, dll), pertahankan format asli (username/ID/nomor)
     String cleanPhone;
-    if (_isTelegramSelected) {
-      cleanPhone = phone;
-    } else {
+    if (_isWhatsAppSelected) {
       final digits = phone.replaceAll(RegExp(r'[^0-9]'), '');
       if (digits.startsWith('08')) {
         cleanPhone = '628${digits.substring(2)}';
-      } else if (digits.startsWith('8') && digits.length >= 9 && digits.length <= 13) {
+      } else if (digits.startsWith('8') &&
+          digits.length >= 9 &&
+          digits.length <= 13) {
         cleanPhone = '62$digits';
       } else {
-        cleanPhone = digits.isNotEmpty ? digits : phone.replaceAll(RegExp(r'[\s\-]'), '');
+        cleanPhone = digits.isNotEmpty
+            ? digits
+            : phone.replaceAll(RegExp(r'[\s\-]'), '');
       }
+    } else {
+      cleanPhone = phone.trim();
     }
 
-    final channelIdStr = _selectedChannel?['Id']?.toString() ??
+    final channelIdStr =
+        _selectedChannel?['Id']?.toString() ??
         _selectedChannel?['ChId']?.toString() ??
         '1';
-    final channelNameStr = (_selectedChannel?['Nm'] ??
-            _selectedChannel?['Name'] ??
-            'WhatsApp')
-        .toString();
+    final channelNameStr =
+        (_selectedChannel?['Nm'] ?? _selectedChannel?['Name'] ?? 'WhatsApp')
+            .toString();
 
-    final accountIdStr = _selectedAccount?['Id']?.toString() ??
+    var accountIdStr =
+        _selectedAccount?['Id']?.toString() ??
         _selectedAccount?['AccountId']?.toString() ??
         _selectedAccount?['id']?.toString() ??
         '0';
-    final accountNameStr = (_selectedAccount?['Name'] ??
-            _selectedAccount?['AccountName'] ??
-            _selectedAccount?['Nm'] ??
-            channelNameStr)
-        .toString();
+
+    // Pastikan AccId yang dipakai adalah akun milik channel tenant aktif.
+    // Jika belum ada akun terpilih, ambil akun pertama yang cocok dengan channel.
+    Map<String, dynamic>? resolvedAccount = _selectedAccount;
+    if (accountIdStr.isEmpty ||
+        accountIdStr == '0' ||
+        accountIdStr.toLowerCase() == 'null') {
+      final channelAccounts = _getFilteredAccountsForChannel();
+      if (channelAccounts.isNotEmpty) {
+        resolvedAccount = channelAccounts.first;
+        final fallbackId =
+            resolvedAccount['Id']?.toString() ??
+            resolvedAccount['AccountId']?.toString() ??
+            resolvedAccount['id']?.toString() ??
+            '0';
+        if (fallbackId.isNotEmpty &&
+            fallbackId != '0' &&
+            fallbackId.toLowerCase() != 'null') {
+          accountIdStr = fallbackId;
+        }
+      }
+    }
+
+    final accountNameStr =
+        (resolvedAccount?['Name'] ??
+                resolvedAccount?['AccountName'] ??
+                resolvedAccount?['Nm'] ??
+                channelNameStr)
+            .toString();
 
     final contactData = <String, dynamic>{
       'Name': name,
@@ -274,18 +365,20 @@ class _AddContactDialogState extends State<AddContactDialog> {
 
       if (!mounted) return;
 
-      // Resolusi Entity ID kontak baru dari server (null jika server gagal)
-      final String? serverEntityId = (!response.isError && response.data != null)
-          ? (response.data?['EntityId']?.toString() ??
-              response.data?['Id']?.toString() ??
-              response.data?['id']?.toString())
+      // Resolusi Entity ID kontak baru dari server (null jika server gagal).
+      // Helper mendukung response nested (Data/Value/Entity/Row), string angka
+      // & string JSON. Hasil fallback lokal (IsLocalOnly) TIDAK boleh dianggap
+      // EntityId server karena akan dikirim sebagai CtRealId yang salah.
+      final bool isLocalOnlyFallback = response.data?['IsLocalOnly'] == true;
+      final int? parsedServerEntityId =
+          (!response.isError && response.data != null && !isLocalOnlyFallback)
+          ? ChatService.extractEntityId(response.data)
           : null;
-      final bool hasServerEntityId = serverEntityId != null &&
-          serverEntityId.isNotEmpty &&
-          serverEntityId != '0' &&
-          serverEntityId != 'null';
+      final bool hasServerEntityId =
+          parsedServerEntityId != null && parsedServerEntityId > 0;
+      final String? serverEntityId = parsedServerEntityId?.toString();
       final entityId = hasServerEntityId
-          ? serverEntityId
+          ? serverEntityId!
           : DateTime.now().millisecondsSinceEpoch.toString();
 
       // Cek apakah sudah ada percakapan aktif yang belum resolved untuk nomor / kontak ini
@@ -314,75 +407,169 @@ class _AddContactDialogState extends State<AddContactDialog> {
             int.tryParse(existingChat.id) != null &&
             !RegExp(r'^1[6-9]\d{11}$').hasMatch(existingChat.id)) {
           final chatService = ChatService();
-          unawaited(() async {
-            try {
-              await chatService.updateContactInfo(
-                existingChat.id,
-                {
-                  "CtRealNm": name,
-                  if (hasServerEntityId && int.tryParse(serverEntityId) != null)
-                    "CtRealId": int.parse(serverEntityId),
-                  if (cleanPhone.isNotEmpty) "Phone": cleanPhone,
-                  "Name": name,
-                },
-              );
-            } catch (_) {}
-          }());
+          try {
+            final safeDisplayName = ChatService.resolveSafeDisplayLabel(
+              name,
+              phone: cleanPhone,
+            );
+            final int? parsedCtRealId = parsedServerEntityId;
+            if (safeDisplayName.isNotEmpty ||
+                (parsedCtRealId != null && parsedCtRealId > 0)) {
+              await chatService
+                  .updateContactInfo(existingChat.id, {
+                    if (safeDisplayName.isNotEmpty) "CtRealNm": safeDisplayName,
+                    if (parsedCtRealId != null && parsedCtRealId > 0)
+                      "CtRealId": parsedCtRealId,
+                    if (cleanPhone.isNotEmpty) "Phone": cleanPhone,
+                    "IsGrp": 0,
+                    "GrpId": 0,
+                  })
+                  .timeout(const Duration(seconds: 10));
+              await chatService
+                  .ensureRoomPhoneDisplay(
+                    existingChat.id,
+                    cleanPhone,
+                    contactName: name,
+                    contactRealId: parsedServerEntityId?.toString(),
+                  )
+                  .timeout(const Duration(seconds: 8), onTimeout: () {});
+            }
+          } catch (_) {}
         }
       } else {
-        // 2. Buat ruang obrolan (Inbox Room) melalui API CreateNewRoom agar nomor bisa langsung dichat
+        // 2. Buat ruang obrolan (Inbox Room) melalui API CreateNewRoom dengan To=3 (Manual)
+        // agar pengiriman pesan via Inbox/Send selalu menerima ExtId yang valid.
         final chatService = ChatService();
         final channelIdInt = int.tryParse(channelIdStr) ?? 1;
         final accountIdInt = int.tryParse(accountIdStr) ?? 0;
 
-        final roomResult = await chatService.createNewRoom(
-          accountId: accountIdInt,
-          channelId: channelIdInt,
-          contactId: hasServerEntityId ? int.tryParse(serverEntityId) : null,
-          manualNumber: cleanPhone,
-          toType: 3, // 3 = Manual/Direct Phone number targeting
-        );
+        // AccId wajib milik channel tenant aktif. Jangan pernah membuat room
+        // manual dengan AccId 0 (bisa gagal terkirim / nyasar ke tenant lain).
+        if (accountIdInt <= 0) {
+          if (!mounted) return;
+          setState(() {
+            _isSaving = false;
+            _isSavingAndChat = false;
+          });
+          TopNotification.show(
+            context,
+            title: 'Error',
+            message:
+                'Akun/channel untuk tenant aktif tidak ditemukan. Pilih akun yang terhubung lalu coba lagi.',
+            isError: true,
+          );
+          return;
+        }
+
+        // 2. Cek apakah nomor telepon sudah memiliki Link (Chatlinkcontacts) di tenant/channel/akun aktif.
+        //    Jika Link sudah ada, hubungkan Link tersebut dengan Contact (CtRealId) dan buat/buka room
+        //    menggunakan To: 2 agar tidak membuat Link duplikat.
+        //    Jika belum ada, buat room + Link via CreateRoom (To: 3 Manual), lalu sinkronkan Link & Contact.
+        final int? existingLinkId = cleanPhone.isNotEmpty
+            ? await chatService.findExistingLinkByPhone(
+                cleanPhone,
+                channelId: channelIdInt,
+                accountId: accountIdInt,
+              )
+            : null;
+
+        Map<String, dynamic> roomResult;
+        if (existingLinkId != null && existingLinkId > 0) {
+          await chatService.syncContactLink(
+            linkId: existingLinkId,
+            name: name,
+            idExt: cleanPhone,
+            ctRealId: parsedServerEntityId,
+          );
+          roomResult = await chatService.createNewRoom(
+            accountId: accountIdInt,
+            channelId: channelIdInt,
+            linkId: existingLinkId,
+            toType: 2,
+          );
+          final linkRoomId = roomResult['roomId']?.toString().trim() ?? '';
+          if (roomResult['success'] != true || linkRoomId.isEmpty) {
+            roomResult = await chatService.createNewRoom(
+              accountId: accountIdInt,
+              channelId: channelIdInt,
+              contactId: null,
+              manualNumber: cleanPhone,
+              toType: 3,
+            );
+          }
+        } else {
+          roomResult = await chatService.createNewRoom(
+            accountId: accountIdInt,
+            channelId: channelIdInt,
+            contactId: null,
+            manualNumber: cleanPhone,
+            toType: 3, // 3 = Manual/Direct Phone number targeting
+          );
+        }
+
+        // Fallback: jika To=3 tidak mengembalikan roomId dan contactId server tersedia, coba To=1
+        final firstRoomId = roomResult['roomId']?.toString().trim() ?? '';
+        if ((roomResult['success'] != true || firstRoomId.isEmpty) &&
+            hasServerEntityId) {
+          roomResult = await chatService.createNewRoom(
+            accountId: accountIdInt,
+            channelId: channelIdInt,
+            contactId: parsedServerEntityId,
+            toType: 1,
+          );
+        }
 
         // Gunakan roomId dari API, atau timestamp sebagai fallback
         final String rawRoomId =
             roomResult['roomId']?.toString().isNotEmpty == true
-                ? roomResult['roomId'].toString()
-                : (roomResult['success'] == true && roomResult['roomId'] != null
-                    ? roomResult['roomId'].toString()
-                    : '${DateTime.now().millisecondsSinceEpoch}');
+            ? roomResult['roomId'].toString()
+            : (roomResult['success'] == true && roomResult['roomId'] != null
+                  ? roomResult['roomId'].toString()
+                  : '${DateTime.now().millisecondsSinceEpoch}');
         // Sanitasi: room ID kontak pribadi tidak boleh diawali '-' (format grup Telegram)
         final String newRoomIdStr = rawRoomId.startsWith('-')
             ? '${DateTime.now().millisecondsSinceEpoch}'
             : rawRoomId;
 
-        final resolvedCtId = roomResult['contactId']?.toString() ?? entityId;
+        final resolvedCtId = roomResult['contactId']?.toString() ?? '';
 
         // Sanitasi linkId: jika API mengembalikan ID grup (negatif, @g.us, @group)
         // maka kosongkan — kontak pribadi tidak boleh memiliki link bergaya grup.
-        String resolvedLinkId = roomResult['linkId']?.toString() ?? '';
+        String resolvedLinkId =
+            roomResult['linkId']?.toString() ??
+            (existingLinkId?.toString() ?? '');
         if (resolvedLinkId.startsWith('-') ||
             resolvedLinkId.contains('@g.us') ||
             resolvedLinkId.contains('@group')) {
           resolvedLinkId = '';
         }
 
-        final resolvedAccId = roomResult['accountId']?.toString() ?? accountIdStr;
+        final rawRoomAccId = roomResult['accountId']?.toString().trim() ?? '';
+        final resolvedAccId =
+            (rawRoomAccId.isNotEmpty &&
+                rawRoomAccId != '0' &&
+                rawRoomAccId.toLowerCase() != 'null')
+            ? rawRoomAccId
+            : accountIdStr;
 
-        // Sanitasi ctRealId: jika API mengembalikan ID bergaya grup (negatif, @g.us)
-        // gunakan cleanPhone agar isGroupChat getter tidak salah mendeteksinya sebagai grup.
-        String resolvedCtRealId = roomResult['ctRealId']?.toString() ?? cleanPhone;
+        // Sanitasi ctRealId: prioritaskan serverEntityId dari Contact/Create;
+        // jika API mengembalikan ID bergaya grup (negatif, @g.us), gunakan cleanPhone.
+        String resolvedCtRealId = hasServerEntityId
+            ? parsedServerEntityId.toString()
+            : (roomResult['ctRealId']?.toString() ?? cleanPhone);
         if (resolvedCtRealId.startsWith('-') ||
             resolvedCtRealId.contains('@g.us') ||
             resolvedCtRealId.contains('@group')) {
           resolvedCtRealId = cleanPhone;
         }
 
-        final isSelectedTg = channelIdStr == '2' ||
+        final isSelectedTg =
+            channelIdStr == '2' ||
             channelNameStr.toLowerCase().contains('telegram');
 
         final newChat = ChatModel(
           id: newRoomIdStr,
-          contactId: resolvedCtId.isNotEmpty ? resolvedCtId : entityId,
+          contactId: resolvedCtId,
           sender: name,
           lastMessage: '',
           time: DateTime.now().toIso8601String(),
@@ -392,11 +579,15 @@ class _AddContactDialogState extends State<AddContactDialog> {
           tags: [],
           avatarUrl: null,
           lastMessageType: null,
-          channelName: accountNameStr.isNotEmpty ? accountNameStr : channelNameStr,
+          channelName: accountNameStr.isNotEmpty
+              ? accountNameStr
+              : channelNameStr,
           channelType: channelNameStr,
           isPinned: false,
           isArchived: false,
-          chId: isSelectedTg ? '2' : (channelIdStr == '1557' || channelIdStr == '1561' ? channelIdStr : '1'),
+          chId: isSelectedTg
+              ? '2'
+              : (channelIdStr.isNotEmpty ? channelIdStr : '1'),
           funnel: '',
           isGroup: false,
           isBlocked: false,
@@ -405,6 +596,7 @@ class _AddContactDialogState extends State<AddContactDialog> {
           accountId: resolvedAccId,
           ctRealId: resolvedCtRealId,
           extId: cleanPhone,
+          idExt: cleanPhone,
           link: resolvedLinkId,
           campaign: '',
           deal: '',
@@ -412,26 +604,52 @@ class _AddContactDialogState extends State<AddContactDialog> {
           groupId: '',
         );
 
-        // 3. Cek jika newRoomIdStr atau kontak/nomor yang sama ternyata sudah ada di daftar chat
-        final allChats = chatProvider.allChats;
-        final serverExistingIdx =
-            allChats.indexWhere((c) => c.id == newRoomIdStr);
-        final fallbackExisting = serverExistingIdx != -1
-            ? allChats[serverExistingIdx]
-            : chatProvider.findExistingUnresolvedChat(
-                contactId: hasServerEntityId ? serverEntityId : null,
-                phone: cleanPhone,
-                channelId: channelIdStr,
-                accountId: accountIdStr,
-              );
+        final hasValidServerRoom =
+            roomResult['roomId'] != null &&
+            roomResult['roomId'].toString().trim().isNotEmpty &&
+            !newRoomIdStr.startsWith('-') &&
+            !RegExp(r'^1[6-9]\d{11}$').hasMatch(newRoomIdStr);
+
+        // 3. Cek jika newRoomIdStr sudah ada di daftar chat dan BELUM Resolved.
+        //    Jika server sudah mengembalikan roomId baru yang valid untuk tenant ini,
+        //    JANGAN menimpanya dengan room dari tenant/akun lain atau room yang sudah Resolved!
+        final serverExisting = chatProvider.findUnresolvedChatById(
+          newRoomIdStr,
+        );
+        final fallbackExisting =
+            serverExisting ??
+            (hasValidServerRoom
+                ? null
+                : chatProvider.findExistingUnresolvedChat(
+                    contactId: hasServerEntityId ? serverEntityId : null,
+                    phone: cleanPhone,
+                    channelId: channelIdStr,
+                    accountId: accountIdStr,
+                  ));
         if (fallbackExisting != null) {
-          final resolvedId = (newRoomIdStr.isNotEmpty &&
+          final resolvedId =
+              (newRoomIdStr.isNotEmpty &&
                   !RegExp(r'^1[6-9]\d{11}$').hasMatch(newRoomIdStr))
               ? newRoomIdStr
               : fallbackExisting.id;
           targetChat = fallbackExisting.copyWith(
             id: resolvedId,
             sender: name,
+            accountId: resolvedAccId.isNotEmpty && resolvedAccId != '0'
+                ? resolvedAccId
+                : fallbackExisting.accountId,
+            chId: channelIdStr.isNotEmpty
+                ? channelIdStr
+                : fallbackExisting.chId,
+            channelName: accountNameStr.isNotEmpty
+                ? accountNameStr
+                : fallbackExisting.channelName,
+            contactId: resolvedCtId.isNotEmpty
+                ? resolvedCtId
+                : fallbackExisting.contactId,
+            link: resolvedLinkId.isNotEmpty
+                ? resolvedLinkId
+                : fallbackExisting.link,
             ctRealId: resolvedCtRealId.isNotEmpty
                 ? resolvedCtRealId
                 : fallbackExisting.ctRealId,
@@ -451,31 +669,54 @@ class _AddContactDialogState extends State<AddContactDialog> {
           targetChat = newChat;
         }
 
-        // 4. Sinkronisasi relasi kontak ke room server untuk integrasi modul Nobox AI
-        final hasValidServerRoom = roomResult['roomId'] != null &&
-            roomResult['roomId'].toString().trim().isNotEmpty &&
-            !newRoomIdStr.startsWith('-') &&
-            !RegExp(r'^1[6-9]\d{11}$').hasMatch(newRoomIdStr);
-        if (hasValidServerRoom) {
-          try {
-            await chatService
-                .updateContactInfo(
-                  newRoomIdStr,
-                  {
-                    "CtRealNm": name,
-                    if (hasServerEntityId && int.tryParse(serverEntityId) != null)
-                      "CtRealId": int.parse(serverEntityId),
-                    "Phone": cleanPhone,
-                    "Name": name,
-                  },
-                )
-                .timeout(const Duration(seconds: 3));
-          } catch (_) {}
+        // 4. Pastikan CtTmp, LinkTmp, CtRealId, dan Chatlinkcontacts.Name pada room
+        //    tersinkronkan ke server sebelum mengirim pesan pertama agar Nobox AI
+        //    tidak menampilkan null/undefined saat kirim pesan maupun setelah refresh.
+        if (!hasValidServerRoom) {
+          debugPrint(
+            'AddContactDialog: ⚠️ createNewRoom did not return a valid server roomId (ch=$channelIdInt, acc=$accountIdInt, res=$roomResult)',
+          );
+        }
+        if (hasValidServerRoom && (cleanPhone.isNotEmpty || name.isNotEmpty)) {
+          final safeDisplayName = ChatService.resolveSafeDisplayLabel(
+            name,
+            phone: cleanPhone,
+          );
+          // Prioritaskan updateContactInfo (Chatrooms/Update dengan CtRealNm & CtRealId +
+          // ContactReal/Assign + Chatlinkcontacts/Update) sebelum ensureRoomPhoneDisplay
+          // agar nama & CtRealId sudah tersimpan permanen di backend Nobox AI sebelum
+          // pesan pertama dikirim atau halaman direfresh.
+          final int? parsedCtRealId = parsedServerEntityId;
+          if ((parsedCtRealId != null && parsedCtRealId > 0) ||
+              safeDisplayName.isNotEmpty) {
+            try {
+              await chatService
+                  .updateContactInfo(newRoomIdStr, {
+                    if (safeDisplayName.isNotEmpty) "CtRealNm": safeDisplayName,
+                    if (parsedCtRealId != null && parsedCtRealId > 0)
+                      "CtRealId": parsedCtRealId,
+                    if (cleanPhone.isNotEmpty) "Phone": cleanPhone,
+                    "IsGrp": 0,
+                    "GrpId": 0,
+                  })
+                  .timeout(const Duration(seconds: 10));
+            } catch (_) {}
+          }
+          await chatService
+              .ensureRoomPhoneDisplay(
+                newRoomIdStr,
+                cleanPhone,
+                contactName: name,
+                contactRealId: parsedServerEntityId?.toString(),
+              )
+              .timeout(const Duration(seconds: 8), onTimeout: () {});
         }
       }
 
       chatProvider.saveCachedContactName(targetChat.id, name);
-      chatProvider.saveCachedContactName(entityId, name);
+      if (hasServerEntityId) {
+        chatProvider.saveCachedContactName(entityId, name);
+      }
       if (cleanPhone.isNotEmpty) {
         chatProvider.saveCachedContactName(cleanPhone, name);
       }
@@ -530,9 +771,7 @@ class _AddContactDialogState extends State<AddContactDialog> {
 
     return Dialog(
       backgroundColor: dialogBg,
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(16),
-      ),
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
       insetPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 24),
       child: ConstrainedBox(
         constraints: const BoxConstraints(maxWidth: 480),
@@ -661,13 +900,17 @@ class _AddContactDialogState extends State<AddContactDialog> {
                           hint: isTg
                               ? 'e.g. +6281234567890 or @username'
                               : 'e.g. +6281234567890 or 081234567890',
-                          icon: isTg ? Icons.send_rounded : Icons.phone_outlined,
+                          icon: isTg
+                              ? Icons.send_rounded
+                              : Icons.phone_outlined,
                           isDark: isDark,
                           cardBg: cardBg,
                           borderColor: borderColor,
                           primaryTextColor: primaryTextColor,
                           secondaryTextColor: secondaryTextColor,
-                          keyboardType: isTg ? TextInputType.text : TextInputType.phone,
+                          keyboardType: isTg
+                              ? TextInputType.text
+                              : TextInputType.phone,
                           validator: (value) {
                             if (value == null || value.trim().isEmpty) {
                               return isTg
@@ -675,7 +918,10 @@ class _AddContactDialogState extends State<AddContactDialog> {
                                   : 'Phone number cannot be empty';
                             }
                             if (!isTg) {
-                              final clean = value.replaceAll(RegExp(r'[\s\-+()]'), '');
+                              final clean = value.replaceAll(
+                                RegExp(r'[\s\-+()]'),
+                                '',
+                              );
                               if (clean.length < 5) {
                                 return 'Please enter a valid phone number';
                               }
@@ -700,7 +946,8 @@ class _AddContactDialogState extends State<AddContactDialog> {
                           validator: (value) {
                             if (value != null && value.trim().isNotEmpty) {
                               final email = value.trim();
-                              if (!email.contains('@') || !email.contains('.')) {
+                              if (!email.contains('@') ||
+                                  !email.contains('.')) {
                                 return 'Please enter a valid email address';
                               }
                             }
@@ -751,28 +998,30 @@ class _AddContactDialogState extends State<AddContactDialog> {
                 mainAxisAlignment: MainAxisAlignment.end,
                 children: [
                   TextButton(
-                    onPressed: (_isSaving || _isSavingAndChat) ? null : () => Navigator.of(context).pop(),
+                    onPressed: (_isSaving || _isSavingAndChat)
+                        ? null
+                        : () => Navigator.of(context).pop(),
                     style: TextButton.styleFrom(
-                      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 14,
+                        vertical: 10,
+                      ),
                       foregroundColor: secondaryTextColor,
                     ),
-                    child: const Text(
-                      'Cancel',
-                      style: TextStyle(fontSize: 14),
-                    ),
+                    child: const Text('Cancel', style: TextStyle(fontSize: 14)),
                   ),
                   const SizedBox(width: 8),
 
                   // Tombol Simpan Kontak (Save)
                   OutlinedButton.icon(
-                    onPressed: (_isSaving || _isSavingAndChat) ? null : () => _handleSave(openChat: false),
+                    onPressed: (_isSaving || _isSavingAndChat)
+                        ? null
+                        : () => _handleSave(openChat: false),
                     icon: _isSaving
                         ? const SizedBox(
                             width: 16,
                             height: 16,
-                            child: CircularProgressIndicator(
-                              strokeWidth: 2,
-                            ),
+                            child: CircularProgressIndicator(strokeWidth: 2),
                           )
                         : const Icon(Icons.check, size: 18),
                     label: Text(
@@ -783,7 +1032,10 @@ class _AddContactDialogState extends State<AddContactDialog> {
                       ),
                     ),
                     style: OutlinedButton.styleFrom(
-                      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 14,
+                        vertical: 10,
+                      ),
                       side: BorderSide(color: borderColor),
                       shape: RoundedRectangleBorder(
                         borderRadius: BorderRadius.circular(10),
@@ -794,7 +1046,9 @@ class _AddContactDialogState extends State<AddContactDialog> {
 
                   // Tombol Simpan & Langsung Chat (Save & Chat)
                   ElevatedButton.icon(
-                    onPressed: (_isSaving || _isSavingAndChat) ? null : () => _handleSave(openChat: true),
+                    onPressed: (_isSaving || _isSavingAndChat)
+                        ? null
+                        : () => _handleSave(openChat: true),
                     icon: _isSavingAndChat
                         ? const SizedBox(
                             width: 16,
@@ -804,7 +1058,11 @@ class _AddContactDialogState extends State<AddContactDialog> {
                               strokeWidth: 2,
                             ),
                           )
-                        : const Icon(Icons.chat_bubble_outline, size: 18, color: Colors.white),
+                        : const Icon(
+                            Icons.chat_bubble_outline,
+                            size: 18,
+                            color: Colors.white,
+                          ),
                     label: Text(
                       _isSavingAndChat ? 'Opening...' : 'Save & Chat',
                       style: const TextStyle(
@@ -816,7 +1074,10 @@ class _AddContactDialogState extends State<AddContactDialog> {
                     style: ElevatedButton.styleFrom(
                       backgroundColor: Colors.blue,
                       disabledBackgroundColor: Colors.blue.withOpacity(0.6),
-                      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 11),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 16,
+                        vertical: 11,
+                      ),
                       shape: RoundedRectangleBorder(
                         borderRadius: BorderRadius.circular(10),
                       ),
@@ -840,8 +1101,13 @@ class _AddContactDialogState extends State<AddContactDialog> {
     required Color primaryTextColor,
     required Color secondaryTextColor,
   }) {
-    final chId = _selectedChannel?['Id']?.toString() ?? _selectedChannel?['ChId']?.toString() ?? '1';
-    final chNm = (_selectedChannel?['Nm'] ?? _selectedChannel?['Name'] ?? 'WhatsApp').toString();
+    final chId =
+        _selectedChannel?['Id']?.toString() ??
+        _selectedChannel?['ChId']?.toString() ??
+        '1';
+    final chNm =
+        (_selectedChannel?['Nm'] ?? _selectedChannel?['Name'] ?? 'WhatsApp')
+            .toString();
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -862,15 +1128,23 @@ class _AddContactDialogState extends State<AddContactDialog> {
               decoration: BoxDecoration(
                 color: _isTelegramSelected
                     ? Colors.lightBlue.withOpacity(0.15)
-                    : Colors.green.withOpacity(0.15),
+                    : _isWhatsAppSelected
+                    ? Colors.green.withOpacity(0.15)
+                    : Colors.grey.withOpacity(0.15),
                 borderRadius: BorderRadius.circular(6),
               ),
               child: Text(
-                _isTelegramSelected ? 'Telegram' : 'WhatsApp',
+                _isTelegramSelected
+                    ? 'Telegram'
+                    : (_isWhatsAppSelected ? 'WhatsApp' : chNm),
                 style: TextStyle(
                   fontSize: 10,
                   fontWeight: FontWeight.w600,
-                  color: _isTelegramSelected ? Colors.lightBlue : Colors.green.shade600,
+                  color: _isTelegramSelected
+                      ? Colors.lightBlue
+                      : (_isWhatsAppSelected
+                            ? Colors.green.shade600
+                            : secondaryTextColor),
                 ),
               ),
             ),
@@ -891,20 +1165,21 @@ class _AddContactDialogState extends State<AddContactDialog> {
               dropdownColor: isDark ? const Color(0xFF2C3940) : Colors.white,
               icon: Icon(Icons.arrow_drop_down, color: secondaryTextColor),
               items: _channels.map((channel) {
-                final cId = channel['Id']?.toString() ?? channel['ChId']?.toString() ?? '1';
-                final cNm = (channel['Nm'] ?? channel['Name'] ?? 'Channel').toString();
-                final isTg = cId == '2' || cNm.toLowerCase().contains('telegram');
-                final isWa = cId == '1' || cId == '1557' || cId == '1561' || cNm.toLowerCase().contains('whatsapp') || cNm.toLowerCase() == 'wa';
+                final cId =
+                    channel['Id']?.toString() ??
+                    channel['ChId']?.toString() ??
+                    '1';
+                final cNm = (channel['Nm'] ?? channel['Name'] ?? 'Channel')
+                    .toString();
+                final isTg =
+                    cId == '2' || cNm.toLowerCase().contains('telegram');
+                final isWa = _isWhatsAppChannel(cId, cNm);
 
                 return DropdownMenuItem<Map<String, dynamic>>(
                   value: channel,
                   child: Row(
                     children: [
-                      ChannelIcon(
-                        chId: cId,
-                        channelName: cNm,
-                        size: 20,
-                      ),
+                      ChannelIcon(chId: cId, channelName: cNm, size: 20),
                       const SizedBox(width: 12),
                       Expanded(
                         child: Text(
@@ -919,9 +1194,14 @@ class _AddContactDialogState extends State<AddContactDialog> {
                       ),
                       if (isWa || isTg)
                         Container(
-                          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 6,
+                            vertical: 2,
+                          ),
                           decoration: BoxDecoration(
-                            color: isTg ? Colors.lightBlue.withOpacity(0.12) : Colors.green.withOpacity(0.12),
+                            color: isTg
+                                ? Colors.lightBlue.withOpacity(0.12)
+                                : Colors.green.withOpacity(0.12),
                             borderRadius: BorderRadius.circular(4),
                           ),
                           child: Text(
@@ -929,7 +1209,9 @@ class _AddContactDialogState extends State<AddContactDialog> {
                             style: TextStyle(
                               fontSize: 10,
                               fontWeight: FontWeight.bold,
-                              color: isTg ? Colors.lightBlue : Colors.green.shade600,
+                              color: isTg
+                                  ? Colors.lightBlue
+                                  : Colors.green.shade600,
                             ),
                           ),
                         ),
@@ -987,8 +1269,15 @@ class _AddContactDialogState extends State<AddContactDialog> {
               dropdownColor: isDark ? const Color(0xFF2C3940) : Colors.white,
               icon: Icon(Icons.arrow_drop_down, color: secondaryTextColor),
               items: matchingAccounts.map((account) {
-                final accNm = (account['Name'] ?? account['AccountName'] ?? account['Nm'] ?? 'Account').toString();
-                final isConnected = (account['Status']?.toString() == '1' || account['Status']?.toString() == 'true');
+                final accNm =
+                    (account['Name'] ??
+                            account['AccountName'] ??
+                            account['Nm'] ??
+                            'Account')
+                        .toString();
+                final isConnected =
+                    (account['Status']?.toString() == '1' ||
+                    account['Status']?.toString() == 'true');
 
                 return DropdownMenuItem<Map<String, dynamic>>(
                   value: account,
@@ -999,7 +1288,9 @@ class _AddContactDialogState extends State<AddContactDialog> {
                         height: 8,
                         decoration: BoxDecoration(
                           shape: BoxShape.circle,
-                          color: isConnected ? Colors.green : Colors.grey.shade400,
+                          color: isConnected
+                              ? Colors.green
+                              : Colors.grey.shade400,
                         ),
                       ),
                       const SizedBox(width: 10),
@@ -1060,30 +1351,23 @@ class _AddContactDialogState extends State<AddContactDialog> {
       keyboardType: keyboardType,
       textCapitalization: textCapitalization,
       maxLines: maxLines,
-      style: TextStyle(
-        fontSize: 14,
-        color: primaryTextColor,
-      ),
+      style: TextStyle(fontSize: 14, color: primaryTextColor),
       validator: validator,
       decoration: InputDecoration(
         labelText: label,
-        labelStyle: TextStyle(
-          fontSize: 13,
-          color: secondaryTextColor,
-        ),
+        labelStyle: TextStyle(fontSize: 13, color: secondaryTextColor),
         hintText: hint,
         hintStyle: TextStyle(
           fontSize: 13,
           color: secondaryTextColor.withOpacity(0.5),
         ),
-        prefixIcon: Icon(
-          icon,
-          size: 20,
-          color: secondaryTextColor,
-        ),
+        prefixIcon: Icon(icon, size: 20, color: secondaryTextColor),
         filled: true,
         fillColor: cardBg,
-        contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+        contentPadding: const EdgeInsets.symmetric(
+          horizontal: 14,
+          vertical: 12,
+        ),
         enabledBorder: OutlineInputBorder(
           borderRadius: BorderRadius.circular(10),
           borderSide: BorderSide(color: borderColor),

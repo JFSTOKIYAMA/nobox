@@ -1,0 +1,268 @@
+{
+  "info": {
+    "name": "NoBox Chat - Save Contact & Send Message Debug",
+    "description": "Collection untuk testing Save Contact, Update Chatroom, dan Send Message antara NoBox Chat Mobile dan NoBox Web (Postman & Bruno).",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "variable": [
+    { "key": "token", "value": "" },
+    { "key": "accountId", "value": "123" },
+    { "key": "channelId", "value": "1" },
+    { "key": "phone", "value": "6281234567890" },
+    { "key": "contactName", "value": "Budi Test" },
+    { "key": "contactEntityId", "value": "987654321" },
+    { "key": "roomId", "value": "123456789" },
+    { "key": "linkId", "value": "555666" }
+  ],
+  "auth": {
+    "type": "bearer",
+    "bearer": [
+      { "key": "token", "value": "{{token}}", "type": "string" }
+    ]
+  },
+  "item": [
+    {
+      "name": "0. Auth - GenerateToken",
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "try {",
+              "  const res = pm.response.json();",
+              "  if (res && res.token) {",
+              "    pm.collectionVariables.set('token', res.token);",
+              "  }",
+              "} catch (e) {}"
+            ]
+          }
+        }
+      ],
+      "request": {
+        "auth": { "type": "noauth" },
+        "method": "POST",
+        "header": [
+          { "key": "Content-Type", "value": "application/json" },
+          { "key": "Accept", "value": "application/json" }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"userName\": \"ISI_USERNAME_OR_EMAIL\",\n  \"password\": \"ISI_PASSWORD\"\n}",
+          "options": {
+            "raw": { "language": "json" }
+          }
+        },
+        "url": {
+          "raw": "https://id.nobox.ai/AccountAPI/GenerateToken",
+          "protocol": "https",
+          "host": ["id", "nobox", "ai"],
+          "path": ["AccountAPI", "GenerateToken"]
+        }
+      }
+    },
+    {
+      "name": "1. Get Accounts (Ambil AccId & ChId)",
+      "request": {
+        "method": "POST",
+        "header": [
+          { "key": "Content-Type", "value": "application/json" },
+          { "key": "Accept", "value": "application/json" }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"Skip\": 0,\n  \"Take\": 100\n}",
+          "options": {
+            "raw": { "language": "json" }
+          }
+        },
+        "url": {
+          "raw": "https://id.nobox.ai/Services/Nobox/Account/List",
+          "protocol": "https",
+          "host": ["id", "nobox", "ai"],
+          "path": ["Services", "Nobox", "Account", "List"]
+        }
+      }
+    },
+    {
+      "name": "2. Create Contact",
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "try {",
+              "  const res = pm.response.json();",
+              "  if (res && res.EntityId) {",
+              "    pm.collectionVariables.set('contactEntityId', String(res.EntityId));",
+              "  }",
+              "} catch (e) {}"
+            ]
+          }
+        }
+      ],
+      "request": {
+        "method": "POST",
+        "header": [
+          { "key": "Content-Type", "value": "application/json" },
+          { "key": "Accept", "value": "application/json" }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"Entity\": {\n    \"Name\": \"{{contactName}}\",\n    \"Category\": \"General\"\n  }\n}",
+          "options": {
+            "raw": { "language": "json" }
+          }
+        },
+        "url": {
+          "raw": "https://id.nobox.ai/Services/Nobox/Contact/Create",
+          "protocol": "https",
+          "host": ["id", "nobox", "ai"],
+          "path": ["Services", "Nobox", "Contact", "Create"]
+        }
+      }
+    },
+    {
+      "name": "3. Create New Room (Manual To: 3)",
+      "request": {
+        "method": "POST",
+        "header": [
+          { "key": "Content-Type", "value": "application/json" },
+          { "key": "Accept", "value": "application/json" }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"AccId\": {{accountId}},\n  \"ChId\": {{channelId}},\n  \"LinkId\": 0,\n  \"GrpId\": 0,\n  \"Chat\": 0,\n  \"CtId\": 0,\n  \"Manual\": \"{{phone}}\",\n  \"To\": 3\n}",
+          "options": {
+            "raw": { "language": "json" }
+          }
+        },
+        "url": {
+          "raw": "https://id.nobox.ai/Inbox/CreateNewRoom",
+          "protocol": "https",
+          "host": ["id", "nobox", "ai"],
+          "path": ["Inbox", "CreateNewRoom"]
+        }
+      }
+    },
+    {
+      "name": "4. Update Chatroom (CtRealNm & CtRealId)",
+      "request": {
+        "method": "POST",
+        "header": [
+          { "key": "Content-Type", "value": "application/json" },
+          { "key": "Accept", "value": "application/json" }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"EntityId\": {{roomId}},\n  \"Entity\": {\n    \"CtRealNm\": \"{{contactName}}\",\n    \"CtRealId\": {{contactEntityId}}\n  }\n}",
+          "options": {
+            "raw": { "language": "json" }
+          }
+        },
+        "url": {
+          "raw": "https://id.nobox.ai/Services/Chat/Chatrooms/Update",
+          "protocol": "https",
+          "host": ["id", "nobox", "ai"],
+          "path": ["Services", "Chat", "Chatrooms", "Update"]
+        }
+      }
+    },
+    {
+      "name": "5. Assign ContactReal to Room",
+      "request": {
+        "method": "POST",
+        "header": [
+          { "key": "Content-Type", "value": "application/json" },
+          { "key": "Accept", "value": "application/json" }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"RoomId\": {{roomId}},\n  \"ContactId\": {{contactEntityId}}\n}",
+          "options": {
+            "raw": { "language": "json" }
+          }
+        },
+        "url": {
+          "raw": "https://id.nobox.ai/Services/Chat/ContactReal/Assign",
+          "protocol": "https",
+          "host": ["id", "nobox", "ai"],
+          "path": ["Services", "Chat", "ContactReal", "Assign"]
+        }
+      }
+    },
+    {
+      "name": "6. Detail Room (Cek CtId, CtRealId, CtRealNm, CtIdExt)",
+      "request": {
+        "method": "POST",
+        "header": [
+          { "key": "Content-Type", "value": "application/json" },
+          { "key": "Accept", "value": "application/json" }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"EntityId\": {{roomId}}\n}",
+          "options": {
+            "raw": { "language": "json" }
+          }
+        },
+        "url": {
+          "raw": "https://id.nobox.ai/Services/Chat/Chatrooms/DetailRoom",
+          "protocol": "https",
+          "host": ["id", "nobox", "ai"],
+          "path": ["Services", "Chat", "Chatrooms", "DetailRoom"]
+        }
+      }
+    },
+    {
+      "name": "7. Update Chatlinkcontacts (Name, IdExt, CtRealId)",
+      "request": {
+        "method": "POST",
+        "header": [
+          { "key": "Content-Type", "value": "application/json" },
+          { "key": "Accept", "value": "application/json" }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"EntityId\": {{linkId}},\n  \"Entity\": {\n    \"Name\": \"{{contactName}}\",\n    \"IdExt\": \"{{phone}}\",\n    \"CtRealId\": {{contactEntityId}}\n  }\n}",
+          "options": {
+            "raw": { "language": "json" }
+          }
+        },
+        "url": {
+          "raw": "https://id.nobox.ai/Services/Chat/Chatlinkcontacts/Update",
+          "protocol": "https",
+          "host": ["id", "nobox", "ai"],
+          "path": ["Services", "Chat", "Chatlinkcontacts", "Update"]
+        }
+      }
+    },
+    {
+      "name": "8. Send Message (Inbox/Send)",
+      "request": {
+        "method": "POST",
+        "header": [
+          { "key": "Content-Type", "value": "application/json" },
+          { "key": "Accept", "value": "application/json" }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"Body\": \"Tes kirim pesan\",\n  \"BodyType\": 1,\n  \"ChannelId\": {{channelId}},\n  \"AccountIds\": \"{{accountId}}\",\n  \"Attachment\": \"\",\n  \"ExtId\": \"{{phone}}\",\n  \"LinkId\": {{linkId}}\n}",
+          "options": {
+            "raw": { "language": "json" }
+          }
+        },
+        "url": {
+          "raw": "https://id.nobox.ai/Inbox/Send?Id={{roomId}}",
+          "protocol": "https",
+          "host": ["id", "nobox", "ai"],
+          "path": ["Inbox", "Send"],
+          "query": [
+            { "key": "Id", "value": "{{roomId}}" }
+          ]
+        }
+      }
+    }
+  ]
+}

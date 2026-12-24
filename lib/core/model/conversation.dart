@@ -1,6 +1,32 @@
 import 'dart:convert';
 import 'message.dart';
 
+/// Membaca flag boolean dari API yang bisa berupa int, bool, atau string.
+bool parseFlagValue(dynamic value) {
+  if (value == null) return false;
+  if (value is bool) return value;
+  if (value is num) return value != 0;
+  final normalized = value.toString().trim().toLowerCase();
+  return normalized == '1' ||
+      normalized == 'true' ||
+      normalized == 'yes' ||
+      normalized == 'ya';
+}
+
+/// Mengambil nilai flag Need Reply dari payload room (flat maupun nested).
+/// Mengembalikan null jika field tidak ada agar pemanggil bisa mempertahankan state lama.
+bool? extractNeedReplyFlag(dynamic data) {
+  if (data is! Map) return null;
+  for (final key in const ['IsNeedReply', 'NeedReply', 'isNeedReply']) {
+    if (data.containsKey(key) && data[key] != null) {
+      return parseFlagValue(data[key]);
+    }
+  }
+  final nested = data['Room'];
+  if (nested is Map) return extractNeedReplyFlag(nested);
+  return null;
+}
+
 // =====================================================================
 // FITUR: Model Percakapan (Conversation/Chatroom)
 // FILE: lib/core/model/conversation.dart
@@ -8,7 +34,6 @@ import 'message.dart';
 // FUNGSI: Class model untuk menampung data list chat/room di halaman utama chat
 // =====================================================================
 class Conversation {
-
   // DEBUG: Static log buffer for API analysis
   static final List<String> _debugApiLog = [];
   static void dumpDebugLog() {
@@ -29,7 +54,8 @@ class Conversation {
   }
 
   final String id;
-  final String contactId; // CtId dari Chatrooms/List — dibutuhkan untuk Inbox/Send dan Inbox/Get
+  final String
+  contactId; // CtId dari Chatrooms/List — dibutuhkan untuk Inbox/Send dan Inbox/Get
   final String participantEmail;
   final String lastMessage;
   final String lastMessageTime;
@@ -50,6 +76,7 @@ class Conversation {
   final bool isBlocked;
   final bool isLastMessageFromMe;
   final bool needReply;
+  final bool muteAiAgent;
   final String accountId;
   final String ctRealId;
   final String link;
@@ -59,7 +86,8 @@ class Conversation {
   final String groupId;
   final String sdrMsg; // "me" (agent), "you" (customer)
   final String extId; // CtIdExt / ExtId - Telegram user ID or phone number
-  final String idExt; // IDEXT berasal dari data Link (Chatlinkcontacts / LeadLinks), bukan Contact
+  final String
+  idExt; // IDEXT berasal dari data Link (Chatlinkcontacts / LeadLinks), bukan Contact
   final String? accountNoteCondition;
 
   Conversation({
@@ -85,6 +113,7 @@ class Conversation {
     this.isBlocked = false,
     this.isLastMessageFromMe = false,
     this.needReply = false,
+    this.muteAiAgent = false,
     this.accountId = '',
     this.ctRealId = '',
     this.link = '',
@@ -114,9 +143,16 @@ class Conversation {
 
     if (tagsData != null) {
       if (tagsData is List) {
-        parsedTags = tagsData.map((e) => cleanTag(e.toString().trim())).where((e) => e.isNotEmpty).toList();
+        parsedTags = tagsData
+            .map((e) => cleanTag(e.toString().trim()))
+            .where((e) => e.isNotEmpty)
+            .toList();
       } else if (tagsData is String && tagsData.isNotEmpty) {
-        parsedTags = tagsData.split(',').map((e) => cleanTag(e.trim())).where((e) => e.isNotEmpty).toList();
+        parsedTags = tagsData
+            .split(',')
+            .map((e) => cleanTag(e.trim()))
+            .where((e) => e.isNotEmpty)
+            .toList();
       } else if (tagsData is int || tagsData is double) {
         parsedTags = [cleanTag(tagsData.toString())];
       }
@@ -136,11 +172,16 @@ class Conversation {
       }
       final st = stValue is int ? stValue : int.tryParse(stValue.toString());
       switch (st) {
-        case 1: return 'Unassigned';
-        case 2: return 'Assigned';
-        case 3: return 'Resolved';
-        case 4: return 'Archived';
-        default: return 'Unassigned';
+        case 1:
+          return 'Unassigned';
+        case 2:
+          return 'Assigned';
+        case 3:
+          return 'Resolved';
+        case 4:
+          return 'Archived';
+        default:
+          return 'Unassigned';
       }
     }
 
@@ -186,7 +227,8 @@ class Conversation {
     } else if (rawTagsIdsData != null) {
       rawTagsIds = rawTagsIdsData.toString();
     }
-    final rawFnId = getValue(['FnId', 'fn_id', 'fnId', 'FunnelId'])?.toString() ?? '';
+    final rawFnId =
+        getValue(['FnId', 'fn_id', 'fnId', 'FunnelId'])?.toString() ?? '';
     final rawFnName = getValue(['FnNm', 'fn_nm', 'Fn', 'fn'])?.toString() ?? '';
 
     // FIX: Prioritaskan LastMsg jika berisi teks pesan yang nyata (bukan placeholder media generik).
@@ -202,7 +244,8 @@ class Conversation {
       if (str1.startsWith('{') || str1.startsWith('[')) return str1;
 
       final lower1 = str1.toLowerCase();
-      final isGenericPlaceholder = lower1.isEmpty ||
+      final isGenericPlaceholder =
+          lower1.isEmpty ||
           lower1 == 'null' ||
           lower1 == 'document(empty)' ||
           lower1 == 'voice(empty)' ||
@@ -224,7 +267,8 @@ class Conversation {
           lower1 == '🎤 pesan suara';
 
       // Jika str1 adalah placeholder generik dan str2 memiliki payload JSON media, pakai str2
-      if (isGenericPlaceholder && (str2.startsWith('{') || str2.startsWith('['))) {
+      if (isGenericPlaceholder &&
+          (str2.startsWith('{') || str2.startsWith('['))) {
         return str2;
       }
 
@@ -239,7 +283,7 @@ class Conversation {
 
     String finalLastMessage = resolveLastMessage(
       getValue(['LastMsg', 'last_message']),
-      getValue(['Category'])
+      getValue(['Category']),
     );
 
     // FIX: Ekstrak teks terbaca jika berupa JSON edit/protocol message
@@ -255,10 +299,14 @@ class Conversation {
     }
 
     // FIX: Normalisasi LastMessageType dan LastMessage agar Voice Note & Media tidak berubah menjadi "Lampiran" / Teks biasa
-    String? rawLastMessageType = getValue(['LastMessageType', 'last_message_type'])?.toString();
+    String? rawLastMessageType = getValue([
+      'LastMessageType',
+      'last_message_type',
+    ])?.toString();
     final lower = finalLastMessage.trim().toLowerCase();
 
-    final isGenericMediaWord = lower.isEmpty ||
+    final isGenericMediaWord =
+        lower.isEmpty ||
         lower == 'null' ||
         lower == 'document(empty)' ||
         lower == 'voice(empty)' ||
@@ -278,7 +326,8 @@ class Conversation {
         lower == 'image' ||
         lower == 'video';
 
-    final isAudioLastMsg = lower.contains('🎤') ||
+    final isAudioLastMsg =
+        lower.contains('🎤') ||
         lower.contains('pesan suara') ||
         lower.contains('voice note') ||
         lower.contains('.ogg') ||
@@ -289,12 +338,17 @@ class Conversation {
         lower.contains('voice_') ||
         lower == 'voice(empty)';
 
-    if (isAudioLastMsg || rawLastMessageType == '2' || rawLastMessageType == 'voice' || rawLastMessageType == 'audio') {
+    if (isAudioLastMsg ||
+        rawLastMessageType == '2' ||
+        rawLastMessageType == 'voice' ||
+        rawLastMessageType == 'audio') {
       rawLastMessageType = '2';
       if (isGenericMediaWord || finalLastMessage.isEmpty) {
         finalLastMessage = '🎤 Pesan Suara';
       }
-    } else if (rawLastMessageType == '3' || rawLastMessageType == 'photo' || rawLastMessageType == 'image') {
+    } else if (rawLastMessageType == '3' ||
+        rawLastMessageType == 'photo' ||
+        rawLastMessageType == 'image') {
       if (isGenericMediaWord || finalLastMessage.isEmpty) {
         finalLastMessage = '📷 Foto';
       }
@@ -302,15 +356,20 @@ class Conversation {
       if (isGenericMediaWord || finalLastMessage.isEmpty) {
         finalLastMessage = '🎬 Video';
       }
-    } else if (rawLastMessageType == '16' || rawLastMessageType == '17' || rawLastMessageType == 'sticker') {
+    } else if (rawLastMessageType == '16' ||
+        rawLastMessageType == '17' ||
+        rawLastMessageType == 'sticker') {
       if (isGenericMediaWord || finalLastMessage.isEmpty) {
         finalLastMessage = '🌟 Sticker';
       }
-    } else if (rawLastMessageType == '5' || rawLastMessageType == 'document' || rawLastMessageType == 'file') {
+    } else if (rawLastMessageType == '5' ||
+        rawLastMessageType == 'document' ||
+        rawLastMessageType == 'file') {
       if (isGenericMediaWord || finalLastMessage.isEmpty) {
         finalLastMessage = '📄 Dokumen';
       }
-    } else if (!finalLastMessage.startsWith('{') && !finalLastMessage.startsWith('[')) {
+    } else if (!finalLastMessage.startsWith('{') &&
+        !finalLastMessage.startsWith('[')) {
       // Hanya jika pesan adalah teks nyata (bukan kata generik seperti 'Lampiran' atau 'Document'),
       // kita perbaiki tipe jika server nyangkut di tipe media
       if (!isGenericMediaWord && lower.isNotEmpty) {
@@ -329,9 +388,39 @@ class Conversation {
 
     // Helper untuk mendeteksi apakah obrolan benar-benar Group atau Private (individu)
     bool resolveIsGroup() {
-      final chNm = (getValue(['ChNm', 'ChannelName', 'chnm', 'ChId', 'ch_id', 'Channel'])?.toString() ?? '').trim().toLowerCase();
-      final idStr = (getValue(['Id', 'id', 'RoomId', 'room_id'])?.toString() ?? '').trim().toLowerCase();
-      final contactStr = (getValue(['CtRealId', 'ct_real_id', 'CtId', 'ContactId', 'IdLink', 'LinkId', 'LinkTmp', 'Link', 'CtIdExt', 'ExtId', 'IdExt'])?.toString() ?? '').trim().toLowerCase();
+      final chNm =
+          (getValue([
+                    'ChNm',
+                    'ChannelName',
+                    'chnm',
+                    'ChId',
+                    'ch_id',
+                    'Channel',
+                  ])?.toString() ??
+                  '')
+              .trim()
+              .toLowerCase();
+      final idStr =
+          (getValue(['Id', 'id', 'RoomId', 'room_id'])?.toString() ?? '')
+              .trim()
+              .toLowerCase();
+      final contactStr =
+          (getValue([
+                    'CtRealId',
+                    'ct_real_id',
+                    'CtId',
+                    'ContactId',
+                    'IdLink',
+                    'LinkId',
+                    'LinkTmp',
+                    'Link',
+                    'CtIdExt',
+                    'ExtId',
+                    'IdExt',
+                  ])?.toString() ??
+                  '')
+              .trim()
+              .toLowerCase();
       final combined = '$chNm $idStr $contactStr';
 
       // 1. ATURAN PRIVATE CHAT WHATSAPP / IDENTIFIER PRIBADI:
@@ -341,30 +430,57 @@ class Conversation {
       }
 
       // 2. PENANDA TIPE EKSPLISIT DARI API (RoomType, ConversationType, ChatType, Type):
-      final typeVal = (getValue([
-        'RoomType', 'room_type', 'Roomtype', 'roomType',
-        'ConversationType', 'conversation_type', 'conversationType',
-        'ChatType', 'chat_type', 'Type', 'type'
-      ])?.toString() ?? '').trim().toLowerCase();
-      if (typeVal == 'private' || typeVal == 'personal' || typeVal == 'user' || 
-          typeVal == 'contact' || typeVal == 'direct' || typeVal == 'single' ||
+      final typeVal =
+          (getValue([
+                    'RoomType',
+                    'room_type',
+                    'Roomtype',
+                    'roomType',
+                    'ConversationType',
+                    'conversation_type',
+                    'conversationType',
+                    'ChatType',
+                    'chat_type',
+                    'Type',
+                    'type',
+                  ])?.toString() ??
+                  '')
+              .trim()
+              .toLowerCase();
+      if (typeVal == 'private' ||
+          typeVal == 'personal' ||
+          typeVal == 'user' ||
+          typeVal == 'contact' ||
+          typeVal == 'direct' ||
+          typeVal == 'single' ||
           typeVal == 'individual') {
         return false;
       }
-      if (typeVal == 'group' || typeVal == 'grup' || typeVal == 'groupchat' || 
+      if (typeVal == 'group' ||
+          typeVal == 'grup' ||
+          typeVal == 'groupchat' ||
           typeVal == 'channel') {
         return true;
       }
       final typeInt = int.tryParse(typeVal);
       if (typeInt != null) {
-        if (typeInt == 1) return false; // 1 = Direct/Personal (sesuai kontrak To: 1 = Contact)
-        if (typeInt == 2) return true;  // 2 = Group
+        if (typeInt == 1)
+          return false; // 1 = Direct/Personal (sesuai kontrak To: 1 = Contact)
+        if (typeInt == 2) return true; // 2 = Group
       }
 
       // 3. FLAG RESMI IsGrp / IsGroup / Chat DARI SERVER NOBOX (Chatrooms):
       // Jika server secara eksplisit mengembalikan 0 atau false, obrolan ini PASTI chat pribadi!
-      final grpFlag = getValue(['IsGrp', 'IsGroup', 'is_group', 'isGroup', 'IsGroupChat']);
-      if (grpFlag != null && grpFlag.toString().trim().isNotEmpty && grpFlag.toString().trim().toLowerCase() != 'null') {
+      final grpFlag = getValue([
+        'IsGrp',
+        'IsGroup',
+        'is_group',
+        'isGroup',
+        'IsGroupChat',
+      ]);
+      if (grpFlag != null &&
+          grpFlag.toString().trim().isNotEmpty &&
+          grpFlag.toString().trim().toLowerCase() != 'null') {
         final strFlag = grpFlag.toString().trim().toLowerCase();
         if (strFlag == '1' || strFlag == 'true') return true;
         if (strFlag == '0' || strFlag == 'false') return false;
@@ -376,8 +492,16 @@ class Conversation {
       }
 
       // 5. ATURAN TELEGRAM: Di Telegram, Grup selalu ber-ID negatif (awalan tanda minus '-').
-      final isTelegram = chNm.contains('telegram') || chNm.contains('tg') || chNm == '2' || combined.contains('telegram');
-      final roomGrpIdVal = (json['GrpId'] ?? (json['Room'] is Map ? (json['Room'] as Map)['GrpId'] : null))?.toString().trim();
+      final isTelegram =
+          chNm.contains('telegram') ||
+          chNm.contains('tg') ||
+          chNm == '2' ||
+          combined.contains('telegram');
+      final roomGrpIdVal =
+          (json['GrpId'] ??
+                  (json['Room'] is Map ? (json['Room'] as Map)['GrpId'] : null))
+              ?.toString()
+              .trim();
       if (isTelegram) {
         if (idStr.startsWith('-') ||
             contactStr.startsWith('-') ||
@@ -389,8 +513,16 @@ class Conversation {
       // 6. VALIDASI LEVEL ROOM (Bukan dari Contact / ContactReal):
       // Di NoBox, room pribadi memiliki CtId / ContactId > 0 dan GrpId = 0/null.
       // Room grup memiliki GrpId > 0 dan CtId = 0/null.
-      final roomCtId = json['CtId'] ?? json['ContactId'] ?? (json['Room'] is Map ? ((json['Room'] as Map)['CtId'] ?? (json['Room'] as Map)['ContactId']) : null);
-      final rCtInt = roomCtId != null ? int.tryParse(roomCtId.toString().trim()) : null;
+      final roomCtId =
+          json['CtId'] ??
+          json['ContactId'] ??
+          (json['Room'] is Map
+              ? ((json['Room'] as Map)['CtId'] ??
+                    (json['Room'] as Map)['ContactId'])
+              : null);
+      final rCtInt = roomCtId != null
+          ? int.tryParse(roomCtId.toString().trim())
+          : null;
       final rGrpInt = roomGrpIdVal != null ? int.tryParse(roomGrpIdVal) : null;
 
       if (rCtInt != null && rCtInt > 0 && (rGrpInt == null || rGrpInt == 0)) {
@@ -402,35 +534,88 @@ class Conversation {
       }
 
       // 7. Cek nama grup HANYA di level Room (bukan nama grup kategori kontak):
-      final roomGrpName = (json['GroupNm'] ?? json['GroupName'] ?? (json['Room'] is Map ? ((json['Room'] as Map)['GroupNm'] ?? (json['Room'] as Map)['GroupName']) : null))?.toString().trim();
-      if (roomGrpName != null && roomGrpName.isNotEmpty && roomGrpName != '0' && roomGrpName.toLowerCase() != 'null' && !roomGrpName.startsWith('{') && (rCtInt == null || rCtInt == 0)) {
+      final roomGrpName =
+          (json['GroupNm'] ??
+                  json['GroupName'] ??
+                  (json['Room'] is Map
+                      ? ((json['Room'] as Map)['GroupNm'] ??
+                            (json['Room'] as Map)['GroupName'])
+                      : null))
+              ?.toString()
+              .trim();
+      if (roomGrpName != null &&
+          roomGrpName.isNotEmpty &&
+          roomGrpName != '0' &&
+          roomGrpName.toLowerCase() != 'null' &&
+          !roomGrpName.startsWith('{') &&
+          (rCtInt == null || rCtInt == 0)) {
         return true;
       }
 
       return false;
     }
 
-    bool isLastFromMe = 
-        getValue(['is_last_message_from_me', 'IsMeLast']) == true ||
-        getValue(['is_last_message_from_me', 'IsMeLast']) == 1 ||
-        getValue(['SdrMsg', 'sdr_msg', 'Sdr'])?.toString().toLowerCase() == 'me';
+    bool isLastFromMe =
+        parseFlagValue(getValue(['is_last_message_from_me', 'IsMeLast'])) ||
+        getValue(['SdrMsg', 'sdr_msg', 'Sdr'])?.toString().toLowerCase() ==
+            'me';
 
-    int rawUc = int.tryParse(getValue(['Uc', 'uc', 'UC', 'unread_count', 'UnreadCount', 'Unread', 'unread', 'UnreadMsg', 'UnreadMsgs'])?.toString() ?? '') ?? 0;
+    int rawUc =
+        int.tryParse(
+          getValue([
+                'Uc',
+                'uc',
+                'UC',
+                'unread_count',
+                'UnreadCount',
+                'Unread',
+                'unread',
+                'UnreadMsg',
+                'UnreadMsgs',
+              ])?.toString() ??
+              '',
+        ) ??
+        0;
     if (isLastFromMe) {
       rawUc = 0;
     }
 
     String resolveParticipantName() {
       const candidateKeys = [
-        'CtRealNm', 'CtNm', 'Nm', 'nm', 'Ct', 'Name',
-        'FullName', 'fullName', 'ContactName', 'contact_name',
-        'LinkNm', 'LinkName', 'link_name', 'pushName', 'Title',
-        'participant_email', 'GroupNm', 'GroupName', 'group_name', 'Grp',
+        'CtRealNm',
+        'CtNm',
+        'Nm',
+        'nm',
+        'Ct',
+        'Name',
+        'FullName',
+        'fullName',
+        'ContactName',
+        'contact_name',
+        'LinkNm',
+        'LinkName',
+        'link_name',
+        'pushName',
+        'Title',
+        'participant_email',
+        'CtTmp',
+        'LinkTmp',
+        'CtIdExt',
+        'ExtId',
+        'IdExt',
+        'GroupNm',
+        'GroupName',
+        'group_name',
+        'Grp',
       ];
       String? firstAny;
       for (final k in candidateKeys) {
         final val = getValue([k])?.toString().trim();
-        if (val != null && val.isNotEmpty && val != 'null') {
+        final lower = val?.toLowerCase();
+        if (val != null &&
+            val.isNotEmpty &&
+            lower != 'null' &&
+            lower != 'undefined') {
           firstAny ??= val;
           // Prioritaskan nama kontak asli dibandingkan nomor telepon mentah
           final isRawPhone = RegExp(r'^\+?[0-9\s\-()]+$').hasMatch(val);
@@ -448,21 +633,47 @@ class Conversation {
       id: getValue(['Id', 'id', 'RoomId', 'room_id'])?.toString() ?? '',
       // FIX: contactId harus HANYA berisi database ID (CtId, IdLink, LinkId), BUKAN phone number (ExtId) atau JID (IdAlias)
       // ExtId dan IdAlias adalah identitas di channel eksternal (WA/Telegram), bukan IdLink internal database
-      contactId: getValue(['CtId', 'IdLink', 'LinkId', 'IdContact', 'ContactId'])?.toString() ?? '',
+      contactId:
+          getValue([
+            'CtId',
+            'IdLink',
+            'LinkId',
+            'IdContact',
+            'ContactId',
+          ])?.toString() ??
+          '',
       participantEmail: resolveParticipantName(),
       lastMessage: finalLastMessage,
       lastMessageTime: getValue(['TimeMsg', 'In', 'last_message_time']) ?? '',
       unreadCount: rawUc,
       status: resolveStatus(json['St'] ?? getValue(['Status', 'status'])),
-      agentName: getValue(['AssignedAgentName', 'AgentName', 'agent_name']) ?? '',
+      agentName:
+          getValue(['AssignedAgentName', 'AgentName', 'agent_name']) ?? '',
       tags: parsedTags,
       avatarUrl: _resolveAvatarUrl(json),
       lastMessageType: rawLastMessageType,
       channelName: _resolveChannelName(json),
       channelType: getValue(['ChNm', 'ChannelName', 'chnm'])?.toString() ?? '',
-      isPinned: json['IsPin'] == 2 || json['is_pinned'] == true,
+      isPinned:
+          json['IsPin'] == 2 ||
+          json['IsPin'] == '2' ||
+          json['IsPin'] == true ||
+          json['is_pinned'] == true,
       chId: getValue(['ChId', 'ch_id'])?.toString() ?? '',
-      accountId: getValue(['IdAccount', 'idAccount', 'AccId', 'acc_id', 'AccountId', 'accountId', 'ChAccId', 'ch_acc_id', 'To', 'to'])?.toString() ?? '',
+      accountId:
+          getValue([
+            'IdAccount',
+            'idAccount',
+            'AccId',
+            'acc_id',
+            'AccountId',
+            'accountId',
+            'ChAccId',
+            'ch_acc_id',
+            'To',
+            'to',
+          ])?.toString() ??
+          '',
       funnel: rawFnName,
       tagsIds: rawTagsIds,
       funnelId: rawFnId,
@@ -471,40 +682,123 @@ class Conversation {
       isLastMessageFromMe: isLastFromMe,
       needReply: isLastFromMe
           ? false
-          : (json['NeedReply'] == 1 || 
-              json['NeedReply'] == true || 
-              json['IsNeedReply'] == 1 || 
-              json['IsNeedReply'] == true ||
-              json['isNeedReply'] == 1 ||
-              json['isNeedReply'] == true),
+          : (parseFlagValue(getValue(['NeedReply'])) ||
+                parseFlagValue(getValue(['IsNeedReply'])) ||
+                parseFlagValue(getValue(['isNeedReply']))),
+      muteAiAgent: parseFlagValue(
+        getValue([
+          'IsMuteBot',
+          'isMuteBot',
+          'is_mute_bot',
+          'MuteBot',
+          'muteAiAgent',
+        ]),
+      ),
       ctRealId: getValue(['CtRealId', 'ct_real_id'])?.toString() ?? '',
-      link: getValue(['IdLink', 'LinkId', 'CtId', 'IdContact', 'CtIdExt', 'ExtId', 'IdAlias', 'LinkTmp', 'LinkNm', 'LinkName', 'link_name', 'Link'])?.toString() ?? '',
-      campaign: getValue(['CmpNm', 'CampaignNm', 'CampaignName', 'campaign_name', 'Campaign'])?.toString() ?? '',
-      deal: getValue(['DealNm', 'DealName', 'deal_name', 'Deal'])?.toString() ?? '',
+      link:
+          getValue([
+            'IdLink',
+            'LinkId',
+            'CtId',
+            'IdContact',
+            'CtIdExt',
+            'ExtId',
+            'IdAlias',
+            'LinkTmp',
+            'LinkNm',
+            'LinkName',
+            'link_name',
+            'Link',
+          ])?.toString() ??
+          '',
+      campaign:
+          getValue([
+            'CmpNm',
+            'CampaignNm',
+            'CampaignName',
+            'campaign_name',
+            'Campaign',
+          ])?.toString() ??
+          '',
+      deal:
+          getValue(['DealNm', 'DealName', 'deal_name', 'Deal'])?.toString() ??
+          '',
       // GroupName dan GroupId HANYA diisi jika percakapan ini benar-benar grup (bukan chat pribadi)
       groupName: isResolvedGroup
-          ? ((json['GroupNm'] ?? json['GroupName'] ?? (json['Room'] is Map ? ((json['Room'] as Map)['GroupNm'] ?? (json['Room'] as Map)['GroupName']) : null))?.toString().trim() ?? '')
+          ? () {
+              final rawGrpNm =
+                  (json['GroupNm'] ??
+                          json['GroupName'] ??
+                          (json['Room'] is Map
+                              ? ((json['Room'] as Map)['GroupNm'] ??
+                                    (json['Room'] as Map)['GroupName'])
+                              : null))
+                      ?.toString()
+                      .trim() ??
+                  '';
+              final lowerGrpNm = rawGrpNm.toLowerCase();
+              if (rawGrpNm.isNotEmpty &&
+                  lowerGrpNm != 'null' &&
+                  lowerGrpNm != 'undefined') {
+                return rawGrpNm;
+              }
+              final fallbackName = resolveParticipantName();
+              return fallbackName == 'Unknown' ? '' : fallbackName;
+            }()
           : '',
       groupId: isResolvedGroup
           ? () {
-              final g = json['GrpId'] ?? json['GroupId'] ?? (json['Room'] is Map ? ((json['Room'] as Map)['GrpId'] ?? (json['Room'] as Map)['GroupId']) : null);
-              if (g != null && g.toString() != '0' && g.toString() != 'null') {
-                final gInt = int.tryParse(g.toString().trim());
+              final g =
+                  json['GrpId'] ??
+                  json['GroupId'] ??
+                  (json['Room'] is Map
+                      ? ((json['Room'] as Map)['GrpId'] ??
+                            (json['Room'] as Map)['GroupId'])
+                      : null);
+              final gStr = g?.toString().trim() ?? '';
+              final gLower = gStr.toLowerCase();
+              if (gStr.isNotEmpty &&
+                  gStr != '0' &&
+                  gLower != 'null' &&
+                  gLower != 'undefined') {
+                final gInt = int.tryParse(gStr);
                 // FIX: Telegram group IDs adalah angka negatif (gInt != 0, bukan gInt > 0)
                 if (gInt != null && gInt != 0) return gInt.toString();
-                final str = g.toString().trim();
-                if (str.isNotEmpty && str != '0' && str != 'null') return str;
+                return gStr;
               }
               // Fallback untuk Telegram group: periksa apakah CtRealId atau RoomId merupakan ID negatif
-              final ctReal = (json['CtRealId'] ?? (json['Room'] is Map ? (json['Room'] as Map)['CtRealId'] : null))?.toString().trim() ?? '';
+              final ctReal =
+                  (json['CtRealId'] ??
+                          (json['Room'] is Map
+                              ? (json['Room'] as Map)['CtRealId']
+                              : null))
+                      ?.toString()
+                      .trim() ??
+                  '';
               if (ctReal.startsWith('-')) return ctReal;
-              final roomIdVal = (json['Id'] ?? json['RoomId'] ?? (json['Room'] is Map ? (json['Room'] as Map)['Id'] : null))?.toString().trim() ?? '';
+              final roomIdVal =
+                  (json['Id'] ??
+                          json['RoomId'] ??
+                          (json['Room'] is Map
+                              ? (json['Room'] as Map)['Id']
+                              : null))
+                      ?.toString()
+                      .trim() ??
+                  '';
               if (roomIdVal.startsWith('-')) return roomIdVal;
               return '';
             }()
           : '',
       sdrMsg: getValue(['SdrMsg', 'sdr_msg', 'Sdr'])?.toString().trim() ?? '',
-      extId: getValue(['CtIdExt', 'ExtId', 'IdExt', 'ct_id_ext', 'ctIdExt'])?.toString().trim() ?? '',
+      extId:
+          getValue([
+            'CtIdExt',
+            'ExtId',
+            'IdExt',
+            'ct_id_ext',
+            'ctIdExt',
+          ])?.toString().trim() ??
+          '',
       idExt: () {
         // IDEXT harus diambil secara ketat dari data Link (Chatlinkcontacts / LeadLinks), BUKAN dari data Contact.
         // 1. Cek dari objek Contact (Link pada Chatroom)
@@ -517,9 +811,17 @@ class Conversation {
           final extraRaw = c['Extra'];
           if (extraRaw != null) {
             try {
-              final extraMap = extraRaw is String ? jsonDecode(extraRaw) : extraRaw;
+              final extraMap = extraRaw is String
+                  ? jsonDecode(extraRaw)
+                  : extraRaw;
               if (extraMap is Map) {
-                final ext = (extraMap['ExtId'] ?? extraMap['Username'] ?? extraMap['Phone'])?.toString().trim() ?? '';
+                final ext =
+                    (extraMap['ExtId'] ??
+                            extraMap['Username'] ??
+                            extraMap['Phone'])
+                        ?.toString()
+                        .trim() ??
+                    '';
                 if (ext.isNotEmpty && ext != 'null') return ext;
               }
             } catch (_) {}
@@ -528,26 +830,44 @@ class Conversation {
           if (cLinkTmp.isNotEmpty && cLinkTmp != 'null') return cLinkTmp;
         }
         // 2. Cek dari field Link pada level room (CtIdExt, IdExt, ExtId, LinkTmp)
-        final rootExt = (json['CtIdExt'] ?? json['IdExt'] ?? json['ExtId'])?.toString().trim() ?? '';
+        final rootExt =
+            (json['CtIdExt'] ?? json['IdExt'] ?? json['ExtId'])
+                ?.toString()
+                .trim() ??
+            '';
         if (rootExt.isNotEmpty && rootExt != 'null') return rootExt;
-        final rootLink = (json['LinkTmp'] ?? json['Link'])?.toString().trim() ?? '';
-        if (rootLink.isNotEmpty && rootLink != 'null' && !rootLink.startsWith('{') && !rootLink.contains('default')) {
+        final rootLink =
+            (json['LinkTmp'] ?? json['Link'])?.toString().trim() ?? '';
+        if (rootLink.isNotEmpty &&
+            rootLink != 'null' &&
+            !rootLink.startsWith('{') &&
+            !rootLink.contains('default')) {
           return rootLink;
         }
         // JANGAN fallback ke nomor telepon kontak (ContactReal) jika tidak ada IDEXT dari Link!
         return '';
       }(),
-      accountNoteCondition: getValue(['NoteCondition', 'noteCondition', 'Note_Condition', 'note_condition'])?.toString(),
+      accountNoteCondition: getValue([
+        'NoteCondition',
+        'noteCondition',
+        'Note_Condition',
+        'note_condition',
+      ])?.toString(),
     );
 
     // DEBUG: Accumulate raw API values for analysis
-    final _dbgName = getValue(['CtRealNm', 'CtNm', 'Nm', 'nm', 'Ct', 'Name'])?.toString() ?? '?';
+    final _dbgName =
+        getValue(['CtRealNm', 'CtNm', 'Nm', 'nm', 'Ct', 'Name'])?.toString() ??
+        '?';
     final _dbgIsMe = json['IsMe'];
     final _dbgLastIsMe = json['LastIsMe'];
     final _dbgSdrMsg = getValue(['SdrMsg', 'sdr_msg', 'Sdr']);
     final _dbgNeedReply = json['NeedReply'] ?? json['IsNeedReply'];
-    final _dbgLastMsg = (conv.lastMessage.length > 20) ? conv.lastMessage.substring(0, 20) : conv.lastMessage;
-    final line = 'CONV [$_dbgName] IsMe=$_dbgIsMe(${_dbgIsMe.runtimeType}) LastIsMe=$_dbgLastIsMe SdrMsg=$_dbgSdrMsg NeedReply=$_dbgNeedReply => fromMe=${conv.isLastMessageFromMe} | msg=$_dbgLastMsg';
+    final _dbgLastMsg = (conv.lastMessage.length > 20)
+        ? conv.lastMessage.substring(0, 20)
+        : conv.lastMessage;
+    final line =
+        'CONV [$_dbgName] IsMe=$_dbgIsMe(${_dbgIsMe.runtimeType}) LastIsMe=$_dbgLastIsMe SdrMsg=$_dbgSdrMsg NeedReply=$_dbgNeedReply => fromMe=${conv.isLastMessageFromMe} | msg=$_dbgLastMsg';
     _debugApiLog.add(line);
     if (_debugApiLog.length > 200) _debugApiLog.removeAt(0); // Keep last 200
 
@@ -567,6 +887,7 @@ class Conversation {
     String? agentName,
     List<String>? tags,
     String? avatarUrl,
+    bool clearAvatarUrl = false,
     String? lastMessageType,
     String? channelName,
     String? channelType,
@@ -580,6 +901,7 @@ class Conversation {
     bool? isBlocked,
     bool? isLastMessageFromMe,
     bool? needReply,
+    bool? muteAiAgent,
     String? accountId,
     String? ctRealId,
     String? groupId,
@@ -602,7 +924,7 @@ class Conversation {
       status: status ?? this.status,
       agentName: agentName ?? this.agentName,
       tags: tags ?? this.tags,
-      avatarUrl: avatarUrl ?? this.avatarUrl,
+      avatarUrl: clearAvatarUrl ? null : (avatarUrl ?? this.avatarUrl),
       lastMessageType: lastMessageType ?? this.lastMessageType,
       channelName: channelName ?? this.channelName,
       channelType: channelType ?? this.channelType,
@@ -616,6 +938,7 @@ class Conversation {
       isBlocked: isBlocked ?? this.isBlocked,
       isLastMessageFromMe: isLastMessageFromMe ?? this.isLastMessageFromMe,
       needReply: needReply ?? this.needReply,
+      muteAiAgent: muteAiAgent ?? this.muteAiAgent,
       accountId: accountId ?? this.accountId,
       ctRealId: ctRealId ?? this.ctRealId,
       groupId: groupId ?? this.groupId,
@@ -635,14 +958,14 @@ class Conversation {
   static String? _resolveAvatarUrl(Map<String, dynamic> json) {
     // Coba beberapa field sumber avatar sesuai urutan prioritas.
     // PENTING: Kita harus mengecek satu per satu karena ?.toString() pada string
-    // kosong "" mengembalikan "" (bukan null), yang akan memblokir fallback ?? 
+    // kosong "" mengembalikan "" (bukan null), yang akan memblokir fallback ??
     // dan mencegah penggunaan field selanjutnya seperti LinkImg.
     final candidates = [
-      json['Photo'],      // Field utama untuk avatar contact (dari DetailRoom/API)
+      json['Photo'], // Field utama untuk avatar contact (dari DetailRoom/API)
       json['photo'],
-      json['CtImg'],      // Prioritas 2: Info Contact yang diupdate
-      json['LinkImg'],    // Prioritas 3: Link Image bawaan channel / grup (sering dipakai backend)
-      json['GrpImg'],     // Foto profil grup khusus
+      json['CtImg'], // Prioritas 2: Info Contact yang diupdate
+      json['LinkImg'], // Prioritas 3: Link Image bawaan channel / grup (sering dipakai backend)
+      json['GrpImg'], // Foto profil grup khusus
       json['GroupImg'],
       json['GroupPhoto'],
       json['Img'],
@@ -651,8 +974,6 @@ class Conversation {
       json['avatar_url'],
       json['Avatar'],
       json['avatar'],
-      json['UserImage'],
-      json['user_image'],
       json['ProfilePic'],
       json['profile_pic'],
       json['Picture'],
@@ -664,22 +985,32 @@ class Conversation {
     void addFromMap(dynamic m) {
       if (m is Map) {
         candidates.addAll([
-          m['Photo'], m['photo'],
-          m['CtImg'], m['LinkImg'],
-          m['GrpImg'], m['GroupImg'], m['GroupPhoto'],
-          m['Img'], m['img'],
-          m['AvatarUrl'], m['avatar_url'],
-          m['Avatar'], m['avatar'],
-          m['UserImage'], m['user_image'],
-          m['ProfilePic'], m['profile_pic'],
-          m['Picture'], m['picture'],
-          m['Image'], m['image'],
+          m['Photo'],
+          m['photo'],
+          m['CtImg'],
+          m['LinkImg'],
+          m['GrpImg'],
+          m['GroupImg'],
+          m['GroupPhoto'],
+          m['Img'],
+          m['img'],
+          m['AvatarUrl'],
+          m['avatar_url'],
+          m['Avatar'],
+          m['avatar'],
+          m['ProfilePic'],
+          m['profile_pic'],
+          m['Picture'],
+          m['picture'],
+          m['Image'],
+          m['image'],
         ]);
       }
     }
 
     void addFromJsonString(dynamic val) {
-      if (val is String && (val.trim().startsWith('{') || val.trim().startsWith('['))) {
+      if (val is String &&
+          (val.trim().startsWith('{') || val.trim().startsWith('['))) {
         try {
           final decoded = jsonDecode(val.trim());
           if (decoded is Map) addFromMap(decoded);
@@ -712,11 +1043,6 @@ class Conversation {
     addFromMap(json['chat']);
     addFromJsonString(json['Extra']);
     addFromJsonString(json['extra']);
-    if (json['LeadLinks'] is List) {
-      for (final l in json['LeadLinks']) {
-        addFromMap(l);
-      }
-    }
     if (json['Data'] is Map) {
       final d = json['Data'] as Map;
       addFromMap(d);
@@ -794,16 +1120,16 @@ class Conversation {
     if (clean.toLowerCase().startsWith('id.nobox.ai/')) {
       return 'https://$clean';
     }
-    
+
     // Bersihkan slash di depan jika ada
     while (clean.startsWith('/')) {
       clean = clean.substring(1);
     }
     clean = clean.replaceAll(RegExp(r'/{2,}'), '/');
-    
+
     // Jika string dari server sudah mengandung path upload, jangan ditambahkan lagi
     if (clean.toLowerCase().startsWith('upload/')) {
-       return 'https://id.nobox.ai/$clean';
+      return 'https://id.nobox.ai/$clean';
     }
 
     // Path statis Serenity
@@ -812,7 +1138,7 @@ class Conversation {
         clean.toLowerCase().startsWith('images/')) {
       return 'https://id.nobox.ai/$clean';
     }
-    
+
     // Tambahkan awalan base upload URL untuk path relatif
     return 'https://id.nobox.ai/upload/$clean';
   }
@@ -825,13 +1151,21 @@ class Conversation {
 
     if (value is Map) {
       const keys = [
-        'Url', 'url', 'URL',
-        'Path', 'path',
-        'Src', 'src',
-        'FileName', 'filename',
-        'Name', 'name',
-        'Photo', 'photo',
-        'Image', 'image',
+        'Url',
+        'url',
+        'URL',
+        'Path',
+        'path',
+        'Src',
+        'src',
+        'FileName',
+        'filename',
+        'Name',
+        'name',
+        'Photo',
+        'photo',
+        'Image',
+        'image',
       ];
       for (final key in keys) {
         final extracted = _extractAvatarCandidate(value[key]);
@@ -882,11 +1216,18 @@ class Conversation {
   // FUNGSI: Menentukan nama channel yang dipakai (WhatsApp, IG, dll)
   static String _resolveChannelName(Map<String, dynamic> json) {
     final candidates = [
-      json['AccNm'], json['ChNm'], json['ChAcc'], json['ChannelAccount'],
-      json['accountName'], json['AccountName'], json['account_name']
+      json['AccNm'],
+      json['ChNm'],
+      json['ChAcc'],
+      json['ChannelAccount'],
+      json['accountName'],
+      json['AccountName'],
+      json['account_name'],
     ];
     for (final val in candidates) {
-      if (val != null && val.toString().isNotEmpty && val.toString() != 'Not Found') {
+      if (val != null &&
+          val.toString().isNotEmpty &&
+          val.toString() != 'Not Found') {
         return val.toString();
       }
     }
@@ -917,6 +1258,7 @@ class Conversation {
       isBlocked: isBlocked,
       isLastMessageFromMe: isLastMessageFromMe,
       needReply: needReply,
+      muteAiAgent: muteAiAgent,
       accountId: accountId,
       ctRealId: ctRealId,
       link: link,

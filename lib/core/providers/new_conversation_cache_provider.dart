@@ -1,4 +1,5 @@
 import 'package:flutter/foundation.dart';
+import '../services/chat_service.dart';
 
 // =====================================================================
 // FITUR: Provider Cache Percakapan Baru
@@ -13,17 +14,25 @@ class NewConversationCacheProvider extends ChangeNotifier {
   List<Map<String, dynamic>> _accounts = [];
   List<Map<String, dynamic>> _links = [];
   List<Map<String, dynamic>> _campaigns = [];
-  
+  String? _cachedTenantId;
+
   bool _isDataLoaded = false;
-  
+
+  String? get _activeTenantId {
+    final t = ChatService.globalTenantId?.trim();
+    return (t != null && t.isNotEmpty && t != 'null' && t != '0') ? t : null;
+  }
+
+  bool get _isSameTenant => _cachedTenantId == _activeTenantId;
+
   // Getter (pengambil data)
-  List<Map<String, dynamic>> get contacts => _contacts;
-  List<Map<String, dynamic>> get groups => _groups;
-  List<Map<String, dynamic>> get channels => _channels;
-  List<Map<String, dynamic>> get accounts => _accounts;
-  List<Map<String, dynamic>> get links => _links;
-  List<Map<String, dynamic>> get campaigns => _campaigns;
-  bool get isDataLoaded => _isDataLoaded;
+  List<Map<String, dynamic>> get contacts => _isSameTenant ? _contacts : const [];
+  List<Map<String, dynamic>> get groups => _isSameTenant ? _groups : const [];
+  List<Map<String, dynamic>> get channels => _isSameTenant ? _channels : const [];
+  List<Map<String, dynamic>> get accounts => _isSameTenant ? _accounts : const [];
+  List<Map<String, dynamic>> get links => _isSameTenant ? _links : const [];
+  List<Map<String, dynamic>> get campaigns => _isSameTenant ? _campaigns : const [];
+  bool get isDataLoaded => _isSameTenant && _isDataLoaded;
 
   // FITUR: Perbarui Data Percakapan
   /// Memperbarui semua data setup percakapan sekaligus dan memberitahu UI
@@ -41,6 +50,7 @@ class NewConversationCacheProvider extends ChangeNotifier {
     _accounts = accounts;
     _links = links;
     _campaigns = campaigns;
+    _cachedTenantId = _activeTenantId;
     _isDataLoaded = true;
     notifyListeners();
   }
@@ -54,6 +64,7 @@ class NewConversationCacheProvider extends ChangeNotifier {
     _accounts = [];
     _links = [];
     _campaigns = [];
+    _cachedTenantId = null;
     _isDataLoaded = false;
     notifyListeners();
   }

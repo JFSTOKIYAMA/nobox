@@ -10,6 +10,8 @@ import '../../../core/services/share_service.dart';
 import '../../../core/model/message_request.dart';
 import '../../../core/model/message.dart';
 import '../../widgets/authenticated_avatar.dart';
+import '../../widgets/forward_target_dialog.dart';
+import '../../widgets/swipe_to_dismiss_wrapper.dart';
 
 // =====================================================================
 // FITUR: Penampil Gambar Tunggal (Image Viewer)
@@ -85,19 +87,16 @@ class ImageViewerScreen extends StatelessWidget {
     showDialog(
       context: context,
       builder: (ctx) {
+        final searchController = TextEditingController();
         String searchQuery = '';
         return StatefulBuilder(
           builder: (dialogCtx, dialogSetState) {
-            final query = searchQuery.trim().toLowerCase();
-            final filteredChats = query.isEmpty
-                ? allChats
-                : allChats.where((c) {
-                    final name =
-                        (chatProvider.getSavedContactName(c) ?? c.sender)
-                            .toLowerCase();
-                    final last = c.lastMessage.toLowerCase();
-                    return name.contains(query) || last.contains(query);
-                  }).toList();
+            final filteredChats = filterForwardTargetChats(
+              chats: allChats,
+              query: searchQuery,
+              currentChatId: chat?.id,
+              resolveDisplayName: chatProvider.getSavedContactName,
+            );
 
             return Dialog(
               backgroundColor: const Color(0xFF1E293B),
@@ -176,6 +175,7 @@ class ImageViewerScreen extends StatelessWidget {
                           ),
                         ),
                         child: TextField(
+                          controller: searchController,
                           style: const TextStyle(
                             color: Colors.white,
                             fontSize: 14,
@@ -186,7 +186,7 @@ class ImageViewerScreen extends StatelessWidget {
                               color: Colors.white38,
                               size: 20,
                             ),
-                            hintText: 'Cari kontak atau grup...',
+                            hintText: 'Cari akun atau nama kontak...',
                             hintStyle: const TextStyle(
                               color: Colors.white38,
                               fontSize: 13,
@@ -204,6 +204,7 @@ class ImageViewerScreen extends StatelessWidget {
                                       size: 16,
                                     ),
                                     onPressed: () {
+                                      searchController.clear();
                                       dialogSetState(() => searchQuery = '');
                                     },
                                   )
@@ -237,9 +238,9 @@ class ImageViewerScreen extends StatelessWidget {
                                     ),
                                     const SizedBox(height: 10),
                                     Text(
-                                      query.isEmpty
+                                      searchQuery.trim().isEmpty
                                           ? 'Tidak ada obrolan aktif'
-                                          : 'Kontak tidak ditemukan',
+                                          : 'Akun atau percakapan tidak ditemukan',
                                       style: const TextStyle(
                                         color: Colors.white60,
                                         fontSize: 13,
@@ -777,7 +778,7 @@ class ImageViewerScreen extends StatelessWidget {
             mainAxisAlignment: MainAxisAlignment.center,
             children: [
               Expanded(
-                child: InteractiveViewer(
+                child: _ZoomableImageContainer(
                   child: _buildImageBody(activeUrl),
                 ),
               ),
@@ -839,6 +840,152 @@ class ImageViewerScreen extends StatelessWidget {
       context,
       activeUrl: imageUrl,
       effectiveTitle: effectiveTitle,
+    );
+  }
+}
+
+class _ZoomableImageContainer extends StatefulWidget {
+  final Widget child;
+
+  const _ZoomableImageContainer({required this.child});
+
+  @override
+  State<_ZoomableImageContainer> createState() =>
+      _ZoomableImageContainerState();
+}
+
+class _ZoomableImageContainerState extends State<_ZoomableImageContainer>
+    with SingleTickerProviderStateMixin {
+  final TransformationController _transformationController =
+      TransformationController();
+  final SwipeToDismissController _dismissController =
+      SwipeToDismissController();
+  late final AnimationController _animationController;
+  Animation<Matrix4>? _matrixAnimation;
+  Offset _doubleTapPosition = Offset.zero;
+  bool _isZoomed = false;
+  bool _isVerticalDismissing = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _transformationController.addListener(_onTransformChanged);
+    _animationController = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 220),
+    )..addListener(() {
+        if (_matrixAnimation != null) {
+          _transformationController.value = _matrixAnimation!.value;
+        }
+      });
+  }
+
+  @override
+  void dispose() {
+    _animationController.dispose();
+    _transformationController.removeListener(_onTransformChanged);
+    _transformationController.dispose();
+    _dismissController.dispose();
+    super.dispose();
+  }
+
+  void _onTransformChanged() {
+    final zoomed = _transformationController.value.getMaxScaleOnAxis() > 1.02;
+    if (_isZoomed != zoomed) {
+      setState(() => _isZoomed = zoomed);
+    }
+  }
+
+  void _animateToMatrix(Matrix4 target) {
+    _animationController.stop();
+    _matrixAnimation = Matrix4Tween(
+      begin: _transformationController.value,
+      end: target,
+    ).animate(
+      CurvedAnimation(
+        parent: _animationController,
+        curve: Curves.easeOutCubic,
+      ),
+    );
+    _animationController.forward(from: 0);
+  }
+
+  void _handleDoubleTap() {
+    if (_transformationController.value.getMaxScaleOnAxis() > 1.05) {
+      _animateToMatrix(Matrix4.identity());
+    } else {
+      const double scale = 2.5;
+      final size = context.size ?? MediaQuery.of(context).size;
+      final minX = -size.width * (scale - 1);
+      final minY = -size.height * (scale - 1);
+      final x = (-_doubleTapPosition.dx * (scale - 1)).clamp(minX, 0.0);
+      final y = (-_doubleTapPosition.dy * (scale - 1)).clamp(minY, 0.0);
+      final target = Matrix4.identity()
+        ..translateByDouble(x, y, 0.0, 1.0)
+        ..scaleByDouble(scale, scale, 1.0, 1.0);
+      _animateToMatrix(target);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return SwipeToDismissWrapper(
+      controller: _dismissController,
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onDoubleTapDown: (details) =>
+            _doubleTapPosition = details.localPosition,
+        onDoubleTap: _handleDoubleTap,
+        child: InteractiveViewer(
+          transformationController: _transformationController,
+          panEnabled: true,
+          scaleEnabled: true,
+          minScale: 1.0,
+          maxScale: 4.0,
+          clipBehavior: Clip.none,
+          onInteractionStart: (details) {
+            _animationController.stop();
+            _isVerticalDismissing = false;
+            if (details.pointerCount >= 2) {
+              _dismissController.reset();
+            }
+          },
+          onInteractionUpdate: (details) {
+            if (details.pointerCount >= 2 || _isZoomed) {
+              if (_isVerticalDismissing) {
+                _isVerticalDismissing = false;
+                _dismissController.reset();
+              }
+              return;
+            }
+            // Saat ukuran normal (1.0x) dan 1 jari geser ke bawah, gerakkan dismiss wrapper
+            final dy = details.focalPointDelta.dy;
+            final dx = details.focalPointDelta.dx;
+            if (!_isVerticalDismissing) {
+              if (dy > 2.0 && dy.abs() > dx.abs()) {
+                _isVerticalDismissing = true;
+                _dismissController.startDrag();
+                _dismissController.updateDrag(dy);
+              }
+            } else {
+              _dismissController.updateDrag(dy);
+            }
+          },
+          onInteractionEnd: (details) {
+            if (_isVerticalDismissing) {
+              _isVerticalDismissing = false;
+              _dismissController.endDrag(details.velocity.pixelsPerSecond.dy);
+              return;
+            }
+            if (_transformationController.value.getMaxScaleOnAxis() <= 1.08) {
+              _animateToMatrix(Matrix4.identity());
+            }
+          },
+          child: SizedBox.expand(
+            child: Center(child: widget.child),
+          ),
+        ),
+      ),
     );
   }
 }

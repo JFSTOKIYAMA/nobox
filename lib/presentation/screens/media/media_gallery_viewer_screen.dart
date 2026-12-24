@@ -10,6 +10,7 @@ import 'package:video_thumbnail/video_thumbnail.dart';
 import '../../../core/services/api_client.dart';
 import '../../../core/services/share_service.dart';
 import '../../widgets/authenticated_avatar.dart';
+import '../../widgets/swipe_to_dismiss_wrapper.dart';
 import 'video_player_screen.dart';
 
 /// Item media (foto atau video) untuk ditampilkan pada [MediaGalleryViewerScreen].
@@ -54,12 +55,16 @@ class MediaGalleryViewerScreen extends StatefulWidget {
 class _MediaGalleryViewerScreenState extends State<MediaGalleryViewerScreen> {
   late PageController _pageController;
   late ScrollController _thumbScrollController;
+  final SwipeToDismissController _dismissController =
+      SwipeToDismissController();
   late int _currentIndex;
   bool _isZoomed = false;
+  int _pointerCount = 0;
   bool _showOverlay = true;
 
   final Map<int, Uint8List?> _videoThumbnails = {};
   final Set<int> _loadingVideoThumbnails = {};
+  final Set<int> _preloadedImageIndices = {};
 
   static const double _thumbItemSize = 56.0;
   static const double _thumbItemSpacing = 6.0;
@@ -76,6 +81,7 @@ class _MediaGalleryViewerScreenState extends State<MediaGalleryViewerScreen> {
 
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _scrollThumbnailToIndex(_currentIndex, animate: false);
+      _preloadAdjacentPhotos(_currentIndex);
     });
   }
 
@@ -83,6 +89,7 @@ class _MediaGalleryViewerScreenState extends State<MediaGalleryViewerScreen> {
   void dispose() {
     _pageController.dispose();
     _thumbScrollController.dispose();
+    _dismissController.dispose();
     super.dispose();
   }
 
@@ -113,6 +120,60 @@ class _MediaGalleryViewerScreenState extends State<MediaGalleryViewerScreen> {
       _isZoomed = false;
     });
     _scrollThumbnailToIndex(index);
+    _preloadAdjacentPhotos(index);
+  }
+
+  /// Preload foto sebelum dan sesudah index aktif (default ±3 foto)
+  /// agar saat user menggeser foto langsung tampil tanpa menunggu loading.
+  void _preloadAdjacentPhotos(int centerIndex, {int radius = 3}) {
+    if (!mounted || widget.items.isEmpty) return;
+
+    final indicesToPreload = <int>[centerIndex];
+    for (int offset = 1; offset <= radius; offset++) {
+      if (centerIndex + offset < widget.items.length) {
+        indicesToPreload.add(centerIndex + offset);
+      }
+      if (centerIndex - offset >= 0) {
+        indicesToPreload.add(centerIndex - offset);
+      }
+    }
+
+    final token = ApiClient().token ?? '';
+    final cacheManager = AuthenticatedCacheManager.forToken(token);
+
+    for (final index in indicesToPreload) {
+      if (_preloadedImageIndices.contains(index)) continue;
+      final item = widget.items[index];
+      if (item.isVideo) continue;
+
+      _preloadedImageIndices.add(index);
+
+      ImageProvider? provider;
+      if (item.localPath != null &&
+          item.localPath!.isNotEmpty &&
+          File(item.localPath!).existsSync()) {
+        provider = FileImage(File(item.localPath!));
+      } else {
+        final formattedUrl = AuthenticatedAvatar.formatAvatarUrl(item.mediaUrl);
+        if (formattedUrl.startsWith('http')) {
+          provider = CachedNetworkImageProvider(
+            formattedUrl,
+            cacheKey: formattedUrl,
+            cacheManager: cacheManager,
+          );
+        } else if (item.mediaUrl.isNotEmpty && File(item.mediaUrl).existsSync()) {
+          provider = FileImage(File(item.mediaUrl));
+        }
+      }
+
+      if (provider != null && mounted) {
+        unawaited(
+          precacheImage(provider, context).catchError((_) {
+            _preloadedImageIndices.remove(index);
+          }),
+        );
+      }
+    }
   }
 
   void _jumpToIndex(int index) {
@@ -297,15 +358,37 @@ class _MediaGalleryViewerScreenState extends State<MediaGalleryViewerScreen> {
                 ],
               )
             : null,
-        body: Stack(
-          children: [
-            PageView.builder(
-              controller: _pageController,
-              itemCount: widget.items.length,
-              physics: _isZoomed
-                  ? const NeverScrollableScrollPhysics()
-                  : const BouncingScrollPhysics(),
-              onPageChanged: _onPageChanged,
+        body: Listener(
+          onPointerDown: (_) {
+            _pointerCount++;
+            if (_pointerCount == 2 && mounted) {
+              setState(() {});
+            }
+          },
+          onPointerUp: (_) {
+            if (_pointerCount > 0) _pointerCount--;
+            if (_pointerCount < 2 && mounted) {
+              setState(() {});
+            }
+          },
+          onPointerCancel: (_) {
+            if (_pointerCount > 0) _pointerCount--;
+            if (_pointerCount < 2 && mounted) {
+              setState(() {});
+            }
+          },
+          child: SwipeToDismissWrapper(
+            controller: _dismissController,
+            child: Stack(
+              children: [
+              PageView.builder(
+                controller: _pageController,
+                allowImplicitScrolling: true,
+                itemCount: widget.items.length,
+                physics: (_isZoomed || _pointerCount >= 2)
+                    ? const NeverScrollableScrollPhysics()
+                    : const BouncingScrollPhysics(),
+                onPageChanged: _onPageChanged,
               itemBuilder: (context, index) {
                 final item = widget.items[index];
                 if (item.isVideo) {
@@ -326,6 +409,9 @@ class _MediaGalleryViewerScreenState extends State<MediaGalleryViewerScreen> {
                   key: ValueKey('gallery_image_${item.id}_$index'),
                   mediaUrl: item.mediaUrl,
                   localPath: item.localPath,
+                  pageController: _pageController,
+                  dismissController: _dismissController,
+                  itemCount: widget.items.length,
                   onZoomChanged: (zoomed) {
                     if (index == _currentIndex && _isZoomed != zoomed) {
                       setState(() => _isZoomed = zoomed);
@@ -386,7 +472,9 @@ class _MediaGalleryViewerScreenState extends State<MediaGalleryViewerScreen> {
                   ),
                 ),
               ),
-          ],
+              ],
+            ),
+          ),
         ),
       ),
     );
@@ -508,6 +596,9 @@ class _MediaGalleryViewerScreenState extends State<MediaGalleryViewerScreen> {
 class _GalleryImagePage extends StatefulWidget {
   final String mediaUrl;
   final String? localPath;
+  final PageController pageController;
+  final SwipeToDismissController dismissController;
+  final int itemCount;
   final ValueChanged<bool> onZoomChanged;
   final VoidCallback onTap;
 
@@ -515,6 +606,9 @@ class _GalleryImagePage extends StatefulWidget {
     super.key,
     required this.mediaUrl,
     this.localPath,
+    required this.pageController,
+    required this.dismissController,
+    required this.itemCount,
     required this.onZoomChanged,
     required this.onTap,
   });
@@ -523,18 +617,35 @@ class _GalleryImagePage extends StatefulWidget {
   State<_GalleryImagePage> createState() => _GalleryImagePageState();
 }
 
-class _GalleryImagePageState extends State<_GalleryImagePage> {
+enum _GalleryDragAxis { horizontal, vertical }
+
+class _GalleryImagePageState extends State<_GalleryImagePage>
+    with SingleTickerProviderStateMixin {
   final TransformationController _transformationController =
       TransformationController();
+  late final AnimationController _animationController;
+  Animation<Matrix4>? _matrixAnimation;
+  Offset _doubleTapPosition = Offset.zero;
+  bool _isZoomed = false;
+  _GalleryDragAxis? _dragAxis;
 
   @override
   void initState() {
     super.initState();
     _transformationController.addListener(_onTransformChanged);
+    _animationController = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 220),
+    )..addListener(() {
+        if (_matrixAnimation != null) {
+          _transformationController.value = _matrixAnimation!.value;
+        }
+      });
   }
 
   @override
   void dispose() {
+    _animationController.dispose();
     _transformationController.removeListener(_onTransformChanged);
     _transformationController.dispose();
     super.dispose();
@@ -542,7 +653,42 @@ class _GalleryImagePageState extends State<_GalleryImagePage> {
 
   void _onTransformChanged() {
     final scale = _transformationController.value.getMaxScaleOnAxis();
-    widget.onZoomChanged(scale > 1.05);
+    final zoomed = scale > 1.02;
+    if (_isZoomed != zoomed) {
+      setState(() => _isZoomed = zoomed);
+    }
+    widget.onZoomChanged(zoomed);
+  }
+
+  void _animateToMatrix(Matrix4 target) {
+    _animationController.stop();
+    _matrixAnimation = Matrix4Tween(
+      begin: _transformationController.value,
+      end: target,
+    ).animate(
+      CurvedAnimation(
+        parent: _animationController,
+        curve: Curves.easeOutCubic,
+      ),
+    );
+    _animationController.forward(from: 0);
+  }
+
+  void _handleDoubleTap() {
+    if (_transformationController.value.getMaxScaleOnAxis() > 1.05) {
+      _animateToMatrix(Matrix4.identity());
+    } else {
+      const double scale = 2.5;
+      final size = context.size ?? MediaQuery.of(context).size;
+      final minX = -size.width * (scale - 1);
+      final minY = -size.height * (scale - 1);
+      final x = (-_doubleTapPosition.dx * (scale - 1)).clamp(minX, 0.0);
+      final y = (-_doubleTapPosition.dy * (scale - 1)).clamp(minY, 0.0);
+      final target = Matrix4.identity()
+        ..translateByDouble(x, y, 0.0, 1.0)
+        ..scaleByDouble(scale, scale, 1.0, 1.0);
+      _animateToMatrix(target);
+    }
   }
 
   @override
@@ -572,6 +718,8 @@ class _GalleryImagePageState extends State<_GalleryImagePage> {
             ApiClient().token ?? '',
           ),
           fit: BoxFit.contain,
+          fadeInDuration: Duration.zero,
+          fadeOutDuration: Duration.zero,
           placeholder: (_, __) => const Center(
             child: CircularProgressIndicator(
               color: Colors.white,
@@ -608,20 +756,94 @@ class _GalleryImagePageState extends State<_GalleryImagePage> {
     }
 
     return GestureDetector(
+      behavior: HitTestBehavior.opaque,
       onTap: widget.onTap,
-      onDoubleTap: () {
-        if (_transformationController.value.getMaxScaleOnAxis() > 1.05) {
-          _transformationController.value = Matrix4.identity();
-        } else {
-          _transformationController.value = Matrix4.identity()
-            ..scaleByDouble(2.0, 2.0, 1.0, 1.0);
-        }
-      },
+      onDoubleTapDown: (details) => _doubleTapPosition = details.localPosition,
+      onDoubleTap: _handleDoubleTap,
       child: InteractiveViewer(
         transformationController: _transformationController,
+        panEnabled: true,
+        scaleEnabled: true,
         minScale: 1.0,
         maxScale: 4.0,
-        child: Center(child: imageWidget),
+        clipBehavior: Clip.none,
+        onInteractionStart: (details) {
+          _animationController.stop();
+          _dragAxis = null;
+          if (details.pointerCount >= 2) {
+            widget.dismissController.reset();
+          }
+        },
+        onInteractionUpdate: (details) {
+          if (details.pointerCount >= 2 || _isZoomed) {
+            if (_dragAxis == _GalleryDragAxis.vertical) {
+              widget.dismissController.reset();
+            } else if (_dragAxis == _GalleryDragAxis.horizontal &&
+                widget.pageController.hasClients) {
+              final cur = widget.pageController.page?.round() ?? 0;
+              widget.pageController.animateToPage(
+                cur.clamp(0, widget.itemCount - 1),
+                duration: const Duration(milliseconds: 180),
+                curve: Curves.easeOutCubic,
+              );
+            }
+            _dragAxis = null;
+            return;
+          }
+
+          final dx = details.focalPointDelta.dx;
+          final dy = details.focalPointDelta.dy;
+          if (_dragAxis == null) {
+            if (dx.abs() > 2.0 && dx.abs() >= dy.abs()) {
+              _dragAxis = _GalleryDragAxis.horizontal;
+            } else if (dy > 2.0 && dy.abs() > dx.abs()) {
+              _dragAxis = _GalleryDragAxis.vertical;
+              widget.dismissController.startDrag();
+            }
+          }
+
+          if (_dragAxis == _GalleryDragAxis.vertical) {
+            widget.dismissController.updateDrag(dy);
+          } else if (_dragAxis == _GalleryDragAxis.horizontal &&
+              widget.pageController.hasClients) {
+            final pos = widget.pageController.position;
+            final target = (pos.pixels - dx).clamp(
+              pos.minScrollExtent,
+              pos.maxScrollExtent,
+            );
+            pos.jumpTo(target);
+          }
+        },
+        onInteractionEnd: (details) {
+          final axis = _dragAxis;
+          _dragAxis = null;
+          if (axis == _GalleryDragAxis.vertical) {
+            widget.dismissController.endDrag(details.velocity.pixelsPerSecond.dy);
+            return;
+          }
+          if (axis == _GalleryDragAxis.horizontal &&
+              widget.pageController.hasClients) {
+            final vx = details.velocity.pixelsPerSecond.dx;
+            final page = widget.pageController.page ?? 0.0;
+            int targetPage = page.round();
+            if (vx.abs() > 300) {
+              targetPage = vx < 0 ? page.ceil() : page.floor();
+            }
+            targetPage = targetPage.clamp(0, widget.itemCount - 1);
+            widget.pageController.animateToPage(
+              targetPage,
+              duration: const Duration(milliseconds: 220),
+              curve: Curves.easeOutCubic,
+            );
+            return;
+          }
+          if (_transformationController.value.getMaxScaleOnAxis() <= 1.08) {
+            _animateToMatrix(Matrix4.identity());
+          }
+        },
+        child: SizedBox.expand(
+          child: Center(child: imageWidget),
+        ),
       ),
     );
   }

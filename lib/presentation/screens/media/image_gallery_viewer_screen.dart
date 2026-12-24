@@ -1,5 +1,7 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import '../../../core/services/share_service.dart';
+import '../../widgets/swipe_to_dismiss_wrapper.dart';
 
 class ImageGalleryItem {
   final String imageUrl;
@@ -35,11 +37,43 @@ class ImageGalleryViewerScreen extends StatefulWidget {
 
 class _ImageGalleryViewerScreenState extends State<ImageGalleryViewerScreen> {
   late PageController _pageController;
+  final Set<int> _preloadedIndices = {};
 
   @override
   void initState() {
     super.initState();
     _pageController = PageController(initialPage: widget.initialIndex);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _preloadAdjacentImages(widget.initialIndex);
+    });
+  }
+
+  void _preloadAdjacentImages(int centerIndex, {int radius = 3}) {
+    if (!mounted || widget.images.isEmpty) return;
+
+    final indicesToPreload = <int>[centerIndex];
+    for (int offset = 1; offset <= radius; offset++) {
+      if (centerIndex + offset < widget.images.length) {
+        indicesToPreload.add(centerIndex + offset);
+      }
+      if (centerIndex - offset >= 0) {
+        indicesToPreload.add(centerIndex - offset);
+      }
+    }
+
+    for (final index in indicesToPreload) {
+      if (_preloadedIndices.contains(index)) continue;
+      final url = widget.images[index].imageUrl;
+      if (url.isEmpty) continue;
+      _preloadedIndices.add(index);
+      if (mounted) {
+        unawaited(
+          precacheImage(NetworkImage(url), context).catchError((_) {
+            _preloadedIndices.remove(index);
+          }),
+        );
+      }
+    }
   }
 
   @override
@@ -96,40 +130,45 @@ class _ImageGalleryViewerScreenState extends State<ImageGalleryViewerScreen> {
           ),
         ],
       ),
-      body: PageView.builder(
-        controller: _pageController,
-        itemCount: widget.images.length,
-        itemBuilder: (context, index) {
-          final item = widget.images[index];
-          return Column(
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: [
-              Expanded(
-                child: InteractiveViewer(
-                  child: Image.network(
-                    item.imageUrl,
-                    errorBuilder: (context, error, stackTrace) => const Icon(
-                      Icons.broken_image,
-                      color: Colors.white,
-                      size: 100,
+      body: SwipeToDismissWrapper(
+        child: PageView.builder(
+          controller: _pageController,
+          allowImplicitScrolling: true,
+          onPageChanged: (index) => _preloadAdjacentImages(index),
+          itemCount: widget.images.length,
+          itemBuilder: (context, index) {
+            final item = widget.images[index];
+            return Column(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                Expanded(
+                  child: InteractiveViewer(
+                    panEnabled: false,
+                    child: Image.network(
+                      item.imageUrl,
+                      errorBuilder: (context, error, stackTrace) => const Icon(
+                        Icons.broken_image,
+                        color: Colors.white,
+                        size: 100,
+                      ),
                     ),
                   ),
                 ),
-              ),
-              if (item.caption != null && item.caption!.isNotEmpty)
-                Container(
-                  padding: const EdgeInsets.all(16),
-                  color: Colors.black54,
-                  width: double.infinity,
-                  child: Text(
-                    item.caption!,
-                    style: const TextStyle(color: Colors.white, fontSize: 16),
-                    textAlign: TextAlign.center,
+                if (item.caption != null && item.caption!.isNotEmpty)
+                  Container(
+                    padding: const EdgeInsets.all(16),
+                    color: Colors.black54,
+                    width: double.infinity,
+                    child: Text(
+                      item.caption!,
+                      style: const TextStyle(color: Colors.white, fontSize: 16),
+                      textAlign: TextAlign.center,
+                    ),
                   ),
-                ),
-            ],
-          );
-        },
+              ],
+            );
+          },
+        ),
       ),
     );
   }

@@ -47,12 +47,25 @@ class DealItem extends FilterDataItem {
 // =====================================================================
 class CampaignItem extends FilterDataItem {
   CampaignItem({required super.id, required super.name});
-  
+
   factory CampaignItem.fromJson(Map<String, dynamic> json) {
-    return CampaignItem(
-      id: json['Id']?.toString() ?? '',
-      name: json['Name']?.toString() ?? '',
-    );
+    final id =
+        (json['Id'] ?? json['id'] ?? json['CampaignId'] ?? json['campaignId'])
+            ?.toString()
+            .trim() ??
+        '';
+    final name =
+        (json['Name'] ??
+                json['name'] ??
+                json['Nm'] ??
+                json['Title'] ??
+                json['DisplayName'] ??
+                json['CampaignNm'] ??
+                json['CampaignName'])
+            ?.toString()
+            .trim() ??
+        '';
+    return CampaignItem(id: id, name: name);
   }
 }
 

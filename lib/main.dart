@@ -3,6 +3,7 @@ import 'dart:io';
 import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:provider/provider.dart';
 
 import 'core/providers/auth_provider.dart';
@@ -42,7 +43,7 @@ void main() {
   }
 
   debugPrint('App: main started');
-  
+
   try {
     runApp(
       MultiProvider(
@@ -96,7 +97,7 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
         debugPrint('Main: Error resetting chat provider on logout: $e');
       }
     };
-    
+
     // Initialize Firebase and PushNotifications after first frame
     WidgetsBinding.instance.addPostFrameCallback((_) async {
       try {
@@ -105,7 +106,9 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
         );
         await PushNotificationService.initialize(
           onNotificationTap: (roomId, roomName) {
-            debugPrint('Main: Notification tapped | room=$roomId | name=$roomName');
+            debugPrint(
+              'Main: Notification tapped | room=$roomId | name=$roomName',
+            );
             // Navigate to ChatDetailPage using the global navigator key
             navigatorKey.currentState?.pushNamed(
               AppRoutes.chatDetail,
@@ -119,7 +122,9 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
           },
         );
       } catch (e) {
-        debugPrint('Firebase init failed (maybe google-services.json is missing): $e');
+        debugPrint(
+          'Firebase init failed (maybe google-services.json is missing): $e',
+        );
       }
       _subscribeToSignalR();
       _startMessagePolling();
@@ -130,10 +135,11 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
   void didChangeAppLifecycleState(AppLifecycleState state) {
     debugPrint('Main: App lifecycle state = $state');
 
-    if (state == AppLifecycleState.paused || state == AppLifecycleState.hidden) {
+    if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden) {
       // Pastikan notifikasi tidak disembunyikan/ditelan jika aplikasi berada di background!
       PushNotificationService.setCurrentRoom(null);
-      
+
       // Mark that we went to background
       if (!_wasInBackground) {
         _wasInBackground = true;
@@ -168,20 +174,20 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
   /// Cleanup when app is terminated (killed/swiped from recent apps)
   void _cleanupOnTerminate() {
     debugPrint('🧹 Cleaning up on app termination...');
-    
+
     // Stop background service (force stop in case _isRunning flag is out of sync)
     BackgroundServiceManager.stopService(force: true);
-    
+
     // Cancel polling timer
     _messagePollingTimer?.cancel();
     _messagePollingTimer = null;
-    
+
     // Disconnect SignalR explicitly
     SignalRService().disconnect();
-    
+
     // Clear current room so notifications can work on next launch
     PushNotificationService.setCurrentRoom(null);
-    
+
     _wasInBackground = false;
     debugPrint('✅ Termination cleanup complete');
   }
@@ -190,12 +196,12 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
   void _handleResumeSync() async {
     // Small delay to let UI settle first
     await Future.delayed(const Duration(milliseconds: 150));
-    
+
     if (!mounted) return;
-    
+
     try {
       final chatProvider = context.read<ChatProvider>();
-      
+
       // Only refresh if SignalR is actually connected (avoid unnecessary API call)
       final signalR = SignalRService();
       if (signalR.isConnected) {
@@ -203,7 +209,9 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
         // Light sync: just refresh chat list, not full page reload
         await chatProvider.refreshFirstPage();
       } else {
-        debugPrint('🔄 Resume: SignalR not yet connected, waiting for reconnect...');
+        debugPrint(
+          '🔄 Resume: SignalR not yet connected, waiting for reconnect...',
+        );
         // Wait for SignalR to reconnect (max 3 seconds)
         for (int i = 0; i < 30; i++) {
           await Future.delayed(const Duration(milliseconds: 100));
@@ -228,7 +236,7 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
     // Listener ini hanya untuk logging/debugging
     _terimaPesanSub = signalR.onTerimaPesan.listen((data) {
       if (data == null) return;
-      
+
       final roomId = data['roomId']?.toString() ?? '';
       if (roomId.isEmpty) return;
 
@@ -238,7 +246,9 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
       final rawMsg = message['Msg'];
       final editInfoFromMsg = Message.extractEditInfo(rawMsg);
       final editInfoFromMap = Message.extractEditInfo(message);
-      final editInfo = editInfoFromMap.isEdit ? editInfoFromMap : editInfoFromMsg;
+      final editInfo = editInfoFromMap.isEdit
+          ? editInfoFromMap
+          : editInfoFromMsg;
       String msgText = '';
       if (editInfo.text != null && editInfo.text!.isNotEmpty) {
         msgText = editInfo.text!;
@@ -246,71 +256,153 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
         msgText = Message.extractReadableText(rawMsg ?? message);
       }
       final msgIdStr = message['Id']?.toString() ?? '';
-      final targetEditId = editInfo.targetId ??
+      final targetEditId =
+          editInfo.targetId ??
           message['TargetId']?.toString() ??
           message['targetId']?.toString() ??
           message['EditTargetId']?.toString() ??
           message['editTargetId']?.toString() ??
           message['OriginalId']?.toString() ??
           message['originalId']?.toString();
-      final bool isEditEvent = editInfo.isEdit ||
-          message['IsEdited'] == true ||
-          message['isEdited'] == true ||
-          message['Edited'] == true ||
-          message['Type'] == 14 ||
-          message['Type'] == '14' ||
-          message['EditDate'] != null ||
-          message['edit_date'] != null ||
-          message['EditedAt'] != null ||
-          (targetEditId != null && targetEditId.isNotEmpty && targetEditId != msgIdStr);
+      final bool isEditEvent =
+          editInfo.isEdit ||
+          Message.hasOfficialEditFlag(message) ||
+          Message.hasOfficialEditFlag(rawMsg) ||
+          (targetEditId != null &&
+              targetEditId.isNotEmpty &&
+              targetEditId != msgIdStr);
       final senderName = sender?['Name']?.toString() ?? 'Pesan Baru';
 
       final chatProvider = context.read<ChatProvider>();
       final isRecentSent = chatProvider.isRecentMessageFromMe(roomId, msgText);
 
-      // FIX: Cek isMe secara komprehensif dari payload agar pesan keluar (outbound) tidak dianggap sebagai pesan masuk
-      final agentId = message['agent_id'] ?? message['AgentId'] ?? message['agentId'];
-      final isNobox = message['is_nobox'] ?? message['IsNobox'];
-      final dirStr = message['dir']?.toString().toLowerCase();
-      final isOutbound = message['IsOutbound'] ?? message['IsOutBound'] ?? message['Outbound'] ?? message['isOutbound'];
-      
-      final extFrom = message['From']?.toString() ?? message['FromId']?.toString() ?? message['IdAccount']?.toString() ?? '';
-      final extChAccId = message['ChAccId']?.toString() ?? '';
+      // FIX: Cek isMe secara komprehensif dari payload agar pesan keluar (outbound / NoBox AI) tidak dianggap sebagai pesan masuk
+      bool isTruthy(dynamic v) {
+        if (v == null) return false;
+        if (v == true || v == 1) return true;
+        final s = v.toString().trim().toLowerCase();
+        return s == 'true' || s == '1';
+      }
+
+      final agentId =
+          message['agent_id'] ?? message['AgentId'] ?? message['agentId'];
+      final agentIdStr = agentId?.toString().trim() ?? '';
+      final hasAgentId =
+          agentIdStr.isNotEmpty &&
+          agentIdStr != '0' &&
+          agentIdStr.toLowerCase() != 'null';
+
+      final isNobox =
+          message['is_nobox'] ?? message['IsNobox'] ?? message['isNobox'];
+      final dirStr =
+          (message['Dir'] ?? message['Direction'] ?? message['dir'])
+              ?.toString()
+              .trim()
+              .toLowerCase() ??
+          '';
+      final isOutbound =
+          message['IsOutbound'] ??
+          message['IsOutBound'] ??
+          message['Outbound'] ??
+          message['isOutbound'] ??
+          message['IsOut'] ??
+          message['isOut'] ??
+          message['Out'] ??
+          message['Outgoing'] ??
+          message['outgoing'];
+      final fromMeVal =
+          message['FromMe'] ??
+          message['fromMe'] ??
+          message['from_me'] ??
+          message['IsFromMe'] ??
+          message['isFromMe'];
+      final sdrMsgVal =
+          (message['SdrMsg'] ??
+                  message['sdrMsg'] ??
+                  message['sdr_msg'] ??
+                  message['Sdr'])
+              ?.toString()
+              .trim()
+              .toLowerCase() ??
+          '';
+
+      final extFrom =
+          message['From']?.toString() ?? message['FromId']?.toString() ?? '';
+      final extChAccId =
+          (message['ChAccId'] ??
+                  message['AccountId'] ??
+                  message['AccId'] ??
+                  message['IdAccount'])
+              ?.toString() ??
+          '';
       final extSenderId = message['SenderId']?.toString() ?? '';
-      
-      final bool isInboundDir = dirStr == '1' || dirStr == 'in' || dirStr == 'inbound';
-      final bool isOutboundDir = dirStr == '2' || dirStr == 'out' || dirStr == 'outbound';
 
-      bool isEchoBack = !isInboundDir && (
-          (agentId != null && agentId != 0 && agentId.toString() != '0') ||
-          (isNobox == 1 || isNobox == '1' || isNobox == true) ||
+      final bool isInboundDir =
+          dirStr == '1' || dirStr == 'in' || dirStr == 'inbound';
+      final bool isOutboundDir =
+          dirStr == '2' || dirStr == 'out' || dirStr == 'outbound';
+
+      bool isEchoBack =
+          hasAgentId ||
+          isTruthy(isNobox) ||
+          isTruthy(fromMeVal) ||
+          sdrMsgVal == 'me' ||
           isOutboundDir ||
-          (isOutbound == true || isOutbound == 'true' || isOutbound == 1));
+          isTruthy(isOutbound) ||
+          Message.isOutboundPayload(message);
 
-      bool isMe = isRecentSent || isEchoBack || message['IsMe'] == true;
+      bool isMe =
+          isRecentSent ||
+          isEchoBack ||
+          isTruthy(message['IsMe'] ?? message['isMe']);
 
       // Cek fallback berdasarkan ChAccId vs From / SenderId jika bukan pesan masuk pasti
       if (!isMe && !isInboundDir && extChAccId.isNotEmpty) {
-        if (extFrom == extChAccId || (extSenderId.isNotEmpty && extSenderId == extChAccId)) {
+        if (extFrom == extChAccId ||
+            (extSenderId.isNotEmpty && extSenderId == extChAccId)) {
           isMe = true;
         }
       }
 
-      if (isInboundDir && !isRecentSent) {
+      if (isInboundDir &&
+          !isRecentSent &&
+          !isEchoBack &&
+          !isTruthy(message['IsMe'] ?? message['isMe'])) {
         isMe = false;
       }
 
       // Logika deteksi IsMe diserahkan ke fallback di atas dan model Message.
 
-      debugPrint('Main: TerimaPesan | room=$roomId | sender=$senderName | msg=$msgText | isMe=$isMe');
-      
+      debugPrint(
+        'Main: TerimaPesan | room=$roomId | sender=$senderName | msg=$msgText | isMe=$isMe',
+      );
+
       // FIX: Panggil sinkronisasi fallback jika backend lupa mengirim TerimaSubSpv (Sering terjadi pada Grup)
       try {
+        String? incomingAvatar;
+        if (!isMe) {
+          for (final cand in [
+            sender?['Photo']?.toString(),
+            sender?['photo']?.toString(),
+            message['CtImg']?.toString(),
+            message['LinkImg']?.toString(),
+            message['Photo']?.toString(),
+            message['AvatarUrl']?.toString(),
+          ]) {
+            if (cand != null &&
+                cand.trim().isNotEmpty &&
+                cand.trim().toLowerCase() != 'null') {
+              incomingAvatar = cand.trim();
+              break;
+            }
+          }
+        }
         chatProvider.handleTerimaPesanSync(
           roomId,
           isMe: isMe,
           msgText: msgText,
           isEdit: isEditEvent,
+          avatarUrl: incomingAvatar,
         );
       } catch (e) {
         debugPrint('Main: Could not sync from TerimaPesan: $e');
@@ -344,7 +436,9 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
     // Sesuai saran Mas Erik: Jangan hit ulang API Chatrooms/List saat ada chat masuk (race condition Uc 0)
     // List sudah diupdate secara lokal lewat TerimaSubSpv
     _ucChangedSub = signalR.onUcChanged.listen((count) {
-      debugPrint('Main: UcChanged | total=$count (Ignored refresh to prevent race condition)');
+      debugPrint(
+        'Main: UcChanged | total=$count (Ignored refresh to prevent race condition)',
+      );
     });
 
     // ── Reconnect: sync data after reconnection ──
@@ -369,7 +463,9 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
     _blockUnblockSub = signalR.onBlockUnblock.listen((data) {
       final roomId = data['roomId']?.toString() ?? '';
       final isBlocked = data['isBlocked'] == true;
-      debugPrint('Main: TerimaBlockUnblock | room=$roomId | isBlocked=$isBlocked');
+      debugPrint(
+        'Main: TerimaBlockUnblock | room=$roomId | isBlocked=$isBlocked',
+      );
       try {
         final chatProvider = context.read<ChatProvider>();
         chatProvider.updateBlockStatusFromSignalR(roomId, isBlocked);
@@ -480,11 +576,18 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
   @override
   Widget build(BuildContext context) {
     debugPrint('MyApp: build called');
-    return Consumer<ThemeProvider>(
-      builder: (context, themeProvider, _) {
+    return Consumer2<ThemeProvider, LocaleProvider>(
+      builder: (context, themeProvider, localeProvider, _) {
         return MaterialApp(
           debugShowCheckedModeBanner: false,
-          title: 'NoBox Chat',
+          title: localeProvider.t('app_title'),
+          locale: localeProvider.materialLocale,
+          supportedLocales: const [Locale('id'), Locale('en')],
+          localizationsDelegates: const [
+            GlobalMaterialLocalizations.delegate,
+            GlobalWidgetsLocalizations.delegate,
+            GlobalCupertinoLocalizations.delegate,
+          ],
           themeMode: themeProvider.themeMode,
           theme: ThemeData(
             useMaterial3: true,

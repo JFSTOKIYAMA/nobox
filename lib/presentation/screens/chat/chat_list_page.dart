@@ -11,6 +11,7 @@ import 'package:cached_network_image/cached_network_image.dart';
 import '../../../core/providers/chat_provider.dart';
 import '../../../core/providers/auth_provider.dart';
 import '../../../core/providers/theme_provider.dart';
+import '../../../core/providers/locale_provider.dart';
 import '../../../core/model/message.dart';
 import '../../../core/model/api_response.dart';
 import '../../../core/model/conversation.dart';
@@ -30,9 +31,11 @@ import '../../widgets/authenticated_avatar.dart';
 import '../../widgets/channel_icon.dart';
 import '../../widgets/top_notification.dart';
 import '../../widgets/add_contact_dialog.dart';
+import '../../widgets/language_selection_dialog.dart';
 import '../../widgets/profile_photo_dialog.dart';
 import '../media/image_viewer_screen.dart';
 import '../../../core/utils/date_time_helper.dart';
+import '../../../core/utils/need_reply_highlight.dart';
 import '../../../core/utils/string_helper.dart';
 import '../../../core/providers/chat_settings_provider.dart';
 
@@ -81,6 +84,7 @@ class _ChatListPageState extends State<ChatListPage>
       final chatProvider = context.read<ChatProvider>();
       chatProvider.setActiveFilter(_tabs[_tabController.index]);
       chatProvider.fetchChats();
+      chatProvider.fetchUnassignedSummary();
       chatProvider.getCachedAccounts();
     });
 
@@ -339,7 +343,7 @@ class _ChatListPageState extends State<ChatListPage>
                       style: const TextStyle(color: Colors.white, fontSize: 16),
                       cursorColor: Colors.white,
                       decoration: InputDecoration(
-                        hintText: 'Search contacts...',
+                        hintText: context.tr('search_contacts_hint'),
                         hintStyle: TextStyle(
                           color: Colors.white.withOpacity(0.7),
                         ),
@@ -506,6 +510,12 @@ class _ChatListPageState extends State<ChatListPage>
                                 themeProvider.toggleTheme(!isDark);
                               }
                             });
+                          } else if (value == 'language') {
+                            WidgetsBinding.instance.addPostFrameCallback((_) {
+                              if (mounted) {
+                                LanguageSelectionDialog.show(context);
+                              }
+                            });
                           } else if (value == 'logout') {
                             _showLogoutDialog();
                           }
@@ -527,9 +537,9 @@ class _ChatListPageState extends State<ChatListPage>
                                       : Colors.black87,
                                 ),
                                 const SizedBox(width: 16),
-                                const Text(
-                                  'User Profile',
-                                  style: TextStyle(fontSize: 16),
+                                Text(
+                                  context.tr('user_profile'),
+                                  style: const TextStyle(fontSize: 16),
                                 ),
                               ],
                             ),
@@ -546,9 +556,9 @@ class _ChatListPageState extends State<ChatListPage>
                                       : Colors.black87,
                                 ),
                                 const SizedBox(width: 16),
-                                const Text(
-                                  'Add Contact',
-                                  style: TextStyle(fontSize: 16),
+                                Text(
+                                  context.tr('add_contact'),
+                                  style: const TextStyle(fontSize: 16),
                                 ),
                               ],
                             ),
@@ -566,8 +576,44 @@ class _ChatListPageState extends State<ChatListPage>
                                 ),
                                 const SizedBox(width: 16),
                                 Text(
-                                  isDark ? 'Light Mode' : 'Dark Mode',
+                                  isDark
+                                      ? context.tr('light_mode')
+                                      : context.tr('dark_mode'),
                                   style: const TextStyle(fontSize: 16),
+                                ),
+                              ],
+                            ),
+                          ),
+                          PopupMenuItem(
+                            value: 'language',
+                            child: Row(
+                              children: [
+                                Icon(
+                                  Icons.language_rounded,
+                                  size: 24,
+                                  color: isDark
+                                      ? Colors.white70
+                                      : Colors.black87,
+                                ),
+                                const SizedBox(width: 16),
+                                Expanded(
+                                  child: Text(
+                                    context.tr('language'),
+                                    style: const TextStyle(fontSize: 16),
+                                  ),
+                                ),
+                                Text(
+                                  context
+                                      .read<LocaleProvider>()
+                                      .languageCode
+                                      .toUpperCase(),
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.w600,
+                                    color: isDark
+                                        ? Colors.white54
+                                        : Colors.grey[600],
+                                  ),
                                 ),
                               ],
                             ),
@@ -584,9 +630,9 @@ class _ChatListPageState extends State<ChatListPage>
                                       : Colors.black87,
                                 ),
                                 const SizedBox(width: 16),
-                                const Text(
-                                  'Archived Conversation',
-                                  style: TextStyle(fontSize: 16),
+                                Text(
+                                  context.tr('archived_conversations'),
+                                  style: const TextStyle(fontSize: 16),
                                 ),
                               ],
                             ),
@@ -603,9 +649,9 @@ class _ChatListPageState extends State<ChatListPage>
                                       : Colors.black87,
                                 ),
                                 const SizedBox(width: 16),
-                                const Text(
-                                  'Help',
-                                  style: TextStyle(fontSize: 16),
+                                Text(
+                                  context.tr('help'),
+                                  style: const TextStyle(fontSize: 16),
                                 ),
                               ],
                             ),
@@ -622,9 +668,9 @@ class _ChatListPageState extends State<ChatListPage>
                                       : Colors.black87,
                                 ),
                                 const SizedBox(width: 16),
-                                const Text(
-                                  'About NoBox.ai',
-                                  style: TextStyle(fontSize: 16),
+                                Text(
+                                  context.tr('about_nobox'),
+                                  style: const TextStyle(fontSize: 16),
                                 ),
                               ],
                             ),
@@ -971,6 +1017,13 @@ class _ChatListPageState extends State<ChatListPage>
       'Resolved': chatProvider.resolvedUnread,
     };
 
+    final tabLabels = {
+      'All': context.tr('tab_all'),
+      'Unassigned': context.tr('tab_unassigned'),
+      'Assigned': context.tr('tab_assigned'),
+      'Resolved': context.tr('tab_resolved'),
+    };
+
     return List.generate(_tabs.length, (i) {
       final tabName = _tabs[i];
       final unreadCount = counts[tabName] ?? 0;
@@ -980,7 +1033,7 @@ class _ChatListPageState extends State<ChatListPage>
           mainAxisAlignment: MainAxisAlignment.center,
           mainAxisSize: MainAxisSize.min,
           children: [
-            Text(tabName),
+            Text(tabLabels[tabName] ?? tabName),
             if (unreadCount > 0 && tabName == 'Unassigned') ...[
               const SizedBox(width: 5),
               Container(
@@ -1077,21 +1130,20 @@ class _ChatListPageState extends State<ChatListPage>
                 contact['Telp'] ??
                 '')
             .toString();
-    final photo = (contact['Photo'] ??
-            contact['photo'] ??
-            contact['CtImg'] ??
-            contact['Img'] ??
-            contact['img'] ??
-            contact['AvatarUrl'] ??
-            contact['avatar_url'] ??
-            contact['Avatar'] ??
-            contact['avatar'] ??
-            contact['Picture'] ??
-            contact['picture'] ??
-            contact['UserImage'] ??
-            contact['user_image'] ??
-            '')
-        .toString();
+    final photo =
+        (contact['Photo'] ??
+                contact['photo'] ??
+                contact['CtImg'] ??
+                contact['Img'] ??
+                contact['img'] ??
+                contact['AvatarUrl'] ??
+                contact['avatar_url'] ??
+                contact['Avatar'] ??
+                contact['avatar'] ??
+                contact['Picture'] ??
+                contact['picture'] ??
+                '')
+            .toString();
     final contactId = (contact['Id'] ?? contact['id'] ?? '').toString();
 
     return InkWell(
@@ -1153,7 +1205,11 @@ class _ChatListPageState extends State<ChatListPage>
                   );
                 }
               },
-              child: AuthenticatedAvatar(imageUrl: photo, size: 44, isGroup: false),
+              child: AuthenticatedAvatar(
+                imageUrl: photo,
+                size: 44,
+                isGroup: false,
+              ),
             ),
             const SizedBox(width: 12),
             Expanded(
@@ -1285,8 +1341,12 @@ class _ChatListPageState extends State<ChatListPage>
     for (final item in items) {
       String name = 'Unknown';
       for (final key in keys) {
-        final val = item[key]?.toString();
-        if (val != null && val.isNotEmpty && val != 'null') {
+        final val = item[key]?.toString().trim();
+        final lower = val?.toLowerCase();
+        if (val != null &&
+            val.isNotEmpty &&
+            lower != 'null' &&
+            lower != 'undefined') {
           name = val;
           break;
         }
@@ -1299,10 +1359,12 @@ class _ChatListPageState extends State<ChatListPage>
               k != 'chid' &&
               k != 'type' &&
               k != 'kt') {
-            final val = entry.value?.toString();
+            final val = entry.value?.toString().trim();
+            final lower = val?.toLowerCase();
             if (val != null &&
                 val.isNotEmpty &&
-                val != 'null' &&
+                lower != 'null' &&
+                lower != 'undefined' &&
                 val != '0' &&
                 val != '1' &&
                 !val.startsWith('{')) {
@@ -1856,12 +1918,14 @@ class _ChatListPageState extends State<ChatListPage>
                             if (val != null && val != selectedChat) {
                               setDialogState(() {
                                 selectedChat = val;
+                                selectedGroup = null;
+                                selectedContact = null;
+                                selectedLink = null;
+                                manualInput = '';
                                 if (selectedChat == 'Group') {
                                   selectedTo = 'Group';
-                                  selectedGroup = null;
                                 } else {
                                   selectedTo = 'Contact';
-                                  selectedContact = null;
                                 }
                               });
                             }
@@ -1897,127 +1961,122 @@ class _ChatListPageState extends State<ChatListPage>
                               : 'Select Channel first',
                         ),
 
-                        // Tombol Radio untuk Pilihan Tujuan (To)
-                        Padding(
-                          padding: const EdgeInsets.symmetric(vertical: 14),
-                          child: Row(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              const SizedBox(
-                                width: 80,
-                                child: Padding(
-                                  padding: EdgeInsets.only(top: 10),
-                                  child: Text(
-                                    'To',
-                                    style: TextStyle(
-                                      fontSize: 14,
-                                      fontWeight: FontWeight.w600,
+                        // Tombol Radio untuk Pilihan Tujuan (To) — hanya untuk percakapan non-Group
+                        if (selectedChat != 'Group')
+                          Padding(
+                            padding: const EdgeInsets.symmetric(vertical: 14),
+                            child: Row(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                const SizedBox(
+                                  width: 80,
+                                  child: Padding(
+                                    padding: EdgeInsets.only(top: 10),
+                                    child: Text(
+                                      'To',
+                                      style: TextStyle(
+                                        fontSize: 14,
+                                        fontWeight: FontWeight.w600,
+                                      ),
                                     ),
                                   ),
                                 ),
-                              ),
-                              const SizedBox(width: 12),
-                              Expanded(
-                                child: Container(
-                                  padding: const EdgeInsets.all(8),
-                                  decoration: BoxDecoration(
-                                    border: Border.all(
-                                      color: Colors.grey.shade300,
+                                const SizedBox(width: 12),
+                                Expanded(
+                                  child: Container(
+                                    padding: const EdgeInsets.all(8),
+                                    decoration: BoxDecoration(
+                                      border: Border.all(
+                                        color: Colors.grey.shade300,
+                                      ),
+                                      borderRadius: BorderRadius.circular(8),
                                     ),
-                                    borderRadius: BorderRadius.circular(8),
-                                  ),
-                                  child: Wrap(
-                                    spacing: 4,
-                                    runSpacing: 0,
-                                    children: [
-                                      Row(
-                                        mainAxisSize: MainAxisSize.min,
-                                        children: [
-                                          Radio<String>(
-                                            value: selectedChat == 'Group'
-                                                ? 'Group'
-                                                : 'Contact',
-                                            groupValue: selectedTo,
-                                            onChanged: (val) {
-                                              if (val != null)
-                                                setDialogState(
-                                                  () => selectedTo = val,
-                                                );
-                                            },
-                                            materialTapTargetSize:
-                                                MaterialTapTargetSize
-                                                    .shrinkWrap,
-                                            visualDensity:
-                                                VisualDensity.compact,
-                                          ),
-                                          Text(
-                                            selectedChat == 'Group'
-                                                ? 'Group'
-                                                : 'Contact',
-                                            style: const TextStyle(
-                                              fontSize: 14,
+                                    child: Wrap(
+                                      spacing: 4,
+                                      runSpacing: 0,
+                                      children: [
+                                        Row(
+                                          mainAxisSize: MainAxisSize.min,
+                                          children: [
+                                            Radio<String>(
+                                              value: 'Contact',
+                                              groupValue: selectedTo,
+                                              onChanged: (val) {
+                                                if (val != null)
+                                                  setDialogState(
+                                                    () => selectedTo = val,
+                                                  );
+                                              },
+                                              materialTapTargetSize:
+                                                  MaterialTapTargetSize
+                                                      .shrinkWrap,
+                                              visualDensity:
+                                                  VisualDensity.compact,
                                             ),
-                                          ),
-                                        ],
-                                      ),
-                                      Row(
-                                        mainAxisSize: MainAxisSize.min,
-                                        children: [
-                                          Radio<String>(
-                                            value: 'Link',
-                                            groupValue: selectedTo,
-                                            onChanged: (val) {
-                                              if (val != null)
-                                                setDialogState(
-                                                  () => selectedTo = val,
-                                                );
-                                            },
-                                            materialTapTargetSize:
-                                                MaterialTapTargetSize
-                                                    .shrinkWrap,
-                                            visualDensity:
-                                                VisualDensity.compact,
-                                          ),
-                                          const Text(
-                                            'Link',
-                                            style: TextStyle(fontSize: 14),
-                                          ),
-                                        ],
-                                      ),
-                                      Row(
-                                        mainAxisSize: MainAxisSize.min,
-                                        children: [
-                                          Radio<String>(
-                                            value: 'Manual',
-                                            groupValue: selectedTo,
-                                            onChanged: (val) {
-                                              if (val != null)
-                                                setDialogState(
-                                                  () => selectedTo = val,
-                                                );
-                                            },
-                                            materialTapTargetSize:
-                                                MaterialTapTargetSize
-                                                    .shrinkWrap,
-                                            visualDensity:
-                                                VisualDensity.compact,
-                                          ),
-                                          const Text(
-                                            'Manual',
-                                            style: TextStyle(fontSize: 14),
-                                          ),
-                                        ],
-                                      ),
-                                    ],
+                                            const Text(
+                                              'Contact',
+                                              style: TextStyle(fontSize: 14),
+                                            ),
+                                          ],
+                                        ),
+                                        Row(
+                                          mainAxisSize: MainAxisSize.min,
+                                          children: [
+                                            Radio<String>(
+                                              value: 'Link',
+                                              groupValue: selectedTo,
+                                              onChanged: (val) {
+                                                if (val != null)
+                                                  setDialogState(
+                                                    () => selectedTo = val,
+                                                  );
+                                              },
+                                              materialTapTargetSize:
+                                                  MaterialTapTargetSize
+                                                      .shrinkWrap,
+                                              visualDensity:
+                                                  VisualDensity.compact,
+                                            ),
+                                            const Text(
+                                              'Link',
+                                              style: TextStyle(fontSize: 14),
+                                            ),
+                                          ],
+                                        ),
+                                        Row(
+                                          mainAxisSize: MainAxisSize.min,
+                                          children: [
+                                            Radio<String>(
+                                              value: 'Manual',
+                                              groupValue: selectedTo,
+                                              onChanged: (val) {
+                                                if (val != null)
+                                                  setDialogState(
+                                                    () => selectedTo = val,
+                                                  );
+                                              },
+                                              materialTapTargetSize:
+                                                  MaterialTapTargetSize
+                                                      .shrinkWrap,
+                                              visualDensity:
+                                                  VisualDensity.compact,
+                                            ),
+                                            const Text(
+                                              'Manual',
+                                              style: TextStyle(fontSize: 14),
+                                            ),
+                                          ],
+                                        ),
+                                      ],
+                                    ),
                                   ),
                                 ),
-                              ),
-                            ],
+                              ],
+                            ),
                           ),
-                        ),
 
                         // Dropdown pilihan Kontak / Grup (dari API) atau input angka secara Manual
-                        if (selectedChat == 'Group' && selectedTo == 'Group')
+                        if (selectedChat == 'Group')
                           buildDropdownRow(
                             'Group',
                             selectedGroup,
@@ -2032,8 +2091,7 @@ class _ChatListPageState extends State<ChatListPage>
                                       ? 'No groups for this channel'
                                       : '--select--'),
                           )
-                        else if (selectedChat != 'Group' &&
-                            selectedTo == 'Contact')
+                        else if (selectedTo == 'Contact')
                           buildDropdownRow(
                             'Contact',
                             selectedContact,
@@ -2197,37 +2255,17 @@ class _ChatListPageState extends State<ChatListPage>
                                           return;
                                         }
                                         if (selectedChat == 'Group') {
-                                          if (selectedTo == 'Group' &&
-                                              (selectedGroup == null ||
-                                                  selectedGroup!
-                                                      .trim()
-                                                      .isEmpty ||
-                                                  selectedGroup!.contains(
-                                                    'No Groups',
-                                                  ) ||
-                                                  selectedGroup!.contains(
-                                                    'Tidak ada grup',
-                                                  ))) {
+                                          if (selectedGroup == null ||
+                                              selectedGroup!.trim().isEmpty ||
+                                              selectedGroup!.contains(
+                                                'No Groups',
+                                              ) ||
+                                              selectedGroup!.contains(
+                                                'Tidak ada grup',
+                                              )) {
                                             showValidationToast(
                                               'Kolom Belum Lengkap!',
                                               'Please select a Group from the available list.',
-                                            );
-                                            return;
-                                          } else if (selectedTo == 'Manual' &&
-                                              manualInput.trim().isEmpty) {
-                                            showValidationToast(
-                                              'Kolom Belum Lengkap!',
-                                              'Silakan masukkan nomor/ID grup tujuan secara manual.',
-                                            );
-                                            return;
-                                          } else if (selectedTo == 'Link' &&
-                                              (selectedLink == null ||
-                                                  selectedLink!
-                                                      .trim()
-                                                      .isEmpty)) {
-                                            showValidationToast(
-                                              'Kolom Belum Lengkap!',
-                                              'Silakan pilih Data Link tujuan dari daftar.',
                                             );
                                             return;
                                           }
@@ -2315,8 +2353,7 @@ class _ChatListPageState extends State<ChatListPage>
                                         String? contactPhoneFallback;
 
                                         if (isGroup) {
-                                          if (selectedTo == 'Group' &&
-                                              selectedGroup != null) {
+                                          if (selectedGroup != null) {
                                             final idx = groupNames.indexOf(
                                               selectedGroup!,
                                             );
@@ -2330,17 +2367,41 @@ class _ChatListPageState extends State<ChatListPage>
                                                   (grp['Id'] ??
                                                           grp['id'] ??
                                                           grp['GroupId'] ??
-                                                          grp['GrpId'])
-                                                      ?.toString();
+                                                          grp['GrpId'] ??
+                                                          grp['LinkTmp'])
+                                                      ?.toString()
+                                                      .trim();
+                                              final cleanGrpId =
+                                                  (rawGrpId != null &&
+                                                      rawGrpId.toLowerCase() !=
+                                                          'null' &&
+                                                      rawGrpId.toLowerCase() !=
+                                                          'undefined')
+                                                  ? rawGrpId
+                                                  : null;
                                               groupId = int.tryParse(
-                                                rawGrpId ?? '',
+                                                cleanGrpId ?? '',
                                               );
-                                              groupName =
-                                                  (grp['Name'] ??
-                                                          grp['DisplayName'] ??
-                                                          grp['Title'] ??
-                                                          grp['Nm'])
-                                                      ?.toString();
+                                              for (final key in const [
+                                                'Name',
+                                                'DisplayName',
+                                                'Title',
+                                                'Nm',
+                                                'nm',
+                                                'GroupName',
+                                              ]) {
+                                                final v = grp[key]
+                                                    ?.toString()
+                                                    .trim();
+                                                final vl = v?.toLowerCase();
+                                                if (v != null &&
+                                                    v.isNotEmpty &&
+                                                    vl != 'null' &&
+                                                    vl != 'undefined') {
+                                                  groupName = v;
+                                                  break;
+                                                }
+                                              }
                                               contactAvatarUrl =
                                                   (grp['Photo'] ??
                                                           grp['photo'] ??
@@ -2350,39 +2411,18 @@ class _ChatListPageState extends State<ChatListPage>
                                                           grp['AvatarUrl'] ??
                                                           grp['Picture'])
                                                       ?.toString();
-                                              receiver = rawGrpId;
+                                              receiver = cleanGrpId;
                                               debugPrint(
                                                 'ChatList: Receiver (GroupId): $receiver, Parsed GrpId: $groupId, GroupName: $groupName',
                                               );
                                             }
-                                          } else if (selectedTo == 'Manual') {
-                                            receiver = manualInput;
-                                            groupId = int.tryParse(manualInput);
-                                            groupName = manualInput;
-                                          } else if (selectedTo == 'Link' &&
-                                              selectedLink != null) {
-                                            final idx = linkNames.indexOf(
-                                              selectedLink!,
+                                          }
+                                          if (groupId == null || groupId == 0) {
+                                            showValidationToast(
+                                              'Data Grup Tidak Valid',
+                                              'ID grup tidak ditemukan atau tidak valid. Silakan pilih grup lain.',
                                             );
-                                            if (idx >= 0 &&
-                                                idx < links.length) {
-                                              final l = links[idx];
-                                              final rawLinkId =
-                                                  (l['Id'] ?? l['id'])
-                                                      ?.toString();
-                                              linkId = int.tryParse(
-                                                rawLinkId ?? '',
-                                              );
-                                              receiver =
-                                                  rawLinkId ?? selectedLink;
-                                              contactAvatarUrl =
-                                                  (l['Photo'] ??
-                                                          l['photo'] ??
-                                                          l['Picture'] ??
-                                                          l['AvatarUrl'] ??
-                                                          l['Img'])
-                                                      ?.toString();
-                                            }
+                                            return;
                                           }
                                         } else {
                                           if (selectedTo == 'Contact' &&
@@ -2541,40 +2581,41 @@ class _ChatListPageState extends State<ChatListPage>
                                         // Jika percakapan belum resolved, tidak menambahkan lagi
                                         // jadi masih menggunakan percakapan sebelumnya dan otomatis membukanya.
                                         final cp = context.read<ChatProvider>();
-                                        final existingChat =
-                                            cp.findExistingUnresolvedChat(
-                                          contactId: isGroup
-                                              ? null
-                                              : (selectedTo == 'Link'
-                                                    ? null
-                                                    : contactId?.toString()),
-                                          linkId: linkId?.toString(),
-                                          phone: selectedTo == 'Manual'
-                                              ? manualInput
-                                              : (linkId == null
-                                                    ? contactPhoneFallback
-                                                    : null),
-                                          senderName: isGroup
-                                              ? null
-                                              : (selectedContactOriginalName ??
-                                                    selectedContact),
-                                          groupId: isGroup
-                                              ? (groupId?.toString() ??
-                                                    receiver)
-                                              : null,
-                                          groupName: isGroup
-                                              ? (groupName ??
-                                                    selectedGroup ??
-                                                    manualInput)
-                                              : null,
-                                          isGroup: isGroup,
-                                          channelId: channelIdInt > 0
-                                              ? channelIdInt.toString()
-                                              : null,
-                                          accountId: accountIdInt > 0
-                                              ? accountIdInt.toString()
-                                              : null,
-                                        );
+                                        final existingChat = cp
+                                            .findExistingUnresolvedChat(
+                                              contactId: isGroup
+                                                  ? null
+                                                  : (selectedTo == 'Link'
+                                                        ? null
+                                                        : contactId
+                                                              ?.toString()),
+                                              linkId: linkId?.toString(),
+                                              phone: selectedTo == 'Manual'
+                                                  ? manualInput
+                                                  : (linkId == null
+                                                        ? contactPhoneFallback
+                                                        : null),
+                                              senderName: isGroup
+                                                  ? null
+                                                  : (selectedContactOriginalName ??
+                                                        selectedContact),
+                                              groupId: isGroup
+                                                  ? (groupId?.toString() ??
+                                                        receiver)
+                                                  : null,
+                                              groupName: isGroup
+                                                  ? (groupName ??
+                                                        selectedGroup ??
+                                                        manualInput)
+                                                  : null,
+                                              isGroup: isGroup,
+                                              channelId: channelIdInt > 0
+                                                  ? channelIdInt.toString()
+                                                  : null,
+                                              accountId: accountIdInt > 0
+                                                  ? accountIdInt.toString()
+                                                  : null,
+                                            );
 
                                         if (existingChat != null) {
                                           Navigator.pop(dialogContext);
@@ -2597,17 +2638,14 @@ class _ChatListPageState extends State<ChatListPage>
                                             await Navigator.push(
                                               context,
                                               MaterialPageRoute(
-                                                builder: (_) =>
-                                                    ChatDetailPage(
+                                                builder: (_) => ChatDetailPage(
                                                   chat: existingChat,
                                                 ),
                                               ),
                                             );
                                           }
 
-                                          unawaited(
-                                            cp.refreshFirstPage(),
-                                          );
+                                          unawaited(cp.refreshFirstPage());
                                           return;
                                         }
 
@@ -2615,38 +2653,36 @@ class _ChatListPageState extends State<ChatListPage>
                                           () => isCreatingRoom = true,
                                         );
 
-                                        // Buat ruang obrolan (room) melalui API baru alih-alih sekadar mengirim pesan
+                                        // Buat ruang obrolan (room) melalui POST /Inbox/CreateRoom sesuai parameter To:
+                                        // - Private + Contact -> To: 1 (CtId)
+                                        // - Private + Link    -> To: 2 (LinkId)
+                                        // - Private + Manual  -> To: 3 (Manual)
+                                        // - Group             -> isGroup: true (Chat=1, GrpId)
+                                        final int resolvedToType =
+                                            selectedTo == 'Link'
+                                            ? 2
+                                            : (selectedTo == 'Manual' || isGroup
+                                                  ? 3
+                                                  : 1);
                                         final result = await chatService
                                             .createNewRoom(
                                               accountId: accountIdInt,
                                               channelId: channelIdInt,
-                                              contactId: isGroup
-                                                  ? null
-                                                  : (selectedTo == 'Link'
-                                                        ? null
-                                                        : contactId),
-                                              linkId: linkId,
-                                              groupId: groupId,
+                                              contactId:
+                                                  (!isGroup &&
+                                                      selectedTo == 'Contact')
+                                                  ? contactId
+                                                  : null,
+                                              linkId: selectedTo == 'Link'
+                                                  ? linkId
+                                                  : null,
+                                              groupId: isGroup ? groupId : null,
                                               manualNumber:
                                                   selectedTo == 'Manual'
-                                                  ? manualInput
-                                                  : (linkId == null &&
-                                                            contactPhoneFallback !=
-                                                                null &&
-                                                            contactPhoneFallback
-                                                                .isNotEmpty
-                                                        ? contactPhoneFallback
-                                                        : null),
+                                                  ? manualInput.trim()
+                                                  : null,
                                               isGroup: isGroup,
-                                              toType: selectedTo == 'Link'
-                                                  ? 2
-                                                  : (selectedTo == 'Manual' ||
-                                                            isGroup ||
-                                                            (selectedTo ==
-                                                                    'Contact' &&
-                                                                linkId == null)
-                                                        ? 3
-                                                        : 1),
+                                              toType: resolvedToType,
                                             );
 
                                         if (!mounted) return;
@@ -2663,11 +2699,28 @@ class _ChatListPageState extends State<ChatListPage>
                                             // dari data form + roomId, sisipkan ke daftar lokal, lalu
                                             // langsung navigasi (target <500ms). Sinkronisasi dilakukan
                                             // di latar belakang tanpa menghambat navigasi.
+                                            String cleanField(String? v) {
+                                              if (v == null) return '';
+                                              final t = v.trim();
+                                              final l = t.toLowerCase();
+                                              if (t.isEmpty ||
+                                                  l == 'null' ||
+                                                  l == 'undefined') {
+                                                return '';
+                                              }
+                                              return t;
+                                            }
+
                                             final String rawNewRoomId =
-                                                result['roomId']?.toString().trim() ??
+                                                result['roomId']
+                                                    ?.toString()
+                                                    .trim() ??
                                                 '';
                                             final String newRoomIdStr =
-                                                rawNewRoomId.isNotEmpty
+                                                (rawNewRoomId.isNotEmpty &&
+                                                    (isGroup ||
+                                                        !rawNewRoomId
+                                                            .startsWith('-')))
                                                 ? rawNewRoomId
                                                 : '${DateTime.now().millisecondsSinceEpoch}';
 
@@ -2675,30 +2728,72 @@ class _ChatListPageState extends State<ChatListPage>
                                                 result['contactId']
                                                     ?.toString() ??
                                                 (contactId?.toString() ?? '');
-                                            final resolvedLinkId =
+                                            String resolvedLinkId =
                                                 result['linkId']?.toString() ??
                                                 (linkId?.toString() ?? '');
+                                            if (!isGroup &&
+                                                (resolvedLinkId.startsWith(
+                                                      '-',
+                                                    ) ||
+                                                    resolvedLinkId.contains(
+                                                      '@g.us',
+                                                    ) ||
+                                                    resolvedLinkId.contains(
+                                                      '@group',
+                                                    ))) {
+                                              resolvedLinkId = '';
+                                            }
                                             final resolvedAccId =
                                                 result['accountId']
                                                     ?.toString() ??
                                                 accountIdInt.toString();
-                                            final resolvedCtRealId =
-                                                result['ctRealId']
-                                                    ?.toString() ??
-                                                (contactPhoneFallback ?? receiver);
+                                            String resolvedCtRealId = isGroup
+                                                ? cleanField(
+                                                    result['ctRealId']
+                                                        ?.toString(),
+                                                  )
+                                                : (result['ctRealId']
+                                                          ?.toString() ??
+                                                      (contactPhoneFallback ??
+                                                          receiver));
+                                            if (!isGroup &&
+                                                (resolvedCtRealId.startsWith(
+                                                      '-',
+                                                    ) ||
+                                                    resolvedCtRealId.contains(
+                                                      '@g.us',
+                                                    ) ||
+                                                    resolvedCtRealId.contains(
+                                                      '@group',
+                                                    ))) {
+                                              resolvedCtRealId =
+                                                  contactPhoneFallback ?? '';
+                                            }
+
+                                            final resolvedGroupName =
+                                                cleanField(
+                                                  result['groupName']
+                                                      ?.toString(),
+                                                ).isNotEmpty
+                                                ? cleanField(
+                                                    result['groupName']
+                                                        ?.toString(),
+                                                  )
+                                                : (cleanField(
+                                                        groupName,
+                                                      ).isNotEmpty
+                                                      ? cleanField(groupName)
+                                                      : (cleanField(
+                                                              selectedGroup,
+                                                            ).isNotEmpty
+                                                            ? cleanField(
+                                                                selectedGroup,
+                                                              )
+                                                            : 'Group'));
 
                                             final String resolvedSender =
                                                 isGroup
-                                                ? (groupName?.isNotEmpty == true
-                                                      ? groupName!
-                                                      : (selectedGroup
-                                                                    ?.isNotEmpty ==
-                                                                true
-                                                            ? selectedGroup!
-                                                            : (manualInput
-                                                                      .isNotEmpty
-                                                                  ? manualInput
-                                                                  : 'Group')))
+                                                ? resolvedGroupName
                                                 : (selectedContactOriginalName
                                                               ?.isNotEmpty ==
                                                           true
@@ -2724,18 +2819,10 @@ class _ChatListPageState extends State<ChatListPage>
                                                 .read<ChatProvider>();
 
                                             // Cek apakah room yang dikembalikan server ternyata sudah ada di memori dan belum resolved
-                                            ChatModel? existingById;
-                                            for (final c in cp.allChats) {
-                                              if (c.id == newRoomIdStr) {
-                                                final st = c.status.toLowerCase().trim();
-                                                if (st != 'resolved' &&
-                                                    c.status != '3' &&
-                                                    st != 'selesai') {
-                                                  existingById = c;
-                                                  break;
-                                                }
-                                              }
-                                            }
+                                            final ChatModel? existingById = cp
+                                                .findUnresolvedChatById(
+                                                  newRoomIdStr,
+                                                );
 
                                             final ChatModel chatToOpen;
                                             if (existingById != null) {
@@ -2759,7 +2846,8 @@ class _ChatListPageState extends State<ChatListPage>
                                                 avatarUrl: contactAvatarUrl,
                                                 lastMessageType: null,
                                                 channelName:
-                                                    selectedAccount?.isNotEmpty ==
+                                                    selectedAccount
+                                                            ?.isNotEmpty ==
                                                         true
                                                     ? selectedAccount!
                                                     : (selectedChannel ?? ''),
@@ -2779,25 +2867,49 @@ class _ChatListPageState extends State<ChatListPage>
                                                 campaign: '',
                                                 deal: '',
                                                 groupName: isGroup
-                                                    ? (groupName?.isNotEmpty ==
-                                                              true
-                                                          ? groupName!
-                                                          : (selectedGroup
-                                                                        ?.isNotEmpty ==
-                                                                    true
-                                                                ? selectedGroup!
-                                                                : (manualInput
-                                                                          .isNotEmpty
-                                                                      ? manualInput
-                                                                      : 'Group')))
+                                                    ? resolvedGroupName
                                                     : '',
                                                 groupId: isGroup
-                                                    ? (groupId?.toString() ??
-                                                          receiver)
+                                                    ? (cleanField(
+                                                            result['groupId']
+                                                                ?.toString(),
+                                                          ).isNotEmpty
+                                                          ? cleanField(
+                                                              result['groupId']
+                                                                  ?.toString(),
+                                                            )
+                                                          : (groupId
+                                                                    ?.toString() ??
+                                                                receiver))
                                                     : '',
                                               );
 
                                               cp.insertLocalChat(newChat);
+
+                                              // Pastikan kolom tampilan di server terisi agar Nobox AI tidak menampilkan null/undefined
+                                              final hasValidServerRoom =
+                                                  rawNewRoomId.isNotEmpty &&
+                                                  !newRoomIdStr.startsWith(
+                                                    '-',
+                                                  ) &&
+                                                  !RegExp(
+                                                    r'^1[6-9]\d{11}$',
+                                                  ).hasMatch(newRoomIdStr);
+                                              if (hasValidServerRoom &&
+                                                  !isGroup) {
+                                                unawaited(
+                                                  chatService
+                                                      .ensureRoomPhoneDisplay(
+                                                        newRoomIdStr,
+                                                        contactPhoneFallback ??
+                                                            receiver,
+                                                        contactName:
+                                                            resolvedSender,
+                                                        contactRealId:
+                                                            resolvedCtRealId,
+                                                      ),
+                                                );
+                                              }
 
                                               if (contactAvatarUrl != null &&
                                                   contactAvatarUrl.isNotEmpty) {
@@ -2855,7 +2967,9 @@ class _ChatListPageState extends State<ChatListPage>
                                             }
 
                                             if (widget.onChatSelected != null) {
-                                              widget.onChatSelected!(chatToOpen);
+                                              widget.onChatSelected!(
+                                                chatToOpen,
+                                              );
                                             } else {
                                               await Navigator.push(
                                                 context,
@@ -2975,9 +3089,7 @@ class _ChatListPageState extends State<ChatListPage>
       } else {
         Navigator.push(
           context,
-          MaterialPageRoute(
-            builder: (_) => ChatDetailPage(chat: result),
-          ),
+          MaterialPageRoute(builder: (_) => ChatDetailPage(chat: result)),
         );
       }
     }
@@ -2989,12 +3101,12 @@ class _ChatListPageState extends State<ChatListPage>
     showDialog(
       context: context,
       builder: (context) => AlertDialog(
-        title: const Text('Logout Confirmation'),
-        content: const Text('Are you sure you want to logout?'),
+        title: Text(context.tr('logout')),
+        content: Text(context.tr('logout_confirm')),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(context),
-            child: const Text('Cancel'),
+            child: Text(context.tr('cancel')),
           ),
           TextButton(
             onPressed: () {
@@ -3007,7 +3119,10 @@ class _ChatListPageState extends State<ChatListPage>
                 (route) => false,
               );
             },
-            child: const Text('Logout', style: TextStyle(color: Colors.red)),
+            child: Text(
+              context.tr('logout'),
+              style: const TextStyle(color: Colors.red),
+            ),
           ),
         ],
       ),
@@ -3165,11 +3280,13 @@ class _ChatListPageState extends State<ChatListPage>
                                   ProfilePhotoDialog.show(
                                     context,
                                     chat: chat,
-                                    contactName: chatProvider
-                                            .getSavedContactName(chat) ??
+                                    contactName:
+                                        chatProvider.getSavedContactName(
+                                          chat,
+                                        ) ??
                                         chat.sender,
-                                    avatarUrl: chatProvider
-                                            .getSavedAvatarUrl(chat) ??
+                                    avatarUrl:
+                                        chatProvider.getSavedAvatarUrl(chat) ??
                                         chat.avatarUrl,
                                     onChatTap: widget.onChatSelected != null
                                         ? () => widget.onChatSelected!(chat)
@@ -3214,7 +3331,11 @@ class _ChatListPageState extends State<ChatListPage>
                             const SizedBox(height: 4),
 
                             // Row 2: Last message
-                            _buildLastMessageRow(chat, isDark),
+                            _buildLastMessageRow(
+                              chat,
+                              isDark,
+                              needReplyEnabled: chatProvider.needReplyEnabled,
+                            ),
 
                             // Row 3: Channel Icon and Name
                             if (chat.channelName.isNotEmpty &&
@@ -3234,13 +3355,16 @@ class _ChatListPageState extends State<ChatListPage>
                                       chat.channelName,
                                       style: TextStyle(
                                         fontSize: 13,
-                                        color: chatProvider.isAccountConnected(chat)
+                                        color:
+                                            chatProvider.isAccountConnected(
+                                              chat,
+                                            )
                                             ? (isDark
-                                                ? Colors.grey.shade400
-                                                : Colors.grey.shade600)
+                                                  ? Colors.grey.shade400
+                                                  : Colors.grey.shade600)
                                             : (isDark
-                                                ? Colors.red.shade400
-                                                : Colors.red),
+                                                  ? Colors.red.shade400
+                                                  : Colors.red),
                                       ),
                                       overflow: TextOverflow.ellipsis,
                                     ),
@@ -3431,24 +3555,19 @@ class _ChatListPageState extends State<ChatListPage>
   }
 
   // FITUR: Preview Pesan Terakhir (Indikator Warna & Tipe)
-  // FUNGSI: Menampilkan cuplikan pesan terakhir di daftar chat, memberikan warna khusus (merah jika butuh balasan dari pelanggan), dan membedakan ikon lampiran.
-  Widget _buildLastMessageRow(ChatModel chat, bool isDark) {
-    // Logika warna berdasarkan status baca:
-    // Jika unreadCount > 0 -> Ada pesan masuk baru yang belum dibaca -> Merah
-    // Jika tidak -> Hitam/Warna Tema
-    final bool hasUnread = chat.unreadCount > 0;
-    // Aturan Resmi Backend NoBox:
-    // 1. Teks pesan terakhir MERAH: SdrMsg == "you" dan IsNeedReply == 1 (atau unreadCount > 0)
-    // 2. Balasan dari Agen (termasuk Telegram/Web/App): SdrMsg == "me" -> Teks normal (bukan merah)
-    final bool isFromAgent =
-        chat.sdrMsg.toLowerCase() == 'me' || chat.isLastMessageFromMe;
-    final bool isCustomer =
-        chat.sdrMsg.toLowerCase() == 'you' ||
-        (!isFromAgent && chat.sdrMsg.isEmpty);
-    final bool isRedText = !isFromAgent && isCustomer && chat.needReply;
-
-    final Color messageColor = isRedText
-        ? Colors.red
+  // FUNGSI: Menampilkan cuplikan pesan terakhir di daftar chat dan membedakan ikon lampiran.
+  Widget _buildLastMessageRow(
+    ChatModel chat,
+    bool isDark, {
+    bool needReplyEnabled = true,
+  }) {
+    // Need Reply ON + belum dibuka + pesan terakhir dari customer -> merah.
+    final bool isNeedReplyUnread = shouldHighlightNeedReply(
+      chat,
+      needReplyEnabled: needReplyEnabled,
+    );
+    final Color messageColor = isNeedReplyUnread
+        ? (isDark ? Colors.red.shade300 : Colors.red.shade700)
         : (isDark ? Colors.grey.shade400 : Colors.grey.shade600);
 
     String displayMessage = chat.lastMessage;
@@ -4128,7 +4247,9 @@ class _ChatListPageState extends State<ChatListPage>
       // Deteksi stiker (WhatsApp webp, atau animasi webm/tgs)
       else if (['.webp', '.webm', '.tgs'].any((ext) => lower.endsWith(ext)) ||
           lower.startsWith('stk-')) {
-        if (lower.endsWith('.webm') || lower.endsWith('.tgs')) {
+        if (chat.lastMessageType == '3' && lower.endsWith('.webp')) {
+          displayMessage = formatPhotoPreview(displayMessage);
+        } else if (lower.endsWith('.webm') || lower.endsWith('.tgs')) {
           displayMessage = '🎬 Sticker';
         } else {
           displayMessage = '🌟 Sticker';
@@ -4195,7 +4316,7 @@ class _ChatListPageState extends State<ChatListPage>
       overflow: TextOverflow.ellipsis,
       style: TextStyle(
         fontSize: 13,
-        color: isUnsupportedLabel
+        color: isUnsupportedLabel && !isNeedReplyUnread
             ? (isDark ? Colors.grey.shade500 : Colors.grey.shade600)
             : messageColor,
         fontStyle: isUnsupportedLabel ? FontStyle.italic : FontStyle.normal,
@@ -4251,7 +4372,7 @@ class _ChatListPageState extends State<ChatListPage>
             provider.getAccountsResponse(),
             provider.getContactsResponse(),
             provider.getGroupsResponse(),
-            provider.getCampaignsResponse(),
+            provider.getCampaignsResponse(forceRefresh: true),
             provider.getFunnels(),
             provider.getDealsResponse(),
             provider.getTags(),
@@ -4272,7 +4393,11 @@ class _ChatListPageState extends State<ChatListPage>
 
             final accountsRaw =
                 snapshot.data?[1] as ApiResponse<List<Map<String, dynamic>>>?;
-            final accountList = accountsRaw?.data ?? [];
+            final rawAccountList = accountsRaw?.data ?? [];
+            final accountList = ChatService.filterInboxAccounts(
+              rawAccountList,
+              masterChannels: channelsRaw?.data,
+            );
 
             // Derive unique channel codes from account list (e.g., 'WhatsApp', 'Telegram', 'TokopediaCom')
             // Also build a display name map: Code -> prettier name
@@ -4445,11 +4570,9 @@ class _ChatListPageState extends State<ChatListPage>
                             children: [
                               ElevatedButton.icon(
                                 onPressed: () {
-                                  // Apply filter
-                                  provider.setActiveFilter(
-                                    selectedStatus ?? 'All',
-                                  );
+                                  // Apply filter: konfirmasi Draft Filter menjadi Applied Filter
                                   provider.applyAdvancedFilters(
+                                    activeFilter: selectedStatus ?? 'All',
                                     muteAi: selectedMuteAi,
                                     readStatus: selectedReadStatus,
                                     channel: selectedChannel,
@@ -4480,6 +4603,8 @@ class _ChatListPageState extends State<ChatListPage>
                               const SizedBox(width: 12),
                               OutlinedButton.icon(
                                 onPressed: () {
+                                  // Reset hanya mengembalikan Draft Filter ke default;
+                                  // Applied Filter & daftar Inbox baru berubah setelah Apply ditekan.
                                   setDialogState(() {
                                     selectedStatus = null;
                                     selectedMuteAi = null;
@@ -4496,7 +4621,6 @@ class _ChatListPageState extends State<ChatListPage>
                                     selectedTagsId = null;
                                     selectedHumanAgentId = null;
                                   });
-                                  provider.resetFilters();
                                 },
                                 icon: Icon(
                                   Icons.refresh,

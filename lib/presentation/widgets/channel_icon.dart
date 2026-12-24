@@ -31,9 +31,11 @@ class ChannelIcon extends StatelessWidget {
 
     String? assetName;
 
-    // Prioritize explicit Channel ID first
+    // Prioritize explicit Channel ID first, but keep Mobile Number / NoboxChat neutral
     if (channelId == 2) {
       assetName = 'telegram';
+    } else if (cName.contains('mobile') || cName.contains('nobox')) {
+      assetName = null;
     } else if (channelId == 1 || channelId == 1557 || channelId == 1561) {
       assetName = 'wa';
     } else if (channelId == 3) {

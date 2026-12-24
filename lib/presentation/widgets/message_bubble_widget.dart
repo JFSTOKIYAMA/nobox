@@ -87,6 +87,20 @@ class _MessageBubbleWidgetState extends State<MessageBubbleWidget>
   late Animation<double> _resetAnimation;
   bool _hasTriggeredHaptic = false;
   bool _isDragging = false;
+  bool _isExpanded = false;
+
+  static const int _maxCollapsedChars = 450;
+  static const int _minCharsToCollapse = 550;
+  static const int _maxCollapsedLines = 10;
+  static const int _minLinesToCollapse = 13;
+
+  @override
+  void didUpdateWidget(covariant MessageBubbleWidget oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.message.id != widget.message.id) {
+      _isExpanded = false;
+    }
+  }
 
   @override
   void initState() {
@@ -184,6 +198,106 @@ class _MessageBubbleWidgetState extends State<MessageBubbleWidget>
 
   String _cleanContent(String content) {
     return content.trim();
+  }
+
+  bool _shouldCollapseText(String text) {
+    if (text.length >= _minCharsToCollapse) return true;
+    return '\n'.allMatches(text).length + 1 >= _minLinesToCollapse;
+  }
+
+  String _truncateTextForCollapse(String text) {
+    final lines = text.split('\n');
+    String result = text;
+    bool truncated = false;
+
+    if (lines.length >= _minLinesToCollapse) {
+      result = lines.take(_maxCollapsedLines).join('\n');
+      truncated = true;
+    }
+
+    if (result.length > _maxCollapsedChars &&
+        (truncated || text.length >= _minCharsToCollapse)) {
+      int cutIndex = _maxCollapsedChars;
+      final lastSpace = result.lastIndexOf(' ', _maxCollapsedChars);
+      final lastNewline = result.lastIndexOf('\n', _maxCollapsedChars);
+      final boundary = lastSpace > lastNewline ? lastSpace : lastNewline;
+      if (boundary > _maxCollapsedChars - 80) {
+        cutIndex = boundary;
+      }
+      // Avoid splitting a UTF-16 surrogate pair (e.g., emojis)
+      if (cutIndex > 0 &&
+          cutIndex < result.length &&
+          result.codeUnitAt(cutIndex - 1) >= 0xD800 &&
+          result.codeUnitAt(cutIndex - 1) <= 0xDBFF) {
+        cutIndex--;
+      }
+      result = result.substring(0, cutIndex).trimRight();
+      truncated = true;
+    }
+
+    if (!truncated) return text;
+    return '$result...';
+  }
+
+  Widget _buildExpandToggle(bool isMe, bool isDarkMode) {
+    final toggleColor = isMe
+        ? Colors.white.withValues(alpha: 0.92)
+        : (isDarkMode ? const Color(0xFF60A5FA) : AppTheme.primaryColor);
+
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: () {
+        setState(() {
+          _isExpanded = !_isExpanded;
+        });
+      },
+      child: Padding(
+        padding: const EdgeInsets.only(top: 4.0, bottom: 2.0, right: 8.0),
+        child: Text(
+          _isExpanded ? 'Lebih sedikit' : 'Baca selengkapnya',
+          style: TextStyle(
+            color: toggleColor,
+            fontSize: 13.5,
+            fontWeight: FontWeight.w600,
+            height: 1.3,
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildExpandableMessageBody(
+    String text,
+    bool isMe,
+    bool isDarkMode, {
+    double fontSize = 16,
+  }) {
+    final isLong = _shouldCollapseText(text);
+    final displayText =
+        (isLong && !_isExpanded) ? _truncateTextForCollapse(text) : text;
+    final lines = displayText.split('\n');
+
+    return AnimatedSize(
+      duration: const Duration(milliseconds: 200),
+      curve: Curves.easeOutCubic,
+      alignment: Alignment.topLeft,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          ...List.generate(lines.length, (index) {
+            final textToRender = lines[index].isEmpty ? '\u200B' : lines[index];
+            return _buildTextWithLinks(
+              textToRender,
+              isMe,
+              isDarkMode,
+              fontSize: fontSize,
+            );
+          }),
+          if (isLong) _buildExpandToggle(isMe, isDarkMode),
+        ],
+      ),
+    );
   }
 
   bool _isLocationMessage(String content) {
@@ -711,14 +825,10 @@ class _MessageBubbleWidgetState extends State<MessageBubbleWidget>
     final cleanMessage = _cleanContent(widget.message.content);
     final hasReply = widget.message.repliedMessage != null;
 
-    final lines = cleanMessage.split('\n');
-    final textColumn = Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      mainAxisSize: MainAxisSize.min,
-      children: List.generate(lines.length, (index) {
-        final textToRender = lines[index].isEmpty ? '\u200B' : lines[index];
-        return _buildTextWithLinks(textToRender, isMe, isDarkMode);
-      }),
+    final textColumn = _buildExpandableMessageBody(
+      cleanMessage,
+      isMe,
+      isDarkMode,
     );
 
     if (hasReply) {
@@ -926,7 +1036,11 @@ class _MessageBubbleWidgetState extends State<MessageBubbleWidget>
             constraints: BoxConstraints(
               maxWidth: MediaQuery.of(context).size.width * 0.75,
             ),
-            child: _buildTextWithLinks(cleanMessage, isMe, isDarkMode),
+            child: _buildExpandableMessageBody(
+              cleanMessage,
+              isMe,
+              isDarkMode,
+            ),
           ),
         ],
         const SizedBox(height: 4),
@@ -940,6 +1054,7 @@ class _MessageBubbleWidgetState extends State<MessageBubbleWidget>
     bool isMe,
     bool isDarkMode, {
     Widget? trailing,
+    double fontSize = 16,
   }) {
     final urlRegex = RegExp(
       r'https?://[^\s]+|www\.[^\s]+',
@@ -954,7 +1069,7 @@ class _MessageBubbleWidgetState extends State<MessageBubbleWidget>
       color: isMe
           ? Colors.white
           : (isDarkMode ? AppTheme.darkTextPrimary : AppTheme.textPrimary),
-      fontSize: 16,
+      fontSize: fontSize,
       height: 1.3,
     );
 
@@ -972,7 +1087,7 @@ class _MessageBubbleWidgetState extends State<MessageBubbleWidget>
                     : (isDarkMode
                           ? AppTheme.darkTextPrimary
                           : AppTheme.textPrimary),
-                fontSize: 16,
+                fontSize: fontSize,
                 height: 1.3,
               ),
             ),
@@ -985,7 +1100,7 @@ class _MessageBubbleWidgetState extends State<MessageBubbleWidget>
             text: url,
             style: TextStyle(
               color: isMe ? Colors.white : Colors.blue,
-              fontSize: 16,
+              fontSize: fontSize,
               height: 1.3,
               decoration: TextDecoration.underline,
             ),
@@ -1042,8 +1157,13 @@ class _MessageBubbleWidgetState extends State<MessageBubbleWidget>
 
   Widget _buildImageMessage(BuildContext context, bool isMe, bool isDarkMode) {
     final imageUrl = widget.message.imageUrl;
-    String caption = widget.message.content;
-    if (caption == '📷 Photo') caption = '';
+    String caption = widget.message.content.trim();
+    final lowerCaption = caption.toLowerCase();
+    if (caption == '📷 Photo' ||
+        lowerCaption == 'null' ||
+        lowerCaption == 'undefined') {
+      caption = '';
+    }
 
     final hasCaption = caption.isNotEmpty;
     final maxW = MediaQuery.of(context).size.width * 0.65; // 65% lebar layar
@@ -1176,6 +1296,26 @@ class _MessageBubbleWidgetState extends State<MessageBubbleWidget>
                         );
                       }
 
+                      if (imageUrl != null &&
+                          imageUrl.trim().toLowerCase().startsWith(
+                            'data:image/',
+                          )) {
+                        try {
+                          final commaIdx = imageUrl.indexOf(',');
+                          if (commaIdx != -1) {
+                            final b64 = imageUrl.substring(commaIdx + 1).trim();
+                            return Image.memory(
+                              base64Decode(b64),
+                              fit: BoxFit.cover,
+                              errorBuilder: (context, error, stackTrace) =>
+                                  _buildErrorImage(isMe, isDarkMode),
+                            );
+                          }
+                        } catch (_) {
+                          return _buildErrorImage(isMe, isDarkMode);
+                        }
+                      }
+
                       final pixelRatio =
                           MediaQuery.maybeOf(context)?.devicePixelRatio ?? 2.0;
                       final memW = (maxW * pixelRatio).round().clamp(100, 800);
@@ -1211,17 +1351,11 @@ class _MessageBubbleWidgetState extends State<MessageBubbleWidget>
             Container(
               padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
               constraints: BoxConstraints(maxWidth: maxW),
-              child: Text(
+              child: _buildExpandableMessageBody(
                 _cleanContent(caption),
-                style: TextStyle(
-                  color: isMe
-                      ? Colors.white
-                      : (isDarkMode
-                            ? AppTheme.darkTextPrimary
-                            : AppTheme.textPrimary),
-                  fontSize: 14,
-                  height: 1.3,
-                ),
+                isMe,
+                isDarkMode,
+                fontSize: 14,
               ),
             ),
           ],
@@ -1436,17 +1570,11 @@ class _MessageBubbleWidgetState extends State<MessageBubbleWidget>
           Container(
             padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
             constraints: BoxConstraints(maxWidth: maxWidth),
-            child: Text(
+            child: _buildExpandableMessageBody(
               _cleanContent(caption),
-              style: TextStyle(
-                color: isMe
-                    ? Colors.white
-                    : (isDarkMode
-                          ? AppTheme.darkTextPrimary
-                          : AppTheme.textPrimary),
-                fontSize: 14,
-                height: 1.3,
-              ),
+              isMe,
+              isDarkMode,
+              fontSize: 14,
             ),
           ),
         ],

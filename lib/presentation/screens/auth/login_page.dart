@@ -5,7 +5,9 @@ import '../../../core/providers/auth_provider.dart';
 import '../../../core/providers/chat_provider.dart';
 import '../../../core/services/signalr_service.dart';
 import 'package:nobox_chat_basic/core/providers/theme_provider.dart';
+import 'package:nobox_chat_basic/core/providers/locale_provider.dart';
 import 'package:nobox_chat_basic/core/utils/app_routes.dart';
+import '../../widgets/language_selection_dialog.dart';
 import '../../widgets/top_notification.dart';
 
 // =====================================================================
@@ -130,7 +132,7 @@ class _LoginPageState extends State<LoginPage> {
                       const SizedBox(height: 24),
                       // App Branding
                       Text(
-                        'NoBox Chat',
+                        context.tr('app_title'),
                         style: theme.textTheme.headlineLarge?.copyWith(
                           fontWeight: FontWeight.w900,
                           letterSpacing: -1.2,
@@ -140,7 +142,8 @@ class _LoginPageState extends State<LoginPage> {
                       ),
                       const SizedBox(height: 8),
                       Text(
-                        'Sign in to your account',
+                        context.tr('login_subtitle'),
+                        textAlign: TextAlign.center,
                         style: theme.textTheme.bodyMedium?.copyWith(
                           color: isDark ? Colors.white60 : Colors.black45,
                           fontWeight: FontWeight.w500,
@@ -150,13 +153,13 @@ class _LoginPageState extends State<LoginPage> {
                       const SizedBox(height: 56),
                       
                       // Username/Email Field
-                      _buildLabel('Username', isDark),
+                      _buildLabel(context.tr('username_label'), isDark),
                       const SizedBox(height: 12),
                       TextFormField(
                         controller: _emailController,
                         style: TextStyle(color: isDark ? Colors.white : Colors.black87),
                         decoration: _buildInputDecoration(
-                          hint: 'Enter your email',
+                          hint: context.tr('username_hint'),
                           icon: Icons.person_outline_rounded,
                           isDark: isDark,
                         ),
@@ -165,14 +168,14 @@ class _LoginPageState extends State<LoginPage> {
                       const SizedBox(height: 24),
                       
                       // Password Field
-                      _buildLabel('Password', isDark),
+                      _buildLabel(context.tr('password_label'), isDark),
                       const SizedBox(height: 12),
                       TextFormField(
                         controller: _passwordController,
                         obscureText: _obscurePassword,
                         style: TextStyle(color: isDark ? Colors.white : Colors.black87),
                         decoration: _buildInputDecoration(
-                          hint: 'Enter your password',
+                          hint: context.tr('password_hint'),
                           icon: Icons.lock_outline_rounded,
                           isDark: isDark,
                           suffixIcon: IconButton(
@@ -237,9 +240,9 @@ class _LoginPageState extends State<LoginPage> {
                                         color: Colors.white,
                                       ),
                                     )
-                                  : const Text(
-                                      'Sign In',
-                                      style: TextStyle(
+                                  : Text(
+                                      context.tr('login_button'),
+                                      style: const TextStyle(
                                         fontSize: 18,
                                         fontWeight: FontWeight.bold,
                                       ),
@@ -266,22 +269,46 @@ class _LoginPageState extends State<LoginPage> {
               ),
             ),
 
-            // Theme Toggle at Top Right (on top of content so it receives taps)
+            // Language & Theme Toggle at Top Right (on top of content so it receives taps)
             Positioned(
               top: 10,
               right: 10,
-              child: Consumer<ThemeProvider>(
-                builder: (_, themeProvider, __) {
-                  final providerIsDark = themeProvider.isDarkMode;
-                  return IconButton(
-                    iconSize: 28,
-                    onPressed: () => themeProvider.toggleTheme(!providerIsDark),
-                    icon: Icon(
-                      providerIsDark ? Icons.light_mode_rounded : Icons.dark_mode_rounded,
-                      color: providerIsDark ? Colors.white70 : Colors.black54,
-                    ),
-                  );
-                },
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Consumer<LocaleProvider>(
+                    builder: (_, localeProvider, __) {
+                      return TextButton.icon(
+                        onPressed: () => LanguageSelectionDialog.show(context),
+                        icon: Icon(
+                          Icons.language_rounded,
+                          size: 20,
+                          color: isDark ? Colors.white70 : Colors.black54,
+                        ),
+                        label: Text(
+                          localeProvider.languageCode.toUpperCase(),
+                          style: TextStyle(
+                            fontWeight: FontWeight.w600,
+                            color: isDark ? Colors.white70 : Colors.black54,
+                          ),
+                        ),
+                      );
+                    },
+                  ),
+                  Consumer<ThemeProvider>(
+                    builder: (_, themeProvider, __) {
+                      final providerIsDark = themeProvider.isDarkMode;
+                      return IconButton(
+                        iconSize: 28,
+                        onPressed: () => themeProvider.toggleTheme(!providerIsDark),
+                        icon: Icon(
+                          providerIsDark ? Icons.light_mode_rounded : Icons.dark_mode_rounded,
+                          color: providerIsDark ? Colors.white70 : Colors.black54,
+                        ),
+                      );
+                    },
+                  ),
+                ],
               ),
             ),
           ],

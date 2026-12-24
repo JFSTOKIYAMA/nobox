@@ -155,11 +155,16 @@ class ProfilePhotoDialog extends StatelessWidget {
 
         return Dialog(
           backgroundColor: Colors.transparent,
-          elevation: 12,
+          elevation: 0,
           insetPadding: const EdgeInsets.symmetric(horizontal: 32, vertical: 24),
-          child: Center(
-            child: Container(
-              width: dialogSize,
+          child: GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTap: () => Navigator.of(context).pop(),
+            child: Center(
+              child: GestureDetector(
+                onTap: () {},
+                child: Container(
+                  width: dialogSize,
               decoration: BoxDecoration(
                 color: bottomBarColor,
                 borderRadius: BorderRadius.circular(4),
@@ -312,7 +317,9 @@ class ProfilePhotoDialog extends StatelessWidget {
               ),
             ),
           ),
-        );
+        ),
+      ),
+    );
       },
     );
   }

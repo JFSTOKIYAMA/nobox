@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter_cache_manager/flutter_cache_manager.dart';
@@ -130,12 +131,14 @@ class AuthenticatedCacheManager extends CacheManager with ImageCacheManager {
   }
 
   AuthenticatedCacheManager._internal(String token)
-      : super(Config(
+    : super(
+        Config(
           key,
           stalePeriod: const Duration(days: 365),
           maxNrOfCacheObjects: 2000,
           fileService: AuthFileService(token),
-        ));
+        ),
+      );
 }
 
 /// Widget foto profil yang secara otomatis menambahkan token Auth.
@@ -315,8 +318,6 @@ class AuthenticatedAvatar extends StatefulWidget {
         'avatar',
         'Picture',
         'picture',
-        'UserImage',
-        'user_image',
         'LinkImg',
         'link_img',
         'GrpImg',
@@ -352,8 +353,6 @@ class AuthenticatedAvatar extends StatefulWidget {
         'contact_link',
         'Link',
         'link',
-        'User',
-        'user',
         'LeadLinks',
         'Links',
         'links',
@@ -427,12 +426,14 @@ class AuthenticatedAvatar extends StatefulWidget {
       }
 
       for (final target in variants) {
-        await CachedNetworkImage.evictFromCache(target);
-        if (_AuthenticatedAvatarState._sharedCacheManager != null) {
-          await _AuthenticatedAvatarState._sharedCacheManager!.removeFile(
-            target,
-          );
-        }
+        await runZonedGuarded(() async {
+          await CachedNetworkImage.evictFromCache(target).catchError((_) => false);
+          if (_AuthenticatedAvatarState._sharedCacheManager != null) {
+            await _AuthenticatedAvatarState._sharedCacheManager!
+                .removeFile(target)
+                .catchError((_) {});
+          }
+        }, (_, __) {});
       }
     } catch (e) {
       debugPrint('AuthenticatedAvatar: evictCache error: $e');
@@ -505,7 +506,9 @@ class _AuthenticatedAvatarState extends State<AuthenticatedAvatar> {
       height: widget.size,
       decoration: BoxDecoration(
         shape: widget.shape,
-        borderRadius: widget.shape == BoxShape.circle ? null : widget.borderRadius,
+        borderRadius: widget.shape == BoxShape.circle
+            ? null
+            : widget.borderRadius,
         color: isGroup ? const Color(0xFFE0F2FE) : Colors.grey.shade300,
       ),
       alignment: Alignment.center,
@@ -604,16 +607,18 @@ class _AuthenticatedAvatarState extends State<AuthenticatedAvatar> {
                 placeholder: (_, __) => Container(
                   width: widget.size,
                   height: widget.size,
-                  color:
-                      isGroup ? const Color(0xFFE0F2FE) : Colors.grey.shade300,
+                  color: isGroup
+                      ? const Color(0xFFE0F2FE)
+                      : Colors.grey.shade300,
                   alignment: Alignment.center,
                   child: iconWidget,
                 ),
                 errorWidget: (_, __, ___) => Container(
                   width: widget.size,
                   height: widget.size,
-                  color:
-                      isGroup ? const Color(0xFFE0F2FE) : Colors.grey.shade300,
+                  color: isGroup
+                      ? const Color(0xFFE0F2FE)
+                      : Colors.grey.shade300,
                   alignment: Alignment.center,
                   child: iconWidget,
                 ),

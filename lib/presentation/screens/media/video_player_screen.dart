@@ -9,6 +9,7 @@ import 'package:path_provider/path_provider.dart';
 import '../../../core/app_config.dart';
 import '../../../core/services/api_client.dart';
 import '../../../core/services/share_service.dart';
+import '../../widgets/swipe_to_dismiss_wrapper.dart';
 
 // =====================================================================
 // FITUR: Pemutar Video Layar Penuh
@@ -651,9 +652,10 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
       child: Scaffold(
         backgroundColor: Colors.black,
         // No AppBar — full-screen clean look
-        body: GestureDetector(
-          onTap: _onScreenTap,
-          behavior: HitTestBehavior.opaque,
+        body: SwipeToDismissWrapper(
+          child: GestureDetector(
+            onTap: _onScreenTap,
+            behavior: HitTestBehavior.opaque,
           child: Stack(
             fit: StackFit.expand,
             children: [
@@ -829,6 +831,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
                 ),
             ],
           ),
+        ),
         ),
       ),
     );

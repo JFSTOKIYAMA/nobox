@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:nobox_chat_basic/core/providers/locale_provider.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 import 'package:font_awesome_flutter/font_awesome_flutter.dart';
@@ -183,9 +184,9 @@ class ProfilePage extends StatelessWidget {
                               )) {
                                 if (context.mounted) {
                                   ScaffoldMessenger.of(context).showSnackBar(
-                                    const SnackBar(
+                                    SnackBar(
                                       content: Text(
-                                        'Tidak dapat membuka tautan.',
+                                        context.trReadSafe('cannot_open_link'),
                                       ),
                                     ),
                                   );
@@ -193,7 +194,7 @@ class ProfilePage extends StatelessWidget {
                               }
                             },
                             icon: const Icon(Icons.menu_book, size: 18),
-                            label: const Text('Baca Selengkapnya'),
+                            label: Text(context.trSafe('read_more')),
                             style: OutlinedButton.styleFrom(
                               foregroundColor: isDark
                                   ? Colors.blue.shade300

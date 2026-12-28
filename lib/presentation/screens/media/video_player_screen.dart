@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 import 'package:flutter/material.dart';
+import 'package:nobox_chat_basic/core/providers/locale_provider.dart';
 import 'package:video_player/video_player.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -993,9 +994,9 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
       children: [
         const Icon(Icons.error_outline, color: Colors.redAccent, size: 56),
         const SizedBox(height: 16),
-        const Text(
-          'Gagal memuat video.',
-          style: TextStyle(color: Colors.white70, fontSize: 16),
+        Text(
+          context.trSafe('failed_load_video'),
+          style: const TextStyle(color: Colors.white70, fontSize: 16),
         ),
         const SizedBox(height: 12),
         TextButton.icon(
@@ -1007,7 +1008,10 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
             _initializePlayer();
           },
           icon: const Icon(Icons.refresh, color: Colors.white),
-          label: const Text('Coba lagi', style: TextStyle(color: Colors.white)),
+          label: Text(
+            context.trSafe('retry'),
+            style: const TextStyle(color: Colors.white),
+          ),
           style: TextButton.styleFrom(
             backgroundColor: Colors.white.withOpacity(0.15),
             padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 10),

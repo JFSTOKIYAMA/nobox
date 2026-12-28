@@ -307,6 +307,25 @@ class LocaleProvider with ChangeNotifier {
     'select_contact': 'Pilih Kontak',
     'enter_id': 'Masukkan ID atau nomor',
     'incomplete_fields': 'Kolom Belum Lengkap!',
+
+    // Messages, Read More, Media & Status
+    'read_more': 'Baca selengkapnya',
+    'show_less': 'Lebih sedikit',
+    'edited_badge': 'diedit',
+    'edited_badge_cap': 'Diedit',
+    'message_copied': 'Pesan tersalin',
+    'message_not_found': 'Pesan tidak ditemukan',
+    'failed_load_messages': 'Gagal memuat pesan',
+    'failed_load_video': 'Gagal memuat video',
+    'loading_older_messages': 'Memuat pesan lama...',
+    'loading_previous_messages': 'Memuat pesan sebelumnya...',
+    'loading_archived_chats': 'Memuat percakapan arsip...',
+    'send': 'Kirim',
+    'forward_in_nobox': 'Teruskan di Nobox',
+    'photo_forwarded_to': 'Foto berhasil diteruskan ke {name}',
+    'cannot_open_link': 'Tidak dapat membuka tautan.',
+    'message_not_synced_edit':
+        'Pesan belum tersinkronisasi dengan server, tidak dapat diedit saat ini.',
   };
 
   // ─── English Strings ───
@@ -495,6 +514,25 @@ class LocaleProvider with ChangeNotifier {
     'select_contact': 'Select Contact',
     'enter_id': 'Enter ID or number',
     'incomplete_fields': 'Incomplete Fields!',
+
+    // Messages, Read More, Media & Status
+    'read_more': 'Read more',
+    'show_less': 'Show less',
+    'edited_badge': 'edited',
+    'edited_badge_cap': 'Edited',
+    'message_copied': 'Message copied',
+    'message_not_found': 'Message not found',
+    'failed_load_messages': 'Failed to load messages',
+    'failed_load_video': 'Failed to load video',
+    'loading_older_messages': 'Loading older messages...',
+    'loading_previous_messages': 'Loading previous messages...',
+    'loading_archived_chats': 'Loading archived conversations...',
+    'send': 'Send',
+    'forward_in_nobox': 'Forward in Nobox',
+    'photo_forwarded_to': 'Photo forwarded to {name}',
+    'cannot_open_link': 'Cannot open link.',
+    'message_not_synced_edit':
+        'Message is not synced with the server yet and cannot be edited right now.',
   };
 }
 
@@ -507,4 +545,30 @@ extension L10nContext on BuildContext {
       Provider.of<LocaleProvider>(this).tParams(key, params);
   String trReadParams(String key, Map<String, String> params) =>
       Provider.of<LocaleProvider>(this, listen: false).tParams(key, params);
+
+  /// Safe variant that subscribes to [LocaleProvider] when available and falls back
+  /// gracefully in isolated widget tests without [LocaleProvider].
+  String trSafe(String key) {
+    try {
+      return Provider.of<LocaleProvider>(this).t(key);
+    } catch (_) {
+      return LocaleProvider._id[key] ?? LocaleProvider._en[key] ?? key;
+    }
+  }
+
+  String trReadSafe(String key) {
+    try {
+      return Provider.of<LocaleProvider>(this, listen: false).t(key);
+    } catch (_) {
+      return LocaleProvider._id[key] ?? LocaleProvider._en[key] ?? key;
+    }
+  }
+
+  String trReadParamsSafe(String key, Map<String, String> params) {
+    var result = trReadSafe(key);
+    params.forEach((paramKey, paramValue) {
+      result = result.replaceAll('{$paramKey}', paramValue);
+    });
+    return result;
+  }
 }

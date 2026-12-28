@@ -26,6 +26,7 @@ import '../../../core/services/api_client.dart';
 import '../../../core/app_config.dart';
 import '../../../core/model/message.dart';
 import '../../../core/providers/theme_provider.dart';
+import 'package:nobox_chat_basic/core/providers/locale_provider.dart';
 import '../screens/media/image_viewer_screen.dart';
 import '../screens/media/image_gallery_viewer_screen.dart';
 import '../screens/media/video_player_screen.dart';
@@ -254,7 +255,7 @@ class _MessageBubbleWidgetState extends State<MessageBubbleWidget>
       child: Padding(
         padding: const EdgeInsets.only(top: 4.0, bottom: 2.0, right: 8.0),
         child: Text(
-          _isExpanded ? 'Lebih sedikit' : 'Baca selengkapnya',
+          context.trSafe(_isExpanded ? 'show_less' : 'read_more'),
           style: TextStyle(
             color: toggleColor,
             fontSize: 13.5,
@@ -594,7 +595,7 @@ class _MessageBubbleWidgetState extends State<MessageBubbleWidget>
       children: [
         if (widget.message.isEdited) ...[
           Text(
-            'diedit ',
+            '${context.trSafe('edited_badge')} ',
             style: TextStyle(
               fontSize: 10,
               fontStyle: FontStyle.italic,
@@ -1832,8 +1833,12 @@ class _MessageBubbleWidgetState extends State<MessageBubbleWidget>
                 ),
               Text(
                 isMe
-                    ? (widget.message.isEdited ? 'diedit $displayTime' : displayTime)
-                    : (widget.message.isEdited ? ' • diedit $displayTime' : ' • $displayTime'),
+                    ? (widget.message.isEdited
+                          ? '${context.trSafe('edited_badge')} $displayTime'
+                          : displayTime)
+                    : (widget.message.isEdited
+                          ? ' • ${context.trSafe('edited_badge')} $displayTime'
+                          : ' • $displayTime'),
                 style: TextStyle(
                   fontSize: 11,
                   color: isDarkMode

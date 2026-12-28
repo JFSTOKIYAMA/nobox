@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:nobox_chat_basic/core/providers/locale_provider.dart';
 import '../../../core/theme/app_theme.dart';
 import 'package:provider/provider.dart';
 import '../../../core/providers/chat_provider.dart';
@@ -265,7 +266,7 @@ class _ArchiveListPageState extends State<ArchiveListPage> {
                           ),
                           const SizedBox(height: 16),
                           Text(
-                            'Memuat percakapan arsip...',
+                            context.trSafe('loading_archived_chats'),
                             style: TextStyle(
                               color: isDark
                                   ? Colors.grey.shade400

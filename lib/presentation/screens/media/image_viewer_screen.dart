@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/material.dart';
+import 'package:nobox_chat_basic/core/providers/locale_provider.dart';
 import 'package:provider/provider.dart';
 import 'package:cached_network_image/cached_network_image.dart';
 import '../../../core/providers/chat_provider.dart';
@@ -77,8 +78,8 @@ class ImageViewerScreen extends StatelessWidget {
 
     if (allChats.isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('Tidak ada obrolan aktif untuk diteruskan'),
+        SnackBar(
+          content: Text(context.trReadSafe('no_active_chats_forward')),
         ),
       );
       return;
@@ -136,10 +137,10 @@ class ImageViewerScreen extends StatelessWidget {
                             ),
                           ),
                           const SizedBox(width: 12),
-                          const Expanded(
+                          Expanded(
                             child: Text(
-                              'Teruskan ke...',
-                              style: TextStyle(
+                              context.trSafe('forward_to'),
+                              style: const TextStyle(
                                 color: Colors.white,
                                 fontWeight: FontWeight.bold,
                                 fontSize: 18,
@@ -413,7 +414,10 @@ class ImageViewerScreen extends StatelessWidget {
                                               ScaffoldMessenger.of(context).showSnackBar(
                                                 SnackBar(
                                                   content: Text(
-                                                    'Foto berhasil diteruskan ke $displayName',
+                                                    context.trReadParamsSafe(
+                                                      'photo_forwarded_to',
+                                                      {'name': displayName},
+                                                    ),
                                                   ),
                                                 ),
                                               );
@@ -423,7 +427,16 @@ class ImageViewerScreen extends StatelessWidget {
                                               ScaffoldMessenger.of(context).showSnackBar(
                                                 SnackBar(
                                                   content: Text(
-                                                    'Gagal meneruskan: ${errorMessage ?? "Terjadi kesalahan"}',
+                                                    context.trReadParamsSafe(
+                                                      'forward_failed',
+                                                      {
+                                                        'error':
+                                                            errorMessage ??
+                                                            context.trReadSafe(
+                                                              'unknown_error',
+                                                            ),
+                                                      },
+                                                    ),
                                                   ),
                                                   backgroundColor: Colors.redAccent,
                                                 ),
@@ -768,7 +781,7 @@ class ImageViewerScreen extends StatelessWidget {
                 flipX: true,
                 child: const Icon(Icons.reply, color: Colors.white),
               ),
-              tooltip: 'Teruskan di Nobox',
+              tooltip: context.trSafe('forward_in_nobox'),
               onPressed: () => _handleShare(context),
             ),
           ],

@@ -28,6 +28,7 @@ import '../about/about_page.dart' as about;
 import '../../widgets/chat_list_skeleton.dart';
 import '../../widgets/connection_status_banner.dart';
 import '../../widgets/authenticated_avatar.dart';
+import '../../widgets/add_agent_dialog.dart';
 import '../../widgets/channel_icon.dart';
 import '../../widgets/top_notification.dart';
 import '../../widgets/add_contact_dialog.dart';
@@ -142,6 +143,16 @@ class _ChatListPageState extends State<ChatListPage>
     final chatProvider = context.read<ChatProvider>();
     final themeProvider = Provider.of<ThemeProvider>(context);
     final isDark = themeProvider.isDarkMode;
+    final selectedList = List<String>.from(_selectedChats);
+    ChatModel? singleSelectedChat;
+    if (selectedList.length == 1) {
+      final idx = chatProvider.chats.indexWhere(
+        (c) => c.id == selectedList.first,
+      );
+      if (idx != -1) {
+        singleSelectedChat = chatProvider.chats[idx];
+      }
+    }
 
     return AppBar(
       backgroundColor: isDark ? AppTheme.darkSurface : Colors.blue.shade600,
@@ -158,6 +169,7 @@ class _ChatListPageState extends State<ChatListPage>
       actions: [
         IconButton(
           icon: const Icon(Icons.push_pin, color: Colors.white),
+          tooltip: 'Sematkan (Pin)',
           onPressed: () {
             final selected = List<String>.from(_selectedChats);
             final count = selected.length;
@@ -180,6 +192,7 @@ class _ChatListPageState extends State<ChatListPage>
         // [ACTION: ARCHIVE_MASSAL] - Ikon untuk arsip masal / multi select
         IconButton(
           icon: const Icon(Icons.archive_outlined, color: Colors.white),
+          tooltip: 'Pindahkan ke Arsip',
           onPressed: () {
             showDialog(
               context: context,
@@ -252,6 +265,199 @@ class _ChatListPageState extends State<ChatListPage>
                 ],
               ),
             );
+          },
+        ),
+        IconButton(
+          icon: const Icon(Icons.check_circle_outline, color: Colors.white),
+          tooltip: 'Tandai Selesai',
+          onPressed: () async {
+            final selected = List<String>.from(_selectedChats);
+            final count = selected.length;
+            setState(() => _selectedChats.clear());
+            final authProvider = Provider.of<AuthProvider>(
+              context,
+              listen: false,
+            );
+            final currentUser = authProvider.currentUser ?? '';
+            final agentName = currentUser.isNotEmpty ? currentUser : 'Agent';
+            for (final id in selected) {
+              final idx = chatProvider.chats.indexWhere((c) => c.id == id);
+              final accId = idx != -1 ? chatProvider.chats[idx].accountId : '';
+              chatProvider.updateChatStatus(
+                id,
+                'Resolved',
+                agentName: agentName,
+              );
+              await chatProvider.resolveChat(
+                id,
+                accountId: accId,
+                agentName: agentName,
+              );
+            }
+            if (mounted) {
+              ScaffoldMessenger.of(context).showSnackBar(
+                SnackBar(
+                  content: Text(
+                    count == 1
+                        ? 'Percakapan ditandai selesai'
+                        : '$count percakapan ditandai selesai',
+                  ),
+                ),
+              );
+            }
+          },
+        ),
+        PopupMenuButton<String>(
+          icon: const Icon(Icons.more_vert, color: Colors.white),
+          onSelected: (value) async {
+            if (value == 'add_agent' && singleSelectedChat != null) {
+              final target = singleSelectedChat;
+              setState(() => _selectedChats.clear());
+              showDialog(
+                context: context,
+                builder: (_) => AddAgentDialog(
+                  chatId: target.id,
+                  contactId: target.contactId,
+                  chId: target.chId,
+                  currentAgentName: target.agentName,
+                ),
+              );
+            } else if (value == 'toggle_mute' && singleSelectedChat != null) {
+              final target = singleSelectedChat;
+              final nextMuted = !target.muteAiAgent;
+              setState(() => _selectedChats.clear());
+              final ok = await chatProvider.toggleMuteAi(target.id, nextMuted);
+              if (mounted) {
+                ScaffoldMessenger.of(context).showSnackBar(
+                  SnackBar(
+                    content: Text(
+                      ok
+                          ? (nextMuted
+                                ? 'Bot di-mute untuk ${target.sender}'
+                                : 'Bot diaktifkan untuk ${target.sender}')
+                          : 'Gagal mengubah status Mute Bot',
+                    ),
+                  ),
+                );
+              }
+            } else if (value == 'toggle_block' && singleSelectedChat != null) {
+              final target = singleSelectedChat;
+              setState(() => _selectedChats.clear());
+              _confirmToggleBlock(target, chatProvider);
+            } else if (value == 'mute_all' || value == 'unmute_all') {
+              final muteTarget = value == 'mute_all';
+              final selected = List<String>.from(_selectedChats);
+              setState(() => _selectedChats.clear());
+              for (final id in selected) {
+                await chatProvider.toggleMuteAi(id, muteTarget);
+              }
+              if (mounted) {
+                ScaffoldMessenger.of(context).showSnackBar(
+                  SnackBar(
+                    content: Text(
+                      muteTarget
+                          ? '${selected.length} percakapan: Bot di-mute'
+                          : '${selected.length} percakapan: Bot diaktifkan',
+                    ),
+                  ),
+                );
+              }
+            } else if (value == 'more_options' && singleSelectedChat != null) {
+              final target = singleSelectedChat;
+              setState(() => _selectedChats.clear());
+              _showChatOptions(context, target, chatProvider);
+            }
+          },
+          itemBuilder: (ctx) {
+            if (singleSelectedChat != null) {
+              final isBlocked = chatProvider.resolveIsBlocked(
+                singleSelectedChat.id,
+                singleSelectedChat.isBlocked,
+              );
+              return [
+                const PopupMenuItem(
+                  value: 'add_agent',
+                  child: Row(
+                    children: [
+                      Icon(Icons.person_add_alt, size: 20),
+                      SizedBox(width: 12),
+                      Text('Add Human Agent'),
+                    ],
+                  ),
+                ),
+                PopupMenuItem(
+                  value: 'toggle_mute',
+                  child: Row(
+                    children: [
+                      Icon(
+                        singleSelectedChat.muteAiAgent
+                            ? Icons.smart_toy
+                            : Icons.smart_toy_outlined,
+                        size: 20,
+                      ),
+                      const SizedBox(width: 12),
+                      Text(
+                        singleSelectedChat.muteAiAgent
+                            ? 'Unmute Bot'
+                            : 'Mute Bot',
+                      ),
+                    ],
+                  ),
+                ),
+                PopupMenuItem(
+                  value: 'toggle_block',
+                  child: Row(
+                    children: [
+                      Icon(
+                        Icons.block,
+                        size: 20,
+                        color: isBlocked ? Colors.green : Colors.red,
+                      ),
+                      const SizedBox(width: 12),
+                      Text(
+                        isBlocked ? 'Buka Blokir Kontak' : 'Blokir Kontak',
+                        style: TextStyle(
+                          color: isBlocked ? Colors.green : Colors.red,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                const PopupMenuDivider(),
+                const PopupMenuItem(
+                  value: 'more_options',
+                  child: Row(
+                    children: [
+                      Icon(Icons.more_horiz, size: 20),
+                      SizedBox(width: 12),
+                      Text('Opsi Lainnya'),
+                    ],
+                  ),
+                ),
+              ];
+            }
+            return const [
+              PopupMenuItem(
+                value: 'mute_all',
+                child: Row(
+                  children: [
+                    Icon(Icons.smart_toy_outlined, size: 20),
+                    SizedBox(width: 12),
+                    Text('Mute Bot (Terpilih)'),
+                  ],
+                ),
+              ),
+              PopupMenuItem(
+                value: 'unmute_all',
+                child: Row(
+                  children: [
+                    Icon(Icons.smart_toy, size: 20),
+                    SizedBox(width: 12),
+                    Text('Unmute Bot (Terpilih)'),
+                  ],
+                ),
+              ),
+            ];
           },
         ),
       ],
@@ -2658,12 +2864,13 @@ class _ChatListPageState extends State<ChatListPage>
                                         // - Private + Link    -> To: 2 (LinkId)
                                         // - Private + Manual  -> To: 3 (Manual)
                                         // - Group             -> isGroup: true (Chat=1, GrpId)
-                                        final int resolvedToType =
-                                            selectedTo == 'Link'
-                                            ? 2
-                                            : (selectedTo == 'Manual' || isGroup
-                                                  ? 3
-                                                  : 1);
+                                        final int resolvedToType = isGroup
+                                            ? 3
+                                            : (selectedTo == 'Link'
+                                                  ? 2
+                                                  : (selectedTo == 'Manual'
+                                                        ? 3
+                                                        : 1));
                                         final result = await chatService
                                             .createNewRoom(
                                               accountId: accountIdInt,
@@ -2716,6 +2923,33 @@ class _ChatListPageState extends State<ChatListPage>
                                                     ?.toString()
                                                     .trim() ??
                                                 '';
+                                            if (isGroup &&
+                                                (rawNewRoomId.isEmpty ||
+                                                    rawNewRoomId == '0' ||
+                                                    rawNewRoomId.toLowerCase() ==
+                                                        'null')) {
+                                              showDialog(
+                                                context: context,
+                                                builder: (ctx) => AlertDialog(
+                                                  title: const Text(
+                                                    'Failed to Create Conversation',
+                                                  ),
+                                                  content: const Text(
+                                                    'Room grup belum berhasil dibuat di server (RoomId tidak ditemukan). Silakan coba lagi.',
+                                                  ),
+                                                  actions: [
+                                                    TextButton(
+                                                      onPressed: () =>
+                                                          Navigator.pop(ctx),
+                                                      child: const Text(
+                                                        'Tutup',
+                                                      ),
+                                                    ),
+                                                  ],
+                                                ),
+                                              );
+                                              return;
+                                            }
                                             final String newRoomIdStr =
                                                 (rawNewRoomId.isNotEmpty &&
                                                     (isGroup ||
@@ -4480,7 +4714,22 @@ class _ChatListPageState extends State<ChatListPage>
                   List<T> options,
                   ValueChanged<T?> onChanged, {
                   String Function(T)? itemAsString,
+                  T? allOption,
                 }) {
+                  final effectiveOptions = allOption != null
+                      ? <T>[
+                          allOption,
+                          ...options.where((o) {
+                            final s = itemAsString != null
+                                ? itemAsString(o)
+                                : o.toString();
+                            final allStr = itemAsString != null
+                                ? itemAsString(allOption)
+                                : allOption.toString();
+                            return s != allStr;
+                          }),
+                        ]
+                      : options;
                   return Padding(
                     padding: const EdgeInsets.only(bottom: 16),
                     child: Row(
@@ -4502,8 +4751,22 @@ class _ChatListPageState extends State<ChatListPage>
                         Expanded(
                           child: SearchableDropdown<T>(
                             value: value,
-                            options: options,
-                            onChanged: onChanged,
+                            options: effectiveOptions,
+                            onChanged: (selected) {
+                              if (allOption != null && selected != null) {
+                                final selStr = itemAsString != null
+                                    ? itemAsString(selected)
+                                    : selected.toString();
+                                final allStr = itemAsString != null
+                                    ? itemAsString(allOption)
+                                    : allOption.toString();
+                                if (selStr == allStr) {
+                                  onChanged(null);
+                                  return;
+                                }
+                              }
+                              onChanged(selected);
+                            },
                             itemAsString: itemAsString,
                           ),
                         ),
@@ -4603,8 +4866,8 @@ class _ChatListPageState extends State<ChatListPage>
                               const SizedBox(width: 12),
                               OutlinedButton.icon(
                                 onPressed: () {
-                                  // Reset hanya mengembalikan Draft Filter ke default;
-                                  // Applied Filter & daftar Inbox baru berubah setelah Apply ditekan.
+                                  // Reset seluruh filter ke kondisi default, sinkronkan provider,
+                                  // muat ulang Inbox, dan langsung tutup dialog filter.
                                   setDialogState(() {
                                     selectedStatus = null;
                                     selectedMuteAi = null;
@@ -4621,6 +4884,8 @@ class _ChatListPageState extends State<ChatListPage>
                                     selectedTagsId = null;
                                     selectedHumanAgentId = null;
                                   });
+                                  provider.resetFilters();
+                                  Navigator.pop(context);
                                 },
                                 icon: Icon(
                                   Icons.refresh,
@@ -4669,6 +4934,7 @@ class _ChatListPageState extends State<ChatListPage>
                                         () => selectedStatus = val,
                                       );
                                     },
+                                    allOption: 'Semua',
                                   ),
                                   buildDropdownRow(
                                     'Is Mute Ai Agent',
@@ -4679,6 +4945,7 @@ class _ChatListPageState extends State<ChatListPage>
                                         () => selectedMuteAi = val,
                                       );
                                     },
+                                    allOption: 'Semua',
                                   ),
                                   buildDropdownRow(
                                     'Read Status',
@@ -4689,6 +4956,7 @@ class _ChatListPageState extends State<ChatListPage>
                                         () => selectedReadStatus = val,
                                       );
                                     },
+                                    allOption: 'Semua',
                                   ),
                                   buildDropdownRow(
                                     'Channel',
@@ -4707,8 +4975,10 @@ class _ChatListPageState extends State<ChatListPage>
                                         () => selectedChannel = val,
                                       );
                                     },
-                                    itemAsString: (code) =>
-                                        channelCodeToName[code] ?? code,
+                                    itemAsString: (code) => code == 'Semua'
+                                        ? 'Semua'
+                                        : (channelCodeToName[code] ?? code),
+                                    allOption: 'Semua',
                                   ),
                                   buildDropdownRow(
                                     'Chat',
@@ -4717,6 +4987,7 @@ class _ChatListPageState extends State<ChatListPage>
                                     (val) {
                                       setDialogState(() => selectedChat = val);
                                     },
+                                    allOption: 'Semua',
                                   ),
                                   Padding(
                                     padding: const EdgeInsets.only(bottom: 16),
@@ -4919,9 +5190,16 @@ class _ChatListPageState extends State<ChatListPage>
                                         ? <ContactItem>[]
                                         : contacts,
                                     (val) => setDialogState(
-                                      () => selectedContactId = val?.id,
+                                      () => selectedContactId =
+                                          (val == null || val.id.isEmpty)
+                                          ? null
+                                          : val.id,
                                     ),
                                     itemAsString: (item) => item.name,
+                                    allOption: ContactItem(
+                                      id: '',
+                                      name: 'Semua',
+                                    ),
                                   ),
                                   buildDropdownRow<LinkItem>(
                                     'Link',
@@ -4936,9 +5214,13 @@ class _ChatListPageState extends State<ChatListPage>
                                           ),
                                     links.isEmpty ? <LinkItem>[] : links,
                                     (val) => setDialogState(
-                                      () => selectedLinkId = val?.id,
+                                      () => selectedLinkId =
+                                          (val == null || val.id.isEmpty)
+                                          ? null
+                                          : val.id,
                                     ),
                                     itemAsString: (item) => item.name,
+                                    allOption: LinkItem(id: '', name: 'Semua'),
                                   ),
                                   buildDropdownRow<GroupItem>(
                                     'Group',
@@ -4953,9 +5235,13 @@ class _ChatListPageState extends State<ChatListPage>
                                           ),
                                     groups.isEmpty ? <GroupItem>[] : groups,
                                     (val) => setDialogState(
-                                      () => selectedGroupId = val?.id,
+                                      () => selectedGroupId =
+                                          (val == null || val.id.isEmpty)
+                                          ? null
+                                          : val.id,
                                     ),
                                     itemAsString: (item) => item.name,
+                                    allOption: GroupItem(id: '', name: 'Semua'),
                                   ),
                                   buildDropdownRow<CampaignItem>(
                                     'Campaign',
@@ -4972,9 +5258,16 @@ class _ChatListPageState extends State<ChatListPage>
                                         ? <CampaignItem>[]
                                         : campaigns,
                                     (val) => setDialogState(
-                                      () => selectedCampaignId = val?.id,
+                                      () => selectedCampaignId =
+                                          (val == null || val.id.isEmpty)
+                                          ? null
+                                          : val.id,
                                     ),
                                     itemAsString: (item) => item.name,
+                                    allOption: CampaignItem(
+                                      id: '',
+                                      name: 'Semua',
+                                    ),
                                   ),
                                   buildDropdownRow<FunnelItem>(
                                     'Funnel',
@@ -4989,9 +5282,16 @@ class _ChatListPageState extends State<ChatListPage>
                                           ),
                                     funnels.isEmpty ? <FunnelItem>[] : funnels,
                                     (val) => setDialogState(
-                                      () => selectedFunnelId = val?.id,
+                                      () => selectedFunnelId =
+                                          (val == null || val.id.isEmpty)
+                                          ? null
+                                          : val.id,
                                     ),
                                     itemAsString: (item) => item.name,
+                                    allOption: FunnelItem(
+                                      id: '',
+                                      name: 'Semua',
+                                    ),
                                   ),
                                   buildDropdownRow<DealItem>(
                                     'Deal',
@@ -5006,9 +5306,13 @@ class _ChatListPageState extends State<ChatListPage>
                                           ),
                                     deals.isEmpty ? <DealItem>[] : deals,
                                     (val) => setDialogState(
-                                      () => selectedDealId = val?.id,
+                                      () => selectedDealId =
+                                          (val == null || val.id.isEmpty)
+                                          ? null
+                                          : val.id,
                                     ),
                                     itemAsString: (item) => item.name,
+                                    allOption: DealItem(id: '', name: 'Semua'),
                                   ),
                                   buildDropdownRow<TagItem>(
                                     'Tags',
@@ -5023,9 +5327,13 @@ class _ChatListPageState extends State<ChatListPage>
                                           ),
                                     tags.isEmpty ? <TagItem>[] : tags,
                                     (val) => setDialogState(
-                                      () => selectedTagsId = val?.id,
+                                      () => selectedTagsId =
+                                          (val == null || val.id.isEmpty)
+                                          ? null
+                                          : val.id,
                                     ),
                                     itemAsString: (item) => item.name,
+                                    allOption: TagItem(id: '', name: 'Semua'),
                                   ),
                                   buildDropdownRow<HumanAgentItem>(
                                     'Human Agents',
@@ -5043,9 +5351,16 @@ class _ChatListPageState extends State<ChatListPage>
                                         ? <HumanAgentItem>[]
                                         : agents,
                                     (val) => setDialogState(
-                                      () => selectedHumanAgentId = val?.id,
+                                      () => selectedHumanAgentId =
+                                          (val == null || val.id.isEmpty)
+                                          ? null
+                                          : val.id,
                                     ),
                                     itemAsString: (item) => item.name,
+                                    allOption: HumanAgentItem(
+                                      id: '',
+                                      name: 'Semua',
+                                    ),
                                   ),
                                   const SizedBox(height: 20),
                                 ],
@@ -5065,54 +5380,194 @@ class _ChatListPageState extends State<ChatListPage>
     );
   }
 
-  // FITUR: Bottom Sheet Opsi Chat (Pin, Archive, Assign)
-  // FUNGSI: Menampilkan menu pop-up di bawah layar ketika sebuah chat ditekan lama, memungkinkan agen untuk menyematkan, mengarsipkan, atau mengubah status tiket obrolan (Assign/Resolve).
+  void _confirmToggleBlock(ChatModel chat, ChatProvider chatProvider) {
+    final isCurrentlyBlocked = chatProvider.resolveIsBlocked(
+      chat.id,
+      chat.isBlocked,
+    );
+    final actionName = isCurrentlyBlocked ? 'Buka Blokir' : 'Blokir';
+    final actionDesc = isCurrentlyBlocked
+        ? 'Apakah Anda yakin ingin membuka blokir ${chat.sender}?'
+        : 'Apakah Anda yakin ingin memblokir ${chat.sender}?';
+
+    showDialog(
+      context: this.context,
+      builder: (ctx) => AlertDialog(
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+        title: Text(
+          '$actionName Kontak',
+          style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 18),
+        ),
+        content: Text(actionDesc, style: const TextStyle(fontSize: 15)),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('Batal'),
+          ),
+          ElevatedButton(
+            style: ElevatedButton.styleFrom(
+              backgroundColor: isCurrentlyBlocked ? Colors.green : Colors.red,
+              foregroundColor: Colors.white,
+            ),
+            onPressed: () async {
+              Navigator.pop(ctx);
+              final nextBlocked = !isCurrentlyBlocked;
+              final ok = await chatProvider.toggleBlockContact(
+                chat.id,
+                chat.contactId,
+                nextBlocked,
+              );
+              if (mounted) {
+                ScaffoldMessenger.of(this.context).showSnackBar(
+                  SnackBar(
+                    content: Text(
+                      ok
+                          ? (nextBlocked
+                                ? '${chat.sender} berhasil diblokir'
+                                : 'Blokir ${chat.sender} dibuka')
+                          : 'Gagal mengubah status blokir kontak',
+                    ),
+                  ),
+                );
+              }
+            },
+            child: Text(actionName),
+          ),
+        ],
+      ),
+    );
+  }
+
+  // FITUR: Bottom Sheet Opsi Chat (Pin, Archive, Assign, Mute Bot, Blokir, Mode Seleksi)
+  // FUNGSI: Menampilkan menu pop-up di bawah layar ketika sebuah chat ditekan lama atau dipilih opsinya.
   void _showChatOptions(
     BuildContext context,
     ChatModel chat,
     ChatProvider chatProvider,
   ) {
+    final isBlocked = chatProvider.resolveIsBlocked(chat.id, chat.isBlocked);
     showModalBottomSheet(
       context: context,
+      isScrollControlled: true,
       shape: const RoundedRectangleBorder(
         borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
       ),
-      builder: (context) => Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          const SizedBox(height: 8),
-          Container(
-            width: 40,
-            height: 4,
-            decoration: BoxDecoration(
-              color: Colors.grey[300],
-              borderRadius: BorderRadius.circular(2),
-            ),
-          ),
-          ListTile(
-            leading: Icon(
-              chat.isPinned ? Icons.push_pin_outlined : Icons.push_pin,
-              color: Colors.blue,
-            ),
-            title: Text(
-              chat.isPinned ? 'Lepas Pin Chat' : 'Sematkan Chat (Pin)',
-            ),
-            onTap: () {
-              final isPinned = chat.isPinned;
-              final sender = chat.sender;
-              final chatId = chat.id;
-              Navigator.pop(context);
-              chatProvider.togglePin(chatId);
-              ScaffoldMessenger.of(context).showSnackBar(
-                SnackBar(
-                  content: Text(
-                    isPinned ? 'Pin $sender dilepas' : '$sender pinned to top',
-                  ),
-                  duration: const Duration(seconds: 1),
+      builder: (sheetCtx) => SafeArea(
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const SizedBox(height: 8),
+              Container(
+                width: 40,
+                height: 4,
+                decoration: BoxDecoration(
+                  color: Colors.grey[300],
+                  borderRadius: BorderRadius.circular(2),
                 ),
-              );
-            },
-          ),
+              ),
+              ListTile(
+                leading: const Icon(
+                  Icons.checklist_rtl,
+                  color: Colors.blue,
+                ),
+                title: const Text('Pilih Percakapan (Mode Seleksi)'),
+                onTap: () {
+                  Navigator.pop(sheetCtx);
+                  setState(() => _selectedChats.add(chat.id));
+                },
+              ),
+              ListTile(
+                leading: Icon(
+                  chat.isPinned ? Icons.push_pin_outlined : Icons.push_pin,
+                  color: Colors.blue,
+                ),
+                title: Text(
+                  chat.isPinned ? 'Lepas Pin Chat' : 'Sematkan Chat (Pin)',
+                ),
+                onTap: () {
+                  final isPinned = chat.isPinned;
+                  final sender = chat.sender;
+                  final chatId = chat.id;
+                  Navigator.pop(sheetCtx);
+                  chatProvider.togglePin(chatId);
+                  ScaffoldMessenger.of(this.context).showSnackBar(
+                    SnackBar(
+                      content: Text(
+                        isPinned
+                            ? 'Pin $sender dilepas'
+                            : '$sender pinned to top',
+                      ),
+                      duration: const Duration(seconds: 1),
+                    ),
+                  );
+                },
+              ),
+              ListTile(
+                leading: const Icon(
+                  Icons.person_add_alt,
+                  color: Colors.blue,
+                ),
+                title: const Text('Add Human Agent'),
+                onTap: () {
+                  Navigator.pop(sheetCtx);
+                  showDialog(
+                    context: this.context,
+                    builder: (_) => AddAgentDialog(
+                      chatId: chat.id,
+                      contactId: chat.contactId,
+                      chId: chat.chId,
+                      currentAgentName: chat.agentName,
+                    ),
+                  );
+                },
+              ),
+              ListTile(
+                leading: Icon(
+                  chat.muteAiAgent
+                      ? Icons.smart_toy
+                      : Icons.smart_toy_outlined,
+                  color: Colors.teal,
+                ),
+                title: Text(chat.muteAiAgent ? 'Unmute Bot' : 'Mute Bot'),
+                onTap: () async {
+                  Navigator.pop(sheetCtx);
+                  final nextMuted = !chat.muteAiAgent;
+                  final ok = await chatProvider.toggleMuteAi(
+                    chat.id,
+                    nextMuted,
+                  );
+                  if (mounted) {
+                    ScaffoldMessenger.of(this.context).showSnackBar(
+                      SnackBar(
+                        content: Text(
+                          ok
+                              ? (nextMuted
+                                    ? 'Bot di-mute untuk ${chat.sender}'
+                                    : 'Bot diaktifkan untuk ${chat.sender}')
+                              : 'Gagal mengubah status Mute Bot',
+                        ),
+                      ),
+                    );
+                  }
+                },
+              ),
+              ListTile(
+                leading: Icon(
+                  Icons.block,
+                  color: isBlocked ? Colors.green : Colors.red,
+                ),
+                title: Text(
+                  isBlocked ? 'Buka Blokir Kontak' : 'Blokir Kontak',
+                  style: TextStyle(
+                    color: isBlocked ? Colors.green : Colors.red,
+                  ),
+                ),
+                onTap: () {
+                  Navigator.pop(sheetCtx);
+                  _confirmToggleBlock(chat, chatProvider);
+                },
+              ),
           // [ACTION: ARCHIVE_SINGLE] - Di gunakan agar user ketika memencet log press akan muncul opo up dari
           // bawah layar lalu memilih opsi archive (arsipkan chat)
           ListTile(
@@ -5296,6 +5751,8 @@ class _ChatListPageState extends State<ChatListPage>
             ),
           const SizedBox(height: 16),
         ],
+        ),
+        ),
       ),
     );
   }

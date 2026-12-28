@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
+import 'package:nobox_chat_basic/core/providers/locale_provider.dart';
 import '../../../core/services/signalr_service.dart';
 
 // =====================================================================
@@ -121,9 +122,9 @@ class _ConnectionStatusBannerState extends State<ConnectionStatusBanner>
                     border: Border.all(color: Colors.white70),
                     borderRadius: BorderRadius.circular(12),
                   ),
-                  child: const Text(
-                    'Coba Lagi',
-                    style: TextStyle(
+                  child: Text(
+                    context.trSafe('retry'),
+                    style: const TextStyle(
                       color: Colors.white,
                       fontSize: 12,
                       fontWeight: FontWeight.w500,

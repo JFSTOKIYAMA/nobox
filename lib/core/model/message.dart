@@ -860,6 +860,149 @@ class Message {
     return rawMsg.toString();
   }
 
+  /// Extract raw timestamp string from server/SignalR JSON across all known field variants.
+  static String extractRawTime(Map<String, dynamic> json) {
+    const keys = [
+      'In',
+      'in',
+      'TimeMsg',
+      'timeMsg',
+      'MsgTime',
+      'msgTime',
+      'Timestamp',
+      'timestamp',
+      'CreatedAt',
+      'createdAt',
+      'CreatedDate',
+      'createdDate',
+      'Time',
+      'time',
+      'Date',
+      'date',
+      'Up',
+      'up',
+    ];
+    for (final key in keys) {
+      final val = json[key];
+      if (val == null) continue;
+      final str = val.toString().trim();
+      if (str.isEmpty ||
+          str == 'null' ||
+          str == '0' ||
+          str == 'undefined' ||
+          str.startsWith('0001-01-01')) {
+        continue;
+      }
+      return str;
+    }
+    return '';
+  }
+
+  /// Parse raw timestamp string (ISO, space-separated, /Date(ms)/, or epoch) to UTC epoch ms.
+  /// Returns 0 if empty or unparseable.
+  static int parseTimestampMillis(String rawTime) {
+    final trimmed = rawTime.trim();
+    if (trimmed.isEmpty || trimmed == 'null' || trimmed == '0') return 0;
+
+    // 1. Legacy .NET / Serenity JSON date: /Date(1766895765000)/ or /Date(1766895765000+0700)/
+    final dotNetMatch = RegExp(r'^/Date\((-?\d+)([+-]\d{4})?\)/$').firstMatch(trimmed);
+    if (dotNetMatch != null) {
+      final ms = int.tryParse(dotNetMatch.group(1) ?? '');
+      if (ms != null && ms > 0) return ms;
+    }
+
+    // 2. Pure numeric epoch (seconds or milliseconds)
+    if (RegExp(r'^\d{10,13}$').hasMatch(trimmed)) {
+      final numVal = int.tryParse(trimmed);
+      if (numVal != null && numVal > 0) {
+        return trimmed.length <= 10 ? numVal * 1000 : numVal;
+      }
+    }
+
+    // 3. ISO 8601 or space-separated datetime
+    try {
+      String t = trimmed.replaceFirst(' ', 'T').replaceAll('ZZ', 'Z');
+      final hasExplicitTz = RegExp(r'(Z|[+-]\d{2}:?\d{2})$').hasMatch(t);
+      if (!hasExplicitTz && t.length >= 19) {
+        t += 'Z';
+      }
+      return DateTime.parse(t).toUtc().millisecondsSinceEpoch;
+    } catch (_) {
+      return 0;
+    }
+  }
+
+  /// Total-preorder comparator for chronological message sorting.
+  /// Dated messages are ordered ascending by timestamp (with numeric ID tie-breaker);
+  /// undated messages are placed after dated messages without violating transitivity.
+  static int compareChronologically(Message a, Message b) {
+    final ta = parseTimestampMillis(a.rawTime);
+    final tb = parseTimestampMillis(b.rawTime);
+    if (ta > 0 && tb > 0) {
+      if (ta != tb) return ta.compareTo(tb);
+      final idA = int.tryParse(a.id);
+      final idB = int.tryParse(b.id);
+      if (idA != null && idB != null && idA != idB) {
+        return idA.compareTo(idB);
+      }
+      return 0;
+    }
+    if (ta == 0 && tb == 0) return 0;
+    return ta == 0 ? 1 : -1;
+  }
+
+  /// Insert [newMessage] into [messages] in chronological order.
+  /// Never places an undated realtime message ahead of dated history.
+  static void insertInChronologicalOrder(
+    List<Message> messages,
+    Message newMessage,
+  ) {
+    if (messages.isEmpty) {
+      messages.add(newMessage);
+      return;
+    }
+
+    final newTime = parseTimestampMillis(newMessage.rawTime);
+    if (newTime <= 0) {
+      messages.add(newMessage);
+      return;
+    }
+
+    final newNumId = int.tryParse(newMessage.id);
+    for (int i = messages.length - 1; i >= 0; i--) {
+      final existing = messages[i];
+      final existingTime = parseTimestampMillis(existing.rawTime);
+      if (existingTime <= 0) {
+        // Skip trailing undated items when placing a dated message
+        continue;
+      }
+      if (newTime > existingTime) {
+        messages.insert(i + 1, newMessage);
+        return;
+      }
+      if (newTime == existingTime) {
+        final existingNumId = int.tryParse(existing.id);
+        if (newNumId != null &&
+            existingNumId != null &&
+            newNumId < existingNumId) {
+          continue;
+        }
+        messages.insert(i + 1, newMessage);
+        return;
+      }
+    }
+
+    // All dated messages are newer than newMessage; place before the first dated message
+    final firstDatedIdx = messages.indexWhere(
+      (m) => parseTimestampMillis(m.rawTime) > 0,
+    );
+    if (firstDatedIdx != -1) {
+      messages.insert(firstDatedIdx, newMessage);
+    } else {
+      messages.add(newMessage);
+    }
+  }
+
   /// Format ISO timestamp "2026-03-25T05:42:28.107" → "25 Mar, 05:42"
   static String _formatIsoTime(String raw) {
     const months = [
@@ -876,19 +1019,12 @@ class Message {
       'Nov',
       'Dec',
     ];
-    try {
-      String timeString = raw;
-      // Jika dari server tidak ada penanda zona waktu (Z atau +), paksa anggap sebagai UTC ('Z')
-      if (!timeString.endsWith('Z') &&
-          !timeString.contains('+') &&
-          timeString.length >= 19) {
-        timeString += 'Z';
-      }
-      final dt = DateTime.parse(timeString).toLocal();
+    final ms = parseTimestampMillis(raw);
+    if (ms > 0) {
+      final dt = DateTime.fromMillisecondsSinceEpoch(ms, isUtc: true).toLocal();
       return "${dt.day.toString().padLeft(2, '0')} ${months[dt.month - 1]}, ${dt.hour.toString().padLeft(2, '0')}:${dt.minute.toString().padLeft(2, '0')}";
-    } catch (_) {
-      return raw; // Kembalikan apa adanya jika proses parse gagal
     }
+    return raw; // Kembalikan apa adanya jika proses parse gagal
   }
 
   /// Ekstrak koordinat (latitude, longitude) dari sembarang teks/JSON lokasi
@@ -2396,15 +2532,9 @@ class Message {
       }
     }
 
-    // Format time — parse ISO timestamp to readable format
-    final rawTime =
-        json['In']?.toString() ??
-        json['timestamp']?.toString() ??
-        json['CreatedAt']?.toString() ??
-        '';
-    final formattedTime = rawTime.contains('T')
-        ? _formatIsoTime(rawTime)
-        : rawTime;
+    // Format time — parse server/SignalR timestamp across all known fields
+    final rawTime = extractRawTime(json);
+    final formattedTime = rawTime.isNotEmpty ? _formatIsoTime(rawTime) : '';
 
     // Debug: log audio path for voice messages
     if (msgType == MessageType.voice) {

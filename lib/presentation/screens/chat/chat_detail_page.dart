@@ -333,17 +333,6 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
     });
   }
 
-  int _parseMessageTimestamp(Message m) {
-    if (m.rawTime.isEmpty) return 0;
-    try {
-      String t = m.rawTime.replaceFirst(' ', 'T').replaceAll('ZZ', 'Z');
-      if (!t.endsWith('Z') && !t.contains('+') && t.length >= 19) t += 'Z';
-      return DateTime.parse(t).millisecondsSinceEpoch;
-    } catch (_) {
-      return 0;
-    }
-  }
-
   Set<String> _serverIdentityTokens({String? id, String? idAlias}) {
     final tokens = <String>{};
     void add(String? value) {
@@ -564,27 +553,7 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
       return;
     }
 
-    final newTime = _parseMessageTimestamp(newMessage);
-    if (_messages.isEmpty) {
-      _messages.add(newMessage);
-      return;
-    }
-
-    final lastTime = _parseMessageTimestamp(_messages.last);
-    if (newTime >= lastTime) {
-      // 99.9% dari pesan realtime yang masuk adalah pesan terbaru: O(1) append langsung
-      _messages.add(newMessage);
-    } else {
-      // Jika waktu pesan lebih lampau (out of order), sisipkan di indeks yang tepat
-      int insertIdx = _messages.indexWhere(
-        (m) => _parseMessageTimestamp(m) > newTime,
-      );
-      if (insertIdx != -1) {
-        _messages.insert(insertIdx, newMessage);
-      } else {
-        _messages.add(newMessage);
-      }
-    }
+    Message.insertInChronologicalOrder(_messages, newMessage);
   }
 
   /// Helper untuk mencari index pesan lokal dengan pencocokan multi-identitas
@@ -1843,28 +1812,7 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
                 final sortedList = List<Message>.from(
                   response.data!,
                 ).map(_normalizeMessageDirection).toList();
-                sortedList.sort((a, b) {
-                  if (a.rawTime.isEmpty || b.rawTime.isEmpty) return 0;
-                  try {
-                    String ta = a.rawTime
-                        .replaceFirst(' ', 'T')
-                        .replaceAll('ZZ', 'Z');
-                    String tb = b.rawTime
-                        .replaceFirst(' ', 'T')
-                        .replaceAll('ZZ', 'Z');
-                    if (!ta.endsWith('Z') &&
-                        !ta.contains('+') &&
-                        ta.length >= 19)
-                      ta += 'Z';
-                    if (!tb.endsWith('Z') &&
-                        !tb.contains('+') &&
-                        tb.length >= 19)
-                      tb += 'Z';
-                    return DateTime.parse(ta).compareTo(DateTime.parse(tb));
-                  } catch (_) {
-                    return 0;
-                  }
-                });
+                sortedList.sort(Message.compareChronologically);
 
                 // FIX HOT RESTART: Jangan timpa pesan yang sudah ter-restore di memori!
                 // Gabungkan sortedList dari server dengan pesan lokal di _messages.
@@ -2160,28 +2108,7 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
                   }
                 }
                 final finalSorted = mergedList;
-                finalSorted.sort((a, b) {
-                  if (a.rawTime.isEmpty || b.rawTime.isEmpty) return 0;
-                  try {
-                    String ta = a.rawTime
-                        .replaceFirst(' ', 'T')
-                        .replaceAll('ZZ', 'Z');
-                    String tb = b.rawTime
-                        .replaceFirst(' ', 'T')
-                        .replaceAll('ZZ', 'Z');
-                    if (!ta.endsWith('Z') &&
-                        !ta.contains('+') &&
-                        ta.length >= 19)
-                      ta += 'Z';
-                    if (!tb.endsWith('Z') &&
-                        !tb.contains('+') &&
-                        tb.length >= 19)
-                      tb += 'Z';
-                    return DateTime.parse(ta).compareTo(DateTime.parse(tb));
-                  } catch (_) {
-                    return 0;
-                  }
-                });
+                finalSorted.sort(Message.compareChronologically);
                 // FIX: Konsolidasi pesan edit protokol yang memiliki editTargetId spesifik pada riwayat percakapan
                 final Set<Message> protocolMessagesToRemove = {};
                 for (final editProtocolMsg in finalSorted) {
@@ -2652,24 +2579,7 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
               }
 
               // Lakukan sorting ulang setelah injeksi cache
-              _messages.sort((a, b) {
-                if (a.rawTime.isEmpty || b.rawTime.isEmpty) return 0;
-                try {
-                  String ta = a.rawTime
-                      .replaceFirst(' ', 'T')
-                      .replaceAll('ZZ', 'Z');
-                  String tb = b.rawTime
-                      .replaceFirst(' ', 'T')
-                      .replaceAll('ZZ', 'Z');
-                  if (!ta.endsWith('Z') && !ta.contains('+') && ta.length >= 19)
-                    ta += 'Z';
-                  if (!tb.endsWith('Z') && !tb.contains('+') && tb.length >= 19)
-                    tb += 'Z';
-                  return DateTime.parse(ta).compareTo(DateTime.parse(tb));
-                } catch (_) {
-                  return 0;
-                }
-              });
+              _messages.sort(Message.compareChronologically);
               _invalidateDisplayMessagesCache();
               _savePersistentMessages();
             }
@@ -3518,11 +3428,18 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
                     oldMsg.isEdited || msg.isEdited || isServerMeaningfulEdit;
                 final updatedAck = msg.ack > oldMsg.ack ? msg.ack : oldMsg.ack;
 
+                final shouldTakeServerTime =
+                    msg.rawTime.isNotEmpty &&
+                    (oldMsg.rawTime.isEmpty || oldMsg.id.startsWith('temp_'));
                 _messages[existingMatchIdx] = oldMsg.copyWith(
                   id: msg.id,
                   idAlias: (msg.idAlias != null && msg.idAlias!.isNotEmpty)
                       ? msg.idAlias
                       : oldMsg.idAlias,
+                  time: shouldTakeServerTime && msg.time.isNotEmpty
+                      ? msg.time
+                      : oldMsg.time,
+                  rawTime: shouldTakeServerTime ? msg.rawTime : oldMsg.rawTime,
                   content: shouldTakeServerContent
                       ? msg.content
                       : oldMsg.content,
@@ -3609,20 +3526,7 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
           if (hasNewMessages) {
             _removeDuplicateTempSubBubbles();
             // Lakukan sorting lokal lagi untuk memastikan urutan total tidak berantakan
-            _messages.sort((a, b) {
-              if (a.rawTime.isEmpty || b.rawTime.isEmpty) return 0;
-              try {
-                String ta = a.rawTime;
-                String tb = b.rawTime;
-                if (!ta.endsWith('Z') && !ta.contains('+') && ta.length >= 19)
-                  ta += 'Z';
-                if (!tb.endsWith('Z') && !tb.contains('+') && tb.length >= 19)
-                  tb += 'Z';
-                return DateTime.parse(ta).compareTo(DateTime.parse(tb));
-              } catch (_) {
-                return 0;
-              }
-            });
+            _messages.sort(Message.compareChronologically);
 
             // FIX: Deduplikasi pasca-polling aman
             // Hanya hapus jika ID server persis sama, JANGAN hapus pesan hanya karena teks sama
@@ -4107,7 +4011,7 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
                 time: _formatFullTime(parsedTime),
                 rawTime: timeMsg.isNotEmpty
                     ? timeMsg
-                    : DateTime.now().toIso8601String(),
+                    : DateTime.now().toUtc().toIso8601String(),
                 isMe: false,
                 status: MessageStatus.read,
                 fromId: chat.sender,
@@ -4721,6 +4625,14 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
               for (int i = _messages.length - 1; i >= 0; i--) {
                 final m = _messages[i];
                 if (!m.isMe) continue;
+                // Jangan pernah anggap pesan server berbeda (ID server berbeda) sebagai echo dari pesan lama
+                if (echoId.isNotEmpty &&
+                    !echoId.startsWith('temp_') &&
+                    m.id.isNotEmpty &&
+                    !m.id.startsWith('temp_') &&
+                    m.id != echoId) {
+                  continue;
+                }
                 final bool isPendingOrRecent =
                     m.id.isEmpty ||
                     m.id.startsWith('temp_') ||
@@ -4857,9 +4769,18 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
             contactId: chat.contactId,
           ),
         );
-        final normalizedOutbound = parsedOutboundMsg.isMe
+        var normalizedOutbound = parsedOutboundMsg.isMe
             ? parsedOutboundMsg
             : parsedOutboundMsg.copyWith(isMe: true);
+        if (normalizedOutbound.rawTime.isEmpty) {
+          final nowUtc = DateTime.now().toUtc();
+          normalizedOutbound = normalizedOutbound.copyWith(
+            rawTime: nowUtc.toIso8601String(),
+            time: normalizedOutbound.time.isEmpty
+                ? _formatFullTime(nowUtc.toLocal())
+                : normalizedOutbound.time,
+          );
+        }
         if (mounted) {
           setState(() {
             _addMessageInOrder(normalizedOutbound);
@@ -4868,6 +4789,9 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
           _invalidateDisplayMessagesCache();
           _savePersistentMessages();
           _syncLastMessageToProvider();
+          if (_isNearBottom) {
+            _scrollToBottom();
+          }
         }
         return;
       }
@@ -5058,6 +4982,16 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
                       rawTime: parsedMessage.rawTime,
                     )))) {
           parsedMessage = parsedMessage.copyWith(isMe: true);
+        }
+
+        if (parsedMessage.rawTime.isEmpty) {
+          final nowUtc = DateTime.now().toUtc();
+          parsedMessage = parsedMessage.copyWith(
+            rawTime: nowUtc.toIso8601String(),
+            time: parsedMessage.time.isEmpty
+                ? _formatFullTime(nowUtc.toLocal())
+                : parsedMessage.time,
+          );
         }
 
         // Evaluasi isMe diserahkan ke model Message.fromJson()
@@ -5819,8 +5753,8 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             content: Row(
-              children: const [
-                SizedBox(
+              children: [
+                const SizedBox(
                   width: 16,
                   height: 16,
                   child: CircularProgressIndicator(
@@ -5828,8 +5762,8 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
                     color: Colors.white,
                   ),
                 ),
-                SizedBox(width: 12),
-                Text('Memuat pesan sebelumnya...'),
+                const SizedBox(width: 12),
+                Text(context.trReadSafe('loading_previous_messages')),
               ],
             ),
             duration: const Duration(seconds: 4),
@@ -6003,11 +5937,22 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
             final rMap = d['Room'] is Map
                 ? Map<String, dynamic>.from(d['Room'] as Map)
                 : d;
-            final rawGrpId = (rMap['GrpId'] ?? rMap['grp_id'])
-                ?.toString()
-                .trim();
+            final rawGrpId =
+                (rMap['GrpId'] ??
+                        rMap['grp_id'] ??
+                        rMap['GroupId'] ??
+                        d['GrpId'] ??
+                        d['GroupId'])
+                    ?.toString()
+                    .trim();
             final rawGrpNm =
-                (rMap['GroupNm'] ?? rMap['GroupName'] ?? rMap['group_name'])
+                (rMap['GroupNm'] ??
+                        rMap['GroupName'] ??
+                        rMap['group_name'] ??
+                        rMap['Grp'] ??
+                        d['GroupNm'] ??
+                        d['GroupName'] ??
+                        d['Grp'])
                     ?.toString()
                     .trim();
             final rawCtReal = rMap['CtRealId']?.toString().trim();
@@ -6059,8 +6004,20 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
                 rawCtId != '0' &&
                 rawCtId.toLowerCase() != 'null';
 
+            final bool isConfirmedLocalGroup =
+                chat.isGroup &&
+                chat.groupId.isNotEmpty &&
+                chat.groupId != '0' &&
+                chat.groupId.toLowerCase() != 'null';
+
             final bool isGrp;
-            if (isExplicitPrivateFlag || hasExplicitPrivateIdentifier) {
+            if (hasExplicitPrivateIdentifier) {
+              isGrp = false;
+            } else if (isConfirmedLocalGroup) {
+              // Pertahankan identitas Group Conversation yang sudah terkonfirmasi
+              // meskipun DetailRoom belum mengembalikan IsGrp=1 atau GroupNm.
+              isGrp = true;
+            } else if (isExplicitPrivateFlag) {
               isGrp = false;
             } else if (hasExplicitGroupIdentifier || isGrpFlag) {
               isGrp = true;
@@ -6186,9 +6143,11 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
                     : ((linkId != null && linkId.isNotEmpty && linkId != '0')
                           ? linkId
                           : chat.contactId),
-                link: (linkId != null && linkId.isNotEmpty && linkId != '0')
-                    ? linkId
-                    : chat.link,
+                link: isGrp
+                    ? chat.link
+                    : ((linkId != null && linkId.isNotEmpty && linkId != '0')
+                          ? linkId
+                          : chat.link),
                 extId: isGrp
                     ? ''
                     : ((extId != null && extId.isNotEmpty)
@@ -6756,7 +6715,9 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
     final isGroupChat = chat.isGroupChat;
 
     final resolvedGroupId = isGroupChat
-        ? (chat.groupId.isNotEmpty && chat.groupId != '0'
+        ? (chat.groupId.isNotEmpty &&
+                  chat.groupId != '0' &&
+                  chat.groupId.toLowerCase() != 'null'
               ? chat.groupId
               : (isTelegram && chat.ctRealId.startsWith('-')
                     ? chat.ctRealId
@@ -6764,6 +6725,28 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
                           ? chat.link
                           : (chat.id.startsWith('-') ? chat.id : null))))
         : null;
+
+    final bool isGroupIdentityMissing =
+        isGroupChat &&
+        (resolvedGroupId == null ||
+            resolvedGroupId.isEmpty ||
+            resolvedGroupId == '0' ||
+            resolvedGroupId.toLowerCase() == 'null');
+
+    final bool hasValidServerRoomId =
+        chat.id.isNotEmpty &&
+        chat.id != '0' &&
+        chat.id.toLowerCase() != 'null' &&
+        !chat.id.startsWith('temp_') &&
+        !RegExp(r'^1[6-9]\d{11}$').hasMatch(chat.id.trim());
+
+    final String resolvedReceiver = isGroupChat
+        ? (hasValidServerRoomId ? chat.id : (resolvedGroupId ?? ''))
+        : (chat.id.isNotEmpty &&
+                  chat.id != '0' &&
+                  !chat.id.startsWith('temp_')
+              ? chat.id
+              : (chat.ctRealId.isNotEmpty ? chat.ctRealId : chat.contactId));
 
     final resolvedExtId = isGroupChat
         ? null
@@ -6789,7 +6772,9 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
                                 : null))));
 
     try {
-      if (targetReplyMsg != null &&
+      if (isGroupIdentityMissing) {
+        errorMsg = 'Data identitas grup belum lengkap atau tidak valid';
+      } else if (targetReplyMsg != null &&
           (finalReplyId == null || finalReplyId.isEmpty)) {
         errorMsg = 'Original message ID is not available yet for reply';
       } else if (finalReplyId != null) {
@@ -6822,14 +6807,7 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
         if (!isSuccess) {
           final restResp = await _chatService.sendMessage(
             MessageRequest(
-              receiver:
-                  chat.id.isNotEmpty &&
-                      chat.id != '0' &&
-                      !chat.id.startsWith('temp_')
-                  ? chat.id
-                  : (chat.ctRealId.isNotEmpty
-                        ? chat.ctRealId
-                        : chat.contactId),
+              receiver: resolvedReceiver,
               content: finalContent,
               accountId: _getResolvedAccountId(chatProvider),
               contactId: isGroupChat
@@ -6856,12 +6834,7 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
         );
         final restResp = await _chatService.sendMessage(
           MessageRequest(
-            receiver:
-                chat.id.isNotEmpty &&
-                    chat.id != '0' &&
-                    !chat.id.startsWith('temp_')
-                ? chat.id
-                : (chat.ctRealId.isNotEmpty ? chat.ctRealId : chat.contactId),
+            receiver: resolvedReceiver,
             content: finalContent,
             accountId: _getResolvedAccountId(chatProvider),
             contactId: isGroupChat
@@ -7955,10 +7928,17 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
 
       // 1. Kirim lokasi secara paralel via SignalR & REST API
       try {
-        final isGroupChat =
-            chat.isGroup || (chat.groupId.isNotEmpty && chat.groupId != '0');
+        final isGroupChat = chat.isGroupChat;
 
-        final resolvedGroupId = isGroupChat ? chat.groupId : null;
+        final resolvedGroupId = isGroupChat &&
+                chat.groupId.isNotEmpty &&
+                chat.groupId != '0' &&
+                chat.groupId.toLowerCase() != 'null'
+            ? chat.groupId
+            : null;
+        if (isGroupChat && resolvedGroupId == null) {
+          throw Exception('Data identitas grup belum lengkap atau tidak valid');
+        }
         final resolvedExtId = isGroupChat
             ? null
             : (chat.extId.isNotEmpty
@@ -7976,7 +7956,7 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
           MessageRequest(
             receiver: chat.id.isNotEmpty && chat.id != '0'
                 ? chat.id
-                : chat.contactId,
+                : (isGroupChat ? (resolvedGroupId ?? '') : chat.contactId),
             content: locationText,
             accountId: _getResolvedAccountId(chatProvider),
             contactId: isGroupChat
@@ -9553,11 +9533,13 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
           shape: RoundedRectangleBorder(
             borderRadius: BorderRadius.circular(16),
           ),
-          onSelected: (value) {
+          onSelected: (value) async {
             if (chat.isArchived &&
                 (value == 'add_agent' ||
                     value == 'mark_resolved' ||
-                    value == 'archive_conversation')) {
+                    value == 'archive_conversation' ||
+                    value == 'toggle_mute_bot' ||
+                    value == 'toggle_block')) {
               return; // Guard: Jangan izinkan jika percakapan sudah diarsip
             }
             if (value == 'add_agent') {
@@ -9568,99 +9550,224 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
               _handleArchiveConversation();
             } else if (value == 'unarchive_conversation') {
               _showRestoreArchivedDialog();
+            } else if (value == 'toggle_pin') {
+              final chatProvider = Provider.of<ChatProvider>(
+                context,
+                listen: false,
+              );
+              final nextPinned = !chat.isPinned;
+              setState(() {
+                chat = chat.copyWith(isPinned: nextPinned);
+              });
+              chatProvider.togglePin(chat.id);
+              ScaffoldMessenger.of(context).showSnackBar(
+                SnackBar(
+                  content: Text(
+                    nextPinned
+                        ? '${chat.sender} disematkan'
+                        : 'Pin ${chat.sender} dilepas',
+                  ),
+                  duration: const Duration(seconds: 1),
+                ),
+              );
+            } else if (value == 'toggle_mute_bot') {
+              final chatProvider = Provider.of<ChatProvider>(
+                context,
+                listen: false,
+              );
+              final nextMuted = !chat.muteAiAgent;
+              setState(() {
+                chat = chat.copyWith(muteAiAgent: nextMuted);
+              });
+              final ok = await chatProvider.toggleMuteAi(chat.id, nextMuted);
+              if (!mounted) return;
+              if (!ok) {
+                setState(() {
+                  chat = chat.copyWith(muteAiAgent: !nextMuted);
+                });
+              }
+              ScaffoldMessenger.of(context).showSnackBar(
+                SnackBar(
+                  content: Text(
+                    ok
+                        ? (nextMuted
+                              ? 'Bot di-mute untuk ${chat.sender}'
+                              : 'Bot diaktifkan untuk ${chat.sender}')
+                        : 'Gagal mengubah status Mute Bot',
+                  ),
+                ),
+              );
+            } else if (value == 'toggle_block') {
+              _confirmToggleBlockFromMenu();
             } else if (value == 'help') {
               _openHelpUrl();
             }
           },
-          itemBuilder: (context) => [
-            // HANYA MUNCUL JIKA CHAT TIDAK SEDANG DIARSIP
-            if (!chat.isArchived)
-              PopupMenuItem(
-                value: 'add_agent',
-                child: Row(
-                  children: [
-                    Icon(
-                      Icons.person_add_alt,
-                      size: 24,
-                      color: isDark ? Colors.white70 : Colors.black87,
-                    ),
-                    const SizedBox(width: 16),
-                    const Text(
-                      'Add Human Agent',
-                      style: TextStyle(fontSize: 16),
-                    ),
-                  ],
-                ),
-              ),
-            // HANYA MUNCUL JIKA CHAT TIDAK SEDANG DIARSIP
-            if (!chat.isArchived)
-              PopupMenuItem(
-                value: 'mark_resolved',
-                child: Row(
-                  children: [
-                    Icon(
-                      Icons.check_circle_outline,
-                      size: 24,
-                      color: isDark ? Colors.white70 : Colors.black87,
-                    ),
-                    const SizedBox(width: 16),
-                    const Text(
-                      'Mark as Resolved',
-                      style: TextStyle(fontSize: 16),
-                    ),
-                  ],
-                ),
-              ),
-            if (!chat.isArchived)
-              PopupMenuItem(
-                value: 'archive_conversation',
-                child: Row(
-                  children: [
-                    Icon(
-                      Icons.archive_outlined,
-                      size: 24,
-                      color: isDark ? Colors.white70 : Colors.black87,
-                    ),
-                    const SizedBox(width: 16),
-                    const Text(
-                      'Archived Conversation',
-                      style: TextStyle(fontSize: 16),
-                    ),
-                  ],
-                ),
-              )
-            else
-              PopupMenuItem(
-                value: 'unarchive_conversation',
-                child: Row(
-                  children: [
-                    Icon(
-                      Icons.restore_outlined,
-                      size: 24,
-                      color: isDark ? Colors.white70 : Colors.black87,
-                    ),
-                    const SizedBox(width: 16),
-                    const Text(
-                      'Restore Conversation',
-                      style: TextStyle(fontSize: 16),
-                    ),
-                  ],
-                ),
-              ),
-            const PopupMenuItem(
-              value: 'help',
-              child: Row(
-                children: [
-                  Icon(Icons.help_outline, size: 24, color: Colors.red),
-                  SizedBox(width: 16),
-                  Text(
-                    'Help',
-                    style: TextStyle(color: Colors.red, fontSize: 16),
+          itemBuilder: (context) {
+            final chatProvider = Provider.of<ChatProvider>(
+              context,
+              listen: false,
+            );
+            final isBlocked = chatProvider.resolveIsBlocked(
+              chat.id,
+              chat.isBlocked,
+            );
+            final isResolved = chat.status.toLowerCase() == 'resolved';
+            return [
+              // 1. Add Human Agent (NoBox AI)
+              if (!chat.isArchived)
+                PopupMenuItem(
+                  value: 'add_agent',
+                  child: Row(
+                    children: [
+                      Icon(
+                        Icons.person_add_alt,
+                        size: 24,
+                        color: isDark ? Colors.white70 : Colors.black87,
+                      ),
+                      const SizedBox(width: 16),
+                      const Text(
+                        'Add Human Agent',
+                        style: TextStyle(fontSize: 16),
+                      ),
+                    ],
                   ),
-                ],
+                ),
+              // 2. Mark as Resolved (NoBox AI)
+              if (!chat.isArchived && !isResolved)
+                PopupMenuItem(
+                  value: 'mark_resolved',
+                  child: Row(
+                    children: [
+                      Icon(
+                        Icons.check_circle_outline,
+                        size: 24,
+                        color: isDark ? Colors.white70 : Colors.black87,
+                      ),
+                      const SizedBox(width: 16),
+                      const Text(
+                        'Mark as Resolved',
+                        style: TextStyle(fontSize: 16),
+                      ),
+                    ],
+                  ),
+                ),
+              // 3. Archived Conversation / Restore Conversation (NoBox AI)
+              if (!chat.isArchived)
+                PopupMenuItem(
+                  value: 'archive_conversation',
+                  child: Row(
+                    children: [
+                      Icon(
+                        Icons.archive_outlined,
+                        size: 24,
+                        color: isDark ? Colors.white70 : Colors.black87,
+                      ),
+                      const SizedBox(width: 16),
+                      const Text(
+                        'Archived Conversation',
+                        style: TextStyle(fontSize: 16),
+                      ),
+                    ],
+                  ),
+                )
+              else
+                PopupMenuItem(
+                  value: 'unarchive_conversation',
+                  child: Row(
+                    children: [
+                      Icon(
+                        Icons.restore_outlined,
+                        size: 24,
+                        color: isDark ? Colors.white70 : Colors.black87,
+                      ),
+                      const SizedBox(width: 16),
+                      const Text(
+                        'Restore Conversation',
+                        style: TextStyle(fontSize: 16),
+                      ),
+                    ],
+                  ),
+                ),
+              // Fitur khusus NoBox Chat (Sematkan, Mute Bot, Blokir Kontak)
+              const PopupMenuDivider(),
+              PopupMenuItem(
+                value: 'toggle_pin',
+                child: Row(
+                  children: [
+                    Icon(
+                      chat.isPinned
+                          ? Icons.push_pin_outlined
+                          : Icons.push_pin,
+                      size: 24,
+                      color: isDark ? Colors.white70 : Colors.black87,
+                    ),
+                    const SizedBox(width: 16),
+                    Text(
+                      chat.isPinned ? 'Lepas Pin' : 'Sematkan',
+                      style: const TextStyle(fontSize: 16),
+                    ),
+                  ],
+                ),
               ),
-            ),
-          ],
+              if (!chat.isArchived)
+                PopupMenuItem(
+                  value: 'toggle_mute_bot',
+                  child: Row(
+                    children: [
+                      Icon(
+                        chat.muteAiAgent
+                            ? Icons.smart_toy
+                            : Icons.smart_toy_outlined,
+                        size: 24,
+                        color: isDark ? Colors.white70 : Colors.black87,
+                      ),
+                      const SizedBox(width: 16),
+                      Text(
+                        chat.muteAiAgent ? 'Unmute Bot' : 'Mute Bot',
+                        style: const TextStyle(fontSize: 16),
+                      ),
+                    ],
+                  ),
+                ),
+              if (!chat.isArchived)
+                PopupMenuItem(
+                  value: 'toggle_block',
+                  child: Row(
+                    children: [
+                      Icon(
+                        Icons.block,
+                        size: 24,
+                        color: isBlocked ? Colors.green : Colors.red,
+                      ),
+                      const SizedBox(width: 16),
+                      Text(
+                        isBlocked ? 'Buka Blokir Kontak' : 'Blokir Kontak',
+                        style: TextStyle(
+                          fontSize: 16,
+                          color: isBlocked ? Colors.green : Colors.red,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              const PopupMenuDivider(),
+              // 4. Help (NoBox AI)
+              const PopupMenuItem(
+                value: 'help',
+                child: Row(
+                  children: [
+                    Icon(Icons.help_outline, size: 24, color: Colors.red),
+                    SizedBox(width: 16),
+                    Text(
+                      'Help',
+                      style: TextStyle(color: Colors.red, fontSize: 16),
+                    ),
+                  ],
+                ),
+              ),
+            ];
+          },
         ),
       ],
     );
@@ -9751,7 +9858,9 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
             });
             ScaffoldMessenger.of(
               context,
-            ).showSnackBar(const SnackBar(content: Text('Pesan tersalin')));
+            ).showSnackBar(
+              SnackBar(content: Text(context.trReadSafe('message_copied'))),
+            );
           },
         ),
 
@@ -9914,6 +10023,73 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
           },
         ),
       ],
+    );
+  }
+
+  // ─────────────────────────────────────────────
+  //  BLOCK / UNBLOCK CONTACT FROM MENU
+  // ─────────────────────────────────────────────
+
+  void _confirmToggleBlockFromMenu() {
+    final chatProvider = Provider.of<ChatProvider>(context, listen: false);
+    final isCurrentlyBlocked = chatProvider.resolveIsBlocked(
+      chat.id,
+      chat.isBlocked,
+    );
+    final actionName = isCurrentlyBlocked ? 'Buka Blokir' : 'Blokir';
+    final actionDesc = isCurrentlyBlocked
+        ? 'Apakah Anda yakin ingin membuka blokir ${chat.sender}?'
+        : 'Apakah Anda yakin ingin memblokir ${chat.sender}?';
+
+    showDialog(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+        title: Text(
+          '$actionName Kontak',
+          style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 18),
+        ),
+        content: Text(actionDesc, style: const TextStyle(fontSize: 15)),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('Batal'),
+          ),
+          ElevatedButton(
+            style: ElevatedButton.styleFrom(
+              backgroundColor: isCurrentlyBlocked ? Colors.green : Colors.red,
+              foregroundColor: Colors.white,
+            ),
+            onPressed: () async {
+              Navigator.pop(ctx);
+              final nextBlocked = !isCurrentlyBlocked;
+              final ok = await chatProvider.toggleBlockContact(
+                chat.id,
+                chat.contactId,
+                nextBlocked,
+              );
+              if (!mounted) return;
+              if (ok) {
+                setState(() {
+                  chat = chat.copyWith(isBlocked: nextBlocked);
+                });
+              }
+              ScaffoldMessenger.of(context).showSnackBar(
+                SnackBar(
+                  content: Text(
+                    ok
+                        ? (nextBlocked
+                              ? '${chat.sender} berhasil diblokir'
+                              : 'Blokir ${chat.sender} dibuka')
+                        : 'Gagal mengubah status blokir kontak',
+                  ),
+                ),
+              );
+            },
+            child: Text(actionName),
+          ),
+        ],
+      ),
     );
   }
 
@@ -10798,9 +10974,9 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
             !message.idAlias!.startsWith('temp_'));
     if (!hasValidId) {
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
+        SnackBar(
           content: Text(
-            'Pesan belum tersinkronisasi dengan server, tidak dapat diedit saat ini.',
+            context.trReadSafe('message_not_synced_edit'),
           ),
         ),
       );
@@ -11072,8 +11248,20 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
                                 SnackBar(
                                   content: Text(
                                     forwardSuccess
-                                        ? 'Pesan berhasil diteruskan ke ${target.sender}'
-                                        : 'Gagal meneruskan pesan: ${errorMessage ?? "Terjadi kesalahan"}',
+                                        ? context.trReadParamsSafe(
+                                            'forward_success',
+                                            {'name': target.sender},
+                                          )
+                                        : context.trReadParamsSafe(
+                                            'forward_failed',
+                                            {
+                                              'error':
+                                                  errorMessage ??
+                                                  context.trReadSafe(
+                                                    'unknown_error',
+                                                  ),
+                                            },
+                                          ),
                                   ),
                                   backgroundColor: forwardSuccess
                                       ? null
@@ -11209,8 +11397,13 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
                                 SnackBar(
                                   content: Text(
                                     hasError
-                                        ? 'Beberapa pesan gagal diteruskan'
-                                        : 'Pesan berhasil diteruskan ke ${target.sender}',
+                                        ? context.trReadSafe(
+                                            'forward_partial_failed',
+                                          )
+                                        : context.trReadParamsSafe(
+                                            'forward_success',
+                                            {'name': target.sender},
+                                          ),
                                   ),
                                 ),
                               );
@@ -11242,7 +11435,7 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
             ),
             const SizedBox(width: 10),
             Text(
-              'Memuat pesan lama...',
+              context.trSafe('loading_older_messages'),
               style: TextStyle(color: Colors.grey[500], fontSize: 13),
             ),
           ],
@@ -11255,7 +11448,7 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
         padding: const EdgeInsets.symmetric(vertical: 16),
         alignment: Alignment.center,
         child: Text(
-          'Tidak ada pesan lagi',
+          context.trSafe('no_more_messages'),
           style: TextStyle(color: Colors.grey[500], fontSize: 13),
         ),
       );
@@ -11378,7 +11571,7 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
               children: [
                 if (message.isEdited) ...[
                   Text(
-                    'Diedit ',
+                    '${context.trSafe('edited_badge_cap')} ',
                     style: TextStyle(
                       color: isMe
                           ? Colors.white70
@@ -11574,7 +11767,7 @@ class _ChatDetailPageState extends State<ChatDetailPage> {
                 const SizedBox(width: 8),
                 if (message.isEdited) ...[
                   Text(
-                    'Diedit ',
+                    '${context.trSafe('edited_badge_cap')} ',
                     style: TextStyle(
                       color: isMe
                           ? Colors.white70

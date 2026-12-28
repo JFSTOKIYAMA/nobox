@@ -938,25 +938,29 @@ class ChatProvider with ChangeNotifier {
     String? tags,
     String? humanAgent,
   }) {
+    String? cleanOpt(String? v) {
+      final t = v?.trim() ?? '';
+      if (t.isEmpty || t == '--select--' || t == 'Semua') return null;
+      return t;
+    }
+
     _tabFetchDebounce?.cancel();
     if (activeFilter != null) {
-      _activeFilter = activeFilter;
+      _activeFilter = activeFilter == 'Semua' ? 'All' : activeFilter;
     }
-    _filterMuteAi = (muteAi == '--select--' || muteAi?.trim().isEmpty == true)
-        ? null
-        : muteAi;
-    _filterReadStatus = readStatus;
-    _filterChannel = channel;
-    _filterChatType = chatType;
+    _filterMuteAi = cleanOpt(muteAi);
+    _filterReadStatus = cleanOpt(readStatus);
+    _filterChannel = cleanOpt(channel);
+    _filterChatType = cleanOpt(chatType);
     _filterAccountIds = List<String>.from(accountIds ?? []);
-    _filterContact = contact;
-    _filterLink = link;
-    _filterGroup = group;
-    _filterCampaign = campaign;
-    _filterFunnel = funnel;
-    _filterDeal = deal;
-    _filterTags = tags;
-    _filterHumanAgent = humanAgent;
+    _filterContact = cleanOpt(contact);
+    _filterLink = cleanOpt(link);
+    _filterGroup = cleanOpt(group);
+    _filterCampaign = cleanOpt(campaign);
+    _filterFunnel = cleanOpt(funnel);
+    _filterDeal = cleanOpt(deal);
+    _filterTags = cleanOpt(tags);
+    _filterHumanAgent = cleanOpt(humanAgent);
     // Reset pagination lalu trigger fresh fetch dengan filter baru
     _currentSkip = 0;
     _hasMore = true;
@@ -983,6 +987,9 @@ class ChatProvider with ChangeNotifier {
     _filterDeal = null;
     _filterTags = null;
     _filterHumanAgent = null;
+    _currentSkip = 0;
+    _hasMore = true;
+    _chats = [];
     _fetchGeneration++;
     final currentGen = _fetchGeneration;
     notifyListeners();
@@ -2241,7 +2248,9 @@ class ChatProvider with ChangeNotifier {
       final bool isExplicitCustomer =
           !isOutboundRoomEvent &&
           (sdrMsg.toLowerCase() == 'you' ||
-              (!isRecentMe && sdrMsg.toLowerCase() != 'me' && !isSmartMeFallback));
+              (!isRecentMe &&
+                  sdrMsg.toLowerCase() != 'me' &&
+                  !isSmartMeFallback));
 
       final bool isNewerOrDifferentForState =
           serverTimeParsed != null &&
@@ -3414,6 +3423,24 @@ class ChatProvider with ChangeNotifier {
             if (persistedName.isNotEmpty) {
               chat = chat.copyWith(sender: persistedName);
             }
+            // Pertahankan identitas Group Conversation jika oldChat sudah terkonfirmasi
+            // sebagai grup dan payload refresh dari server belum membawa GrpId/IsGrp.
+            if (oldChat.isGroup &&
+                oldChat.groupId.isNotEmpty &&
+                oldChat.groupId != '0' &&
+                !chat.isGroup &&
+                !chat.ctRealId.contains('@s.whatsapp.net') &&
+                !chat.ctRealId.contains('@c.us')) {
+              chat = chat.copyWith(
+                isGroup: true,
+                groupId: oldChat.groupId,
+                groupName: chat.groupName.isNotEmpty
+                    ? chat.groupName
+                    : oldChat.groupName,
+                contactId: '',
+              );
+            }
+
             // Terapkan assigned agent override saat kembali ke halaman utama / refresh first page
             chat = _applyAgentOverride(chat);
 
@@ -7293,7 +7320,7 @@ class ChatProvider with ChangeNotifier {
       // GROUP CHAT: IdGroup harus diisi, dan IdLink harus NULL agar backend NoBox tidak memvalidasi IdLink ke kontak individu
       if (chat.groupId.isNotEmpty &&
           chat.groupId != '0' &&
-          chat.groupId != 'null') {
+          chat.groupId.toLowerCase() != 'null') {
         resolvedGroupId = chat.groupId;
       } else if (isTelegram &&
           chat.ctRealId.isNotEmpty &&
@@ -7303,22 +7330,21 @@ class ChatProvider with ChangeNotifier {
           chat.link.isNotEmpty &&
           chat.link.startsWith('-')) {
         resolvedGroupId = chat.link;
-      } else if (chat.link.isNotEmpty &&
-          chat.link != '0' &&
-          chat.link != 'null' &&
-          !chat.link.contains('@s.whatsapp.net')) {
-        resolvedGroupId = chat.link;
-      } else if (chat.contactId.isNotEmpty &&
-          chat.contactId != '0' &&
-          chat.contactId != 'null' &&
-          !chat.contactId.contains('@s.whatsapp.net')) {
-        resolvedGroupId = chat.contactId;
+      } else if (chat.id.startsWith('-')) {
+        resolvedGroupId = chat.id;
       } else {
-        resolvedGroupId = chat.id
-            .replaceAll(RegExp(r'^[0-9]+_'), '')
-            .replaceAll(RegExp(r'[^0-9\-]'), '');
+        resolvedGroupId = null;
       }
       idLinkValue = null; // IMPORTANT: For group chat, IdLink MUST be null!
+      if (resolvedGroupId == null ||
+          resolvedGroupId.isEmpty ||
+          resolvedGroupId == '0' ||
+          resolvedGroupId.toLowerCase() == 'null') {
+        debugPrint(
+          'ChatProvider: ❌ sendMessageViaSignalR DIBATALKAN: GroupId kosong/tidak valid untuk room ${chat.id}.',
+        );
+        return 'GroupId is empty or invalid';
+      }
     } else {
       // PRIVATE CHAT (1-to-1): IdLink diisi dengan ID kontak (database ID)
 
@@ -8676,6 +8702,22 @@ class ChatProvider with ChangeNotifier {
       }
     }
     return serverMuteAi;
+  }
+
+  /// Toggle status Mute AI Agent (Mute Bot) dengan sinkronisasi lokal & backend.
+  Future<bool> toggleMuteAi(String roomId, bool isMuted) async {
+    _muteAiOverrides[roomId] = isMuted;
+    _muteAiOverrideTimestamps[roomId] = DateTime.now();
+    syncMuteAiState(roomId, isMuted);
+
+    final resp = await _chatService.toggleAiAgent(roomId, isMuted);
+    if (resp.isError) {
+      _muteAiOverrides.remove(roomId);
+      _muteAiOverrideTimestamps.remove(roomId);
+      syncMuteAiState(roomId, !isMuted);
+      return false;
+    }
+    return true;
   }
 
   /// Sinkronkan status mute AI Agent dari DetailRoom ke daftar chat lokal.

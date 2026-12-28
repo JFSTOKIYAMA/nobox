@@ -3507,12 +3507,21 @@ class ChatService {
           .replaceAll('"', '')
           .trim();
 
+      final cleanGroupId = request.groupId?.trim() ?? '';
+      final bool isGroupReq =
+          cleanGroupId.isNotEmpty &&
+          cleanGroupId != '0' &&
+          cleanGroupId.toLowerCase() != 'null' &&
+          cleanGroupId.toLowerCase() != 'undefined';
+
       String extId = '';
       String? telegramUsername;
       String? telegramAccessHash;
 
-      // Retrieve ExtId via POST to Chatlinkcontacts/Retrieve
-      if (request.contactId != null && request.contactId!.isNotEmpty) {
+      // Retrieve ExtId via POST to Chatlinkcontacts/Retrieve (hanya untuk 1-on-1, bukan grup)
+      if (!isGroupReq &&
+          request.contactId != null &&
+          request.contactId!.isNotEmpty) {
         try {
           final retrieveResponse = await _apiClient.post(
             'Services/Chat/Chatlinkcontacts/Retrieve',
@@ -3570,13 +3579,18 @@ class ChatService {
         return clean.length >= 9 && clean.length <= 14;
       }
 
-      if (extId.isEmpty && request.extId != null && request.extId!.isNotEmpty) {
+      if (!isGroupReq &&
+          extId.isEmpty &&
+          request.extId != null &&
+          request.extId!.isNotEmpty) {
         extId = request.extId!;
       }
-      if (extId.isEmpty && isTelephoneNumber(request.contactId)) {
+      if (!isGroupReq &&
+          extId.isEmpty &&
+          isTelephoneNumber(request.contactId)) {
         extId = request.contactId!;
       }
-      if (extId.isEmpty && isTelephoneNumber(request.receiver)) {
+      if (!isGroupReq && extId.isEmpty && isTelephoneNumber(request.receiver)) {
         extId = request.receiver;
       }
 
@@ -3615,13 +3629,9 @@ class ChatService {
         // Sehingga context balasan hanya bisa hidup di memori lokal saat ini untuk API Inbox/Send.
       }
 
-      final bool isGroupReq =
-          request.groupId != null &&
-          request.groupId!.isNotEmpty &&
-          request.groupId != '0';
       if (isGroupReq) {
-        payload['GroupId'] = int.tryParse(request.groupId!) ?? request.groupId;
-        payload['GrpId'] = int.tryParse(request.groupId!) ?? request.groupId;
+        payload['GroupId'] = int.tryParse(cleanGroupId) ?? cleanGroupId;
+        payload['GrpId'] = int.tryParse(cleanGroupId) ?? cleanGroupId;
       }
 
       // ExtId dan LinkId hanya untuk obrolan 1-on-1 (bukan grup)

@@ -219,4 +219,31 @@ void main() {
       expect(docMsg.documentUrl, 'https://id.nobox.ai/upload/invoice_123.pdf');
     });
   });
+
+  group('Group Conversation send validation', () {
+    test('sendMessageViaSignalR menolak grup dengan groupId kosong/tidak valid tanpa fallback ke kontak', () async {
+      final provider = ChatProvider();
+      final brokenGroupChat = ChatModel(
+        id: '90001',
+        contactId: '628111222333',
+        link: '628111222333',
+        sender: 'Grup Rusak',
+        lastMessage: '',
+        time: '2026-12-24T08:00:00Z',
+        isGroup: true,
+        groupId: '',
+        groupName: 'Grup Rusak',
+        accountId: '101',
+        chId: '1',
+      );
+
+      final result = await provider.sendMessageViaSignalR(
+        chat: brokenGroupChat,
+        type: '1',
+        msg: 'Halo grup',
+      );
+
+      expect(result, 'GroupId is empty or invalid');
+    });
+  });
 }

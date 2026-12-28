@@ -4,6 +4,7 @@ import 'dart:typed_data';
 
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/material.dart';
+import 'package:nobox_chat_basic/core/providers/locale_provider.dart';
 import 'package:video_player/video_player.dart';
 import 'package:video_thumbnail/video_thumbnail.dart';
 
@@ -962,15 +963,15 @@ class _GalleryVideoPageState extends State<_GalleryVideoPage> {
     if (_hasError) {
       return GestureDetector(
         onTap: widget.onTapBackground,
-        child: const Center(
+        child: Center(
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              Icon(Icons.error_outline, color: Colors.white54, size: 52),
-              SizedBox(height: 8),
+              const Icon(Icons.error_outline, color: Colors.white54, size: 52),
+              const SizedBox(height: 8),
               Text(
-                'Gagal memuat video',
-                style: TextStyle(color: Colors.white70),
+                context.trSafe('failed_load_video'),
+                style: const TextStyle(color: Colors.white70),
               ),
             ],
           ),
